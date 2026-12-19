@@ -13,9 +13,10 @@ import { getStatePaths } from '../state/state-dir';
 import type { PulseUserConfig } from '../types/telemetry';
 import type { CliLsEnv } from './snapshot-reader';
 import { runStatusCommand } from './status-formatter';
+import { runStatuslineCommand } from './statusline';
 import { runTopCommand } from './top-tui';
 
-export const CLI_VERSION = '0.1.1';
+export const CLI_VERSION = '0.2.0';
 
 export type DoctorCheckId =
   | 'runtime'
@@ -75,6 +76,7 @@ export function getMainHelpText(): string {
     '',
     'Usage:',
     '  agy-pulse status [--format <waybar|tmux|json|text>] [--watch] [--interval <ms>] [--conversation <uuid>] [--live]',
+    '  agy-pulse statusline [--layout <compact|two-line>] [--no-color] [--show-cost] [--state-dir <path>]',
     '  agy-pulse top [--interval <ms>] [--once] [--conversation <uuid>] [--sort <active-first|topology-tree>] [--no-color]',
     '  agy-pulse config [get [key] | set <key> <value> | reset | path]',
     '  agy-pulse doctor [--json]',
@@ -175,6 +177,8 @@ function buildConfigPatch(
       };
     }
     coerced = num;
+  } else if (typeof defaultLookup.value === 'boolean') {
+    coerced = rawValue === 'true' ? true : rawValue === 'false' ? false : rawValue;
   }
 
   if (segments.length === 1) {
@@ -669,6 +673,15 @@ export async function runCli(
       signal: io.signal,
       fetchFn: io.fetchFn,
       registerProcessSignals: io.registerProcessSignals,
+    });
+  }
+
+  if (command === 'statusline') {
+    return runStatuslineCommand(subArgs, {
+      stdin: io.stdin,
+      stdout,
+      stderr,
+      stateDir: io.stateDir,
     });
   }
 

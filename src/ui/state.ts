@@ -583,7 +583,12 @@ export function mountPulseUi(root: HTMLElement): () => void {
   };
 
   const applyConfigPatch = async (
-    patch: Partial<Pick<PulseUserConfig, 'hudSortMode' | 'inlineStampMode' | 'timelineScope'>>
+    patch: Partial<
+      Pick<
+        PulseUserConfig,
+        'hudSortMode' | 'inlineStampMode' | 'timelineScope' | 'stampOnOrchestratorHandoff'
+      >
+    >
   ) => {
     if (disposed) {
       return;
@@ -745,6 +750,10 @@ export function mountPulseUi(root: HTMLElement): () => void {
     },
     onSetTimelineScope(scope) {
       void applyTimelineScope(scope);
+    },
+    onToggleHandoffStamp() {
+      const current = Boolean(lastSnapshot?.config.stampOnOrchestratorHandoff);
+      void applyConfigPatch({ stampOnOrchestratorHandoff: !current });
     },
   });
 

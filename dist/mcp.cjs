@@ -175,6 +175,28 @@ function escapeHtml(raw) {
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
+// src/core/orchestrator-detector.ts
+var ORCHESTRATOR_MODEL_ENUMS = /* @__PURE__ */ new Set([
+  "MODEL_PLACEHOLDER_M537",
+  // Orchestrator (Neon)
+  "MODEL_PLACEHOLDER_M667",
+  // Orchestrator (Carbon)
+  "MODEL_PLACEHOLDER_M669",
+  // Orchestrator (Plan-Execute)
+  "MODEL_PLACEHOLDER_M681"
+  // Orchestrator (Argon, legacy)
+]);
+function isOrchestratorRequestedModel(rawOrLabel) {
+  if (!rawOrLabel || typeof rawOrLabel !== "string") {
+    return false;
+  }
+  const trimmed = rawOrLabel.trim();
+  if (!trimmed) {
+    return false;
+  }
+  return ORCHESTRATOR_MODEL_ENUMS.has(trimmed) || ORCHESTRATOR_MODEL_ENUMS.has(trimmed.toUpperCase()) || /orchestrator/i.test(trimmed);
+}
+
 // src/core/model-catalog.ts
 var ARGON_DEPRECATION_INFO = {
   deprecated: true,
@@ -755,9 +777,10 @@ function reconcileRequestedVsServed(params) {
     routingStatus = "unknown";
   } else {
     const reqLower = requestedModel.raw.toLowerCase();
-    const isDynamicAlias = requestedModel.raw === "unknown" || decodedReq?.isOrchestrator === true || reqLower === "auto" || reqLower === "inherit" || reqLower === "pro" || /orchestrator/i.test(requestedModel.displayName);
+    const isOrchestratorReq = decodedReq?.isOrchestrator === true || isOrchestratorRequestedModel(requestedModel.raw) || isOrchestratorRequestedModel(requestedModel.displayName) || params.requestedSource === "orchestrator" && isOrchestratorRequestedModel(customModelEnum);
+    const isDynamicAlias = requestedModel.raw === "unknown" || isOrchestratorReq || reqLower === "auto" || reqLower === "inherit" || reqLower === "pro";
     if (isDynamicAlias) {
-      routingStatus = "routed";
+      routingStatus = isOrchestratorReq && servedModel.modelEnum.toLowerCase() === reqLower && reqLower !== "auto" && reqLower !== "inherit" ? "matched" : "routed";
     } else if (!decodedReq && /^MODEL_PLACEHOLDER_/i.test(requestedModel.raw)) {
       routingStatus = servedModel.modelEnum.toLowerCase() === reqLower || chatModel?.model?.trim()?.toLowerCase() === reqLower ? "matched" : "routed";
     } else if (reqLower === "flash" || reqLower === "flash_lite" || reqLower === "model_placeholder_m322" && decodedReq?.tier === "fast") {
@@ -2156,6 +2179,7 @@ var ALLOWED_ROOT_KEYS = /* @__PURE__ */ new Set([
   "inlineStampMode",
   "hudSortMode",
   "timelineScope",
+  "stampOnOrchestratorHandoff",
   "smartThresholds",
   "pollIntervalsMs"
 ]);
@@ -2177,6 +2201,7 @@ var DEFAULT_PULSE_USER_CONFIG = {
   inlineStampMode: "smart",
   hudSortMode: "active-first",
   timelineScope: "tree",
+  stampOnOrchestratorHandoff: false,
   smartThresholds: {
     contextWarnPct: 70,
     contextCriticalPct: 85,
@@ -2254,6 +2279,12 @@ function validateConfigPatch(patch) {
     }
     out.timelineScope = scope;
   }
+  if (Object.hasOwn(patch, "stampOnOrchestratorHandoff") && patch.stampOnOrchestratorHandoff !== void 0) {
+    if (typeof patch.stampOnOrchestratorHandoff !== "boolean") {
+      throw new ConfigValidationError("Invalid stampOnOrchestratorHandoff: expected boolean");
+    }
+    out.stampOnOrchestratorHandoff = patch.stampOnOrchestratorHandoff;
+  }
   if (Object.hasOwn(patch, "smartThresholds") && patch.smartThresholds !== void 0) {
     if (!isPlainRecord(patch.smartThresholds)) {
       throw new ConfigValidationError("smartThresholds must be an object");
@@ -2318,6 +2349,7 @@ function mergeConfig(base, patch) {
     inlineStampMode: patch.inlineStampMode ?? base.inlineStampMode,
     hudSortMode: patch.hudSortMode ?? base.hudSortMode,
     timelineScope: patch.timelineScope ?? base.timelineScope,
+    stampOnOrchestratorHandoff: patch.stampOnOrchestratorHandoff ?? base.stampOnOrchestratorHandoff,
     smartThresholds: {
       ...base.smartThresholds,
       ...patch.smartThresholds ?? {}
@@ -3143,7 +3175,7 @@ function writeStatusCardFile(input, options = {}) {
 
 // src/mcp/server.ts
 var MCP_SERVER_NAME = "antigravity-pulse";
-var MCP_SERVER_VERSION = "0.1.1";
+var MCP_SERVER_VERSION = "0.2.0";
 var DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 var SIDECAR_PILL_MARKDOWN = `[Model Pulse](${CANONICAL_HUD_URI})`;
 var MAX_CONTENT_LENGTH_BYTES = 16 * 1024 * 1024;

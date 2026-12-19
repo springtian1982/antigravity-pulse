@@ -35,7 +35,7 @@ import type {
 import { type CardThemeMode, writeStatusCardFile } from './embed-card';
 
 export const MCP_SERVER_NAME = 'antigravity-pulse';
-export const MCP_SERVER_VERSION = '0.1.1';
+export const MCP_SERVER_VERSION = '0.2.0';
 export const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 export const SIDECAR_PILL_MARKDOWN = `[Model Pulse](${CANONICAL_HUD_URI})`;
 

@@ -41,6 +41,7 @@ export interface HudRenderBindings {
   onCycleStampMode(): void;
   onSetStampMode(mode: InlineStampMode): void;
   onSetTimelineScope(scope: 'conversation' | 'tree'): void;
+  onToggleHandoffStamp(): void;
 }
 
 export interface HudViewController {
@@ -114,6 +115,8 @@ function formatEffortTag(effort: EffortTier): string {
       return 'MEDIUM';
     case 'low':
       return 'LOW';
+    case 'minimal':
+      return 'MINIMAL';
     case 'flash':
       return 'FLASH';
     case 'auto':
@@ -122,6 +125,73 @@ function formatEffortTag(effort: EffortTier): string {
     default:
       return 'MODEL';
   }
+}
+
+interface DeprecationDisplayInfo {
+  sunsetDate: string;
+  redirectTo: string;
+  note: string;
+}
+
+function getDeprecationInfo(
+  item: unknown,
+  ...modelHints: Array<string | null | undefined>
+): DeprecationDisplayInfo | null {
+  const rec =
+    item && typeof item === 'object'
+      ? (item as {
+          deprecationInfo?: {
+            deprecated?: boolean;
+            sunsetDate?: string;
+            redirectTo?: string;
+            note?: string;
+          };
+          servedModel?: {
+            deprecationInfo?: {
+              deprecated?: boolean;
+              sunsetDate?: string;
+              redirectTo?: string;
+              note?: string;
+            };
+          };
+        })
+      : null;
+  const dep = rec?.deprecationInfo ?? rec?.servedModel?.deprecationInfo;
+  if (dep?.deprecated === true) {
+    const sunsetDate = dep.sunsetDate || '2026-12-15';
+    const redirectTo = dep.redirectTo || 'gemini-4-carbon';
+    return {
+      sunsetDate,
+      redirectTo,
+      note: dep.note || `Deprecated ${sunsetDate} → redirects to ${redirectTo} ($4/$20)`,
+    };
+  }
+  const combined = modelHints.filter(Boolean).join(' ');
+  if (/gemini-4-argon|gemini-argon-orchestrator|\bMODEL_PLACEHOLDER_M418\b|\bMODEL_PLACEHOLDER_M681\b/i.test(combined)) {
+    return {
+      sunsetDate: '2026-12-15',
+      redirectTo: 'gemini-4-carbon',
+      note: 'Deprecated 2026-12-15 → redirects to gemini-4-carbon ($4/$20)',
+    };
+  }
+  return null;
+}
+
+function renderDeprecationBadgeHtml(dep: DeprecationDisplayInfo | null): string {
+  if (!dep) {
+    return '';
+  }
+  return `<span class="pulse-pill pulse-tier-orchestrator pulse-deprecation-badge" data-tier="orchestrator" data-testid="deprecation-badge" title="${escapeHtml(dep.note)}"><span class="pulse-btn-label">⚠ Argon Sunset</span></span>`;
+}
+
+function isMinimalEffortTurn(turn: TimelineTurnItem): boolean {
+  const maybeEffort = (turn as { effortTier?: EffortTier }).effortTier;
+  if (maybeEffort === 'minimal') {
+    return true;
+  }
+  return /\bminimal\b/i.test(
+    `${turn.requestedLabel || ''} ${turn.servedModelDisplayName || ''} ${turn.responseModel || ''}`
+  );
 }
 
 function clampProgressPct(value: number | null | undefined): number {
@@ -212,8 +282,21 @@ function formatHeroPhaseText(node: CascadeNodeView, nowMs: number, snapshotRecei
   }
 }
 
+function formatCompactRelayLabel(fullLabel: string): string {
+  return fullLabel
+    .replace(/^(?:Gemini|Claude|Google)\s+/i, '')
+    .replace(/\(\s*XHigh\s*\)/gi, '(XH)')
+    .replace(/\(\s*High\s*\)/gi, '(H)')
+    .replace(/\(\s*Medium\s*\)/gi, '(M)')
+    .replace(/\(\s*Low\s*\)/gi, '(L)')
+    .replace(/\(\s*Minimal\s*\)/gi, '(Min)')
+    .replace(/\(\s*Flash\s*\)/gi, '(F)')
+    .trim();
+}
+
 function renderHeroHtml(
   snapshot: HudSnapshotResponse,
+  uiState: HudUiLocalState,
   nowMs: number,
   snapshotReceivedAtMs: number
 ): string {
@@ -266,6 +349,17 @@ function renderHeroHtml(
     : activeNode.servedModel.displayName;
 
   const heroTier = sanitizeTier(activeNode.servedModel.tier);
+  const effortBadgeTier: ModelTier =
+    activeNode.servedModel.effortTier === 'minimal' ? 'fast' : heroTier;
+  const heroDeprecation = getDeprecationInfo(
+    activeNode,
+    activeNode.servedModel.responseModel,
+    activeNode.servedModel.modelEnum,
+    activeNode.requestedModel.raw,
+    activeNode.requestedModel.modelId
+  );
+  const heroDeprecationBadgeHtml = renderDeprecationBadgeHtml(heroDeprecation);
+
   const rightAlertHtml =
     activeNode.retryCount > 0
       ? `<span class="pulse-pill pulse-tier-alert" data-tier="alert">⚠ Retried ×${activeNode.retryCount}</span>`
@@ -274,6 +368,58 @@ function renderHeroHtml(
         : activeNode.routingStatus === 'matched'
           ? `<span class="pulse-hero-model-id" title="${escapeHtml(activeNode.servedModel.responseModel)}">✓ ${escapeHtml(activeNode.servedModel.responseModel)}</span>`
           : `<span class="pulse-hero-model-id" title="${escapeHtml(activeNode.servedModel.responseModel)}">${escapeHtml(activeNode.servedModel.responseModel)}</span>`;
+
+  const meta = activeNode.orchestratorMeta;
+  const split = uiState.timelineSnapshot?.orchestratorSplit;
+  const isOrchestratorRole =
+    meta?.orchestratorRole === 'planner' || meta?.orchestratorRole === 'executor';
+  const hasMetaPair = Boolean(meta?.plannerModelLabel && meta?.executorModelLabel);
+  const isSplitSession = Boolean(split?.isOrchestratorSession);
+  const showRelayBar = hasMetaPair || isOrchestratorRole || isSplitSession;
+  const plannerLabel = meta?.plannerModelLabel || split?.plannerModel || 'Planner';
+  const executorLabel = meta?.executorModelLabel || split?.executorModel || 'Executor';
+  const plannerCompactLabel = formatCompactRelayLabel(plannerLabel);
+  const executorCompactLabel = formatCompactRelayLabel(executorLabel);
+  const activeRole: 'planner' | 'executor' | 'none' =
+    meta?.orchestratorRole === 'planner' || meta?.orchestratorRole === 'executor'
+      ? meta.orchestratorRole
+      : split?.activeRole === 'planner' || split?.activeRole === 'executor'
+        ? split.activeRole
+        : 'none';
+  const heroEffortPillHtml =
+    activeNode.servedModel.effortTier === 'minimal'
+      ? `<span class="pulse-pill pulse-tier-fast" data-tier="fast">${escapeHtml(formatEffortTag(activeNode.servedModel.effortTier))}</span>`
+      : `<span class="pulse-pill pulse-tier-${effortBadgeTier}" data-tier="${effortBadgeTier}">${escapeHtml(formatEffortTag(activeNode.servedModel.effortTier))}</span>`;
+  const heroModelRowHtml = showRelayBar
+    ? `<div class="pulse-hero-model-row pulse-hero-relay-row" data-testid="hero-nameplate">
+        <div class="pulse-relay-bar" role="group" data-testid="hero-relay-bar" data-active-role="${escapeHtml(activeRole)}" aria-label="${escapeHtml(`Orchestrator dual-model relay: Plan ${plannerLabel}, Exec ${executorLabel}`)}">
+          <span class="pulse-relay-slot" data-role="planner" data-active="${activeRole === 'planner' ? 'true' : 'false'}" title="${escapeHtml(`Plan: ${plannerLabel}`)}" aria-label="${escapeHtml(`Plan: ${plannerLabel}`)}">
+            <span class="pulse-relay-dot" aria-hidden="true"></span>
+            <span class="pulse-btn-label">Plan: ${escapeHtml(plannerCompactLabel)}</span>
+          </span>
+          <span class="pulse-relay-arrow" aria-hidden="true">⇄</span>
+          <span class="pulse-relay-slot" data-role="executor" data-active="${activeRole === 'executor' ? 'true' : 'false'}" title="${escapeHtml(`Exec: ${executorLabel}`)}" aria-label="${escapeHtml(`Exec: ${executorLabel}`)}">
+            <span class="pulse-relay-dot" aria-hidden="true"></span>
+            <span class="pulse-btn-label">Exec: ${escapeHtml(executorCompactLabel)}</span>
+          </span>
+        </div>
+        ${
+          activeNode.servedModel.effortTier === 'minimal' ||
+          heroDeprecation ||
+          activeNode.retryCount > 0 ||
+          activeNode.routingStatus === 'mismatch_or_fallback'
+            ? `<div class="pulse-hero-relay-meta">${activeNode.servedModel.effortTier === 'minimal' ? heroEffortPillHtml : ''}${heroDeprecationBadgeHtml}${activeNode.retryCount > 0 || activeNode.routingStatus === 'mismatch_or_fallback' ? rightAlertHtml : ''}</div>`
+            : ''
+        }
+      </div>`
+    : `<div class="pulse-hero-model-row" data-testid="hero-nameplate">
+        <div class="pulse-hero-model-left">
+          <strong class="pulse-hero-model-name" title="${escapeHtml(nameplateText)}">${escapeHtml(nameplateText)}</strong>
+          ${heroEffortPillHtml}
+          ${heroDeprecationBadgeHtml}
+        </div>
+        ${rightAlertHtml}
+      </div>`;
 
   const ctx = activeNode.contextWindow;
   const ctxSummary =
@@ -300,17 +446,12 @@ function renderHeroHtml(
         <div class="pulse-hero-phase-left">
           <span class="pulse-phase-dot" data-phase="${mapPhaseToDotAttr(activeNode.phase)}"></span>
           ${phaseParts.labelHtml}
+          ${ACTIVE_PHASES.has(activeNode.phase) ? '<span class="pulse-hero-sep" aria-hidden="true">•</span>' : ''}
           ${phaseParts.timerHtml}
         </div>
         <span class="pulse-empty-note tabular-nums">Step ${activeNode.stepCount}</span>
       </div>
-      <div class="pulse-hero-model-row" data-testid="hero-nameplate">
-        <div class="pulse-hero-model-left">
-          <strong class="pulse-hero-model-name" title="${escapeHtml(nameplateText)}">${escapeHtml(nameplateText)}</strong>
-          <span class="pulse-pill pulse-tier-${heroTier}" data-tier="${heroTier}">${escapeHtml(formatEffortTag(activeNode.servedModel.effortTier))}</span>
-        </div>
-        ${rightAlertHtml}
-      </div>
+      ${heroModelRowHtml}
       <div class="pulse-hero-health-grid">
         <div class="pulse-health-cell">
           <div class="pulse-health-meta tabular-nums">
@@ -679,12 +820,43 @@ function renderTimelineTurnCardHtml(
 
   const hasRouteShift = Boolean(turn.routingChangedFromPrevTurn);
   const requestedLabel = turn.requestedLabel || '';
+  const roleBadgeHtml =
+    turn.orchestratorRole === 'planner'
+      ? '<span class="pulse-pill pulse-role-badge" data-role="planner" data-testid="timeline-role-badge">PLAN</span>'
+      : turn.orchestratorRole === 'executor'
+        ? '<span class="pulse-pill pulse-role-badge" data-role="executor" data-testid="timeline-role-badge">EXEC</span>'
+        : '';
+
+  const isNormalRelay =
+    turn.transitionKind === 'orchestrator_handoff' ||
+    turn.transitionKind === 'orchestrator_review';
+  const isFallbackDowngrade = turn.transitionKind === 'fallback_downgrade';
+  const transitionChipHtml =
+    turn.transitionKind === 'orchestrator_handoff'
+      ? '<span class="pulse-transition-chip" data-transition="handoff">→ Exec</span>'
+      : turn.transitionKind === 'orchestrator_review'
+        ? '<span class="pulse-transition-chip" data-transition="review">→ Plan</span>'
+        : '';
+  const fallbackBadgeHtml = isFallbackDowngrade
+    ? '<span class="pulse-pill pulse-tier-alert" data-tier="alert" data-testid="timeline-fallback-badge">⚠ Fallback</span>'
+    : '';
+
   const isAutoRouted = !hasRouteShift && /auto|orchestrator/i.test(requestedLabel);
-  const routeBadgeHtml = hasRouteShift
-    ? `<span class="pulse-pill pulse-tier-orchestrator pulse-timeline-shift-pill" data-tier="orchestrator" data-testid="timeline-route-shift" title="${escapeHtml(`${requestedLabel || 'Prev'} ➔ ${modelLabel}`)}"><span class="pulse-btn-label">⚡ ${escapeHtml(requestedLabel || 'Prev')} ➔ ${escapeHtml(modelLabel)}</span></span>`
-    : isAutoRouted
-      ? `<span class="pulse-pill pulse-tier-orchestrator pulse-timeline-auto-pill" data-tier="orchestrator" title="${escapeHtml(`${requestedLabel} ➔ ${modelLabel}`)}"><span class="pulse-btn-label">${escapeHtml(requestedLabel)} ➔ ${escapeHtml(modelLabel)}</span></span>`
-      : '';
+  const routeBadgeHtml =
+    isNormalRelay || isFallbackDowngrade
+      ? ''
+      : hasRouteShift
+        ? `<span class="pulse-pill pulse-tier-orchestrator pulse-timeline-shift-pill" data-tier="orchestrator" data-testid="timeline-route-shift" title="${escapeHtml(`${requestedLabel || 'Prev'} ➔ ${modelLabel}`)}"><span class="pulse-btn-label">⚡ ${escapeHtml(requestedLabel || 'Prev')} ➔ ${escapeHtml(modelLabel)}</span></span>`
+        : isAutoRouted
+          ? `<span class="pulse-pill pulse-tier-orchestrator pulse-timeline-auto-pill" data-tier="orchestrator" title="${escapeHtml(`${requestedLabel} ➔ ${modelLabel}`)}"><span class="pulse-btn-label">${escapeHtml(requestedLabel)} ➔ ${escapeHtml(modelLabel)}</span></span>`
+          : '';
+
+  const minimalEffortBadgeHtml = isMinimalEffortTurn(turn)
+    ? '<span class="pulse-pill pulse-tier-fast" data-tier="fast">MINIMAL</span>'
+    : '';
+  const turnDeprecationBadgeHtml = renderDeprecationBadgeHtml(
+    getDeprecationInfo(turn, turn.responseModel, turn.requestedLabel, turn.servedModelDisplayName)
+  );
 
   // L-003: retryCount is already (retryInfos.length - 1); badge strictly when > 0
   const retryBadgeHtml =
@@ -706,12 +878,17 @@ function renderTimelineTurnCardHtml(
         <div class="pulse-timeline-turn-head">
           <div class="pulse-timeline-turn-left">
             <span class="pulse-timeline-turn-id tabular-nums">Turn #${turn.turnIndex}</span>
+            ${roleBadgeHtml}
             <span class="pulse-timeline-steps tabular-nums">${escapeHtml(stepLabel)}</span>
             ${nodeChipHtml}
           </div>
           <div class="pulse-timeline-badges">
             <span class="pulse-pill pulse-tier-${turnTier}" data-tier="${turnTier}" title="${escapeHtml(modelTooltip)}"><span class="pulse-btn-label">${escapeHtml(modelLabel)}</span></span>
+            ${minimalEffortBadgeHtml}
+            ${turnDeprecationBadgeHtml}
+            ${transitionChipHtml}
             ${routeBadgeHtml}
+            ${fallbackBadgeHtml}
             ${retryBadgeHtml}
             ${overthinkingBadgeHtml}
           </div>
@@ -764,12 +941,36 @@ function renderTimelinePanelHtml(
     ? `<aside class="pulse-banner pulse-tier-alert" data-tier="alert" role="alert">${escapeHtml(uiState.timelineError)}</aside>`
     : '';
 
+  const split = timelineSnap?.orchestratorSplit;
+  let splitLedgerHtml = '';
+  if (split?.isOrchestratorSession) {
+    const plannerMs = Number.isFinite(split.plannerMs) && split.plannerMs > 0 ? split.plannerMs : 0;
+    const executorMs = Number.isFinite(split.executorMs) && split.executorMs > 0 ? split.executorMs : 0;
+    const totalSplitMs = plannerMs + executorMs;
+    const plannerTimePct = totalSplitMs > 0 ? Math.round((plannerMs / totalSplitMs) * 100) : 0;
+    const executorTimePct = totalSplitMs > 0 ? 100 - plannerTimePct : 0;
+    splitLedgerHtml = `
+      <div class="pulse-split-ledger tabular-nums" data-testid="timeline-split-ledger">
+        <div class="pulse-split-ledger-row" data-slot="orchestrator-split">
+          <span class="pulse-split-item" data-role="planner">
+            <strong>Plan</strong> ${split.plannerTurns}轮 · ${plannerTimePct}%耗时 · ${escapeHtml(formatTokensCompact(split.plannerTokens))} tok
+          </span>
+          <span class="pulse-split-sep" aria-hidden="true">|</span>
+          <span class="pulse-split-item" data-role="executor">
+            <strong>Exec</strong> ${split.executorTurns}轮 · ${executorTimePct}%耗时 · ${escapeHtml(formatTokensCompact(split.executorTokens))} tok
+          </span>
+          <span class="pulse-split-meta">⇄ ${split.handoffCount} handoffs · ${split.reviewCount} reviews</span>
+        </div>
+      </div>
+    `;
+  }
+
   const bodyHtml =
     uiState.timelineLoading && !timelineSnap
       ? '<div class="pulse-quota-card" data-testid="timeline-loading"><p class="pulse-empty-note">正在加载逐轮调用火焰轴…</p></div>'
       : turns.length === 0
         ? `<div class="pulse-quota-card" data-testid="timeline-empty"><p class="pulse-empty-note">当前${effectiveScope === 'tree' ? '会话树' : '会话'}暂无可展示的模型调用轮次。</p></div>`
-        : `<ol class="pulse-timeline-list" data-testid="timeline-turns">${turns
+        : `${splitLedgerHtml}<ol class="pulse-timeline-list" data-testid="timeline-turns">${turns
             .map((t) =>
               renderTimelineTurnCardHtml(
                 t,
@@ -872,7 +1073,7 @@ function renderQuotaPanelHtml(snapshot: HudSnapshotResponse, uiState: HudUiLocal
           <span>${escapeHtml(burnText)}</span>
         </div>
       </div>
-      <div class="pulse-quota-card">
+      <div class="pulse-quota-card" data-slot="stamp-settings">
         <div class="pulse-health-meta">
           <span>Inline Zero-Token Stamp 模式</span>
           <span>${uiState.isUpdatingConfig ? '保存中…' : escapeHtml(stampMode)}</span>
@@ -882,6 +1083,17 @@ function renderQuotaPanelHtml(snapshot: HudSnapshotResponse, uiState: HudUiLocal
           <button type="button" class="pulse-btn-compact" data-action="set-stamp" data-mode="every-turn" aria-pressed="${stampMode === 'every-turn' ? 'true' : 'false'}">every-turn</button>
           <button type="button" class="pulse-btn-compact" data-action="set-stamp" data-mode="off" aria-pressed="${stampMode === 'off' ? 'true' : 'false'}">off</button>
         </div>
+        <div class="pulse-health-meta pulse-stamp-handoff-row">
+          <span>正常 Plan ⇄ Exec 接力时输出微章</span>
+          <button
+            type="button"
+            class="pulse-btn-compact"
+            data-action="toggle-handoff-stamp"
+            data-testid="toggle-handoff-stamp"
+            aria-pressed="${snapshot.config.stampOnOrchestratorHandoff ? 'true' : 'false'}"
+          ><span class="pulse-btn-label">${snapshot.config.stampOnOrchestratorHandoff ? '已开启' : '已屏蔽（推荐）'}</span></button>
+        </div>
+        ${uiState.statusMessage ? `<p class="pulse-empty-note" role="status">${escapeHtml(uiState.statusMessage)}</p>` : ''}
       </div>
     </section>
   `;
@@ -920,8 +1132,19 @@ function renderFuelBarHtml(snapshot: HudSnapshotResponse): string {
 }
 
 function renderNodePopoverHtml(node: CascadeNodeView): string {
+  const dep = getDeprecationInfo(
+    node,
+    node.servedModel.responseModel,
+    node.servedModel.modelEnum,
+    node.requestedModel.raw,
+    node.requestedModel.modelId
+  );
+  const depRowHtml = dep
+    ? `<div class="pulse-popover-row pulse-popover-deprecation">${renderDeprecationBadgeHtml(dep)} <span>Sunset ${escapeHtml(dep.sunsetDate)} → <code>${escapeHtml(dep.redirectTo)}</code></span></div>`
+    : '';
   return `
     <div class="pulse-popover-title">${escapeHtml(node.servedModel.displayName)}</div>
+    ${depRowHtml}
     <div class="pulse-popover-row">Requested: <code>${escapeHtml(node.requestedModel.raw || node.requestedModel.displayName)}</code> (${escapeHtml(node.requestedModel.source)})</div>
     <div class="pulse-popover-row">Model Enum: <code>${escapeHtml(node.servedModel.modelEnum || '—')}</code></div>
     <div class="pulse-popover-row">Response: <code>${escapeHtml(node.servedModel.responseModel || '—')}</code></div>
@@ -1183,6 +1406,9 @@ export function createHudView(
         }
         break;
       }
+      case 'toggle-handoff-stamp':
+        bindings.onToggleHandoffStamp();
+        break;
       default:
         break;
     }
@@ -1292,7 +1518,7 @@ export function createHudView(
 
       const nowMs = Date.now();
       statusEl.textContent = snapshot.hostConnected ? '● Live' : '○ Offline';
-      heroSlot.innerHTML = renderHeroHtml(snapshot, nowMs, snapshotReceivedAtMs);
+      heroSlot.innerHTML = renderHeroHtml(snapshot, uiState, nowMs, snapshotReceivedAtMs);
       overviewPanel.innerHTML = renderOverviewPanelHtml(
         snapshot,
         uiState,

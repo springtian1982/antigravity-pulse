@@ -100,6 +100,31 @@ function formatInlineTurnStamp(input) {
   return parts.join(" \xB7 ");
 }
 
+// src/core/orchestrator-detector.ts
+var ORCHESTRATOR_MODEL_ENUMS = /* @__PURE__ */ new Set([
+  "MODEL_PLACEHOLDER_M537",
+  // Orchestrator (Neon)
+  "MODEL_PLACEHOLDER_M667",
+  // Orchestrator (Carbon)
+  "MODEL_PLACEHOLDER_M669",
+  // Orchestrator (Plan-Execute)
+  "MODEL_PLACEHOLDER_M681"
+  // Orchestrator (Argon, legacy)
+]);
+function isOrchestratorRequestedModel(rawOrLabel) {
+  if (!rawOrLabel || typeof rawOrLabel !== "string") {
+    return false;
+  }
+  const trimmed = rawOrLabel.trim();
+  if (!trimmed) {
+    return false;
+  }
+  return ORCHESTRATOR_MODEL_ENUMS.has(trimmed) || ORCHESTRATOR_MODEL_ENUMS.has(trimmed.toUpperCase()) || /orchestrator/i.test(trimmed);
+}
+function isNormalOrchestratorTransition(kind) {
+  return kind === "orchestrator_handoff" || kind === "orchestrator_review";
+}
+
 // src/state/state-dir.ts
 var import_node_fs = require("node:fs");
 var import_node_os = __toESM(require("node:os"), 1);
@@ -215,6 +240,7 @@ var ALLOWED_ROOT_KEYS = /* @__PURE__ */ new Set([
   "inlineStampMode",
   "hudSortMode",
   "timelineScope",
+  "stampOnOrchestratorHandoff",
   "smartThresholds",
   "pollIntervalsMs"
 ]);
@@ -236,6 +262,7 @@ var DEFAULT_PULSE_USER_CONFIG = {
   inlineStampMode: "smart",
   hudSortMode: "active-first",
   timelineScope: "tree",
+  stampOnOrchestratorHandoff: false,
   smartThresholds: {
     contextWarnPct: 70,
     contextCriticalPct: 85,
@@ -313,6 +340,12 @@ function validateConfigPatch(patch) {
     }
     out.timelineScope = scope;
   }
+  if (Object.hasOwn(patch, "stampOnOrchestratorHandoff") && patch.stampOnOrchestratorHandoff !== void 0) {
+    if (typeof patch.stampOnOrchestratorHandoff !== "boolean") {
+      throw new ConfigValidationError("Invalid stampOnOrchestratorHandoff: expected boolean");
+    }
+    out.stampOnOrchestratorHandoff = patch.stampOnOrchestratorHandoff;
+  }
   if (Object.hasOwn(patch, "smartThresholds") && patch.smartThresholds !== void 0) {
     if (!isPlainRecord(patch.smartThresholds)) {
       throw new ConfigValidationError("smartThresholds must be an object");
@@ -377,6 +410,7 @@ function mergeConfig(base, patch) {
     inlineStampMode: patch.inlineStampMode ?? base.inlineStampMode,
     hudSortMode: patch.hudSortMode ?? base.hudSortMode,
     timelineScope: patch.timelineScope ?? base.timelineScope,
+    stampOnOrchestratorHandoff: patch.stampOnOrchestratorHandoff ?? base.stampOnOrchestratorHandoff,
     smartThresholds: {
       ...base.smartThresholds,
       ...patch.smartThresholds ?? {}
@@ -422,6 +456,7 @@ var KNOWN_HOOK_EVENTS = /* @__PURE__ */ new Set([
   "PostToolUse",
   "Stop"
 ]);
+var VALID_ORCHESTRATOR_ROLES = /* @__PURE__ */ new Set(["planner", "executor", "standalone"]);
 var PROTO_POLLUTION_KEYS2 = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
 var STAMP_DEDUP_MAX_ENTRIES = 200;
 var TOOL_SUMMARY_MAX_LEN = 80;
@@ -585,6 +620,8 @@ function readStampDedup(filePath) {
       const entry = raw.byConversation[key];
       if (!isPlainRecord2(entry)) continue;
       const turnEpoch = typeof entry.turnEpoch === "number" && Number.isFinite(entry.turnEpoch) ? Math.trunc(entry.turnEpoch) : void 0;
+      const lastOrchestratorCombo = typeof entry.lastOrchestratorCombo === "string" && entry.lastOrchestratorCombo.trim() !== "" ? entry.lastOrchestratorCombo.trim() : void 0;
+      const lastOrchestratorRole = typeof entry.lastOrchestratorRole === "string" && VALID_ORCHESTRATOR_ROLES.has(entry.lastOrchestratorRole) ? entry.lastOrchestratorRole : void 0;
       byConversation[key] = {
         lastInvocationNum: typeof entry.lastInvocationNum === "number" && Number.isFinite(entry.lastInvocationNum) ? Math.trunc(entry.lastInvocationNum) : 0,
         lastServedModel: typeof entry.lastServedModel === "string" ? entry.lastServedModel : "",
@@ -592,7 +629,9 @@ function readStampDedup(filePath) {
         lastContextAlertPct: typeof entry.lastContextAlertPct === "number" && Number.isFinite(entry.lastContextAlertPct) ? entry.lastContextAlertPct : 0,
         lastQuotaAlerted: entry.lastQuotaAlerted === true,
         updatedAt: typeof entry.updatedAt === "string" ? entry.updatedAt : (/* @__PURE__ */ new Date(0)).toISOString(),
-        ...turnEpoch !== void 0 ? { turnEpoch } : {}
+        ...turnEpoch !== void 0 ? { turnEpoch } : {},
+        ...lastOrchestratorCombo !== void 0 ? { lastOrchestratorCombo } : {},
+        ...lastOrchestratorRole !== void 0 ? { lastOrchestratorRole } : {}
       };
     }
   }
@@ -709,6 +748,19 @@ function evaluatePostInvocationStamp(params) {
   const sameModelViaMap = prevMapEntry !== null && node?.servedModel?.modelEnum !== void 0 && node.servedModel.modelEnum !== "" && prevMapEntry.modelEnum === node.servedModel.modelEnum && prevMapEntry.label === node.servedModel.displayName;
   const modelChanged = servedModelId !== "" && existing !== void 0 && existing.lastServedModel !== "" && servedModelId !== existing.lastServedModel && !sameModelViaMap;
   const hasRetryOrFallback = retryCount > 0 || routingStatus === "retrying" || routingStatus === "mismatch_or_fallback";
+  const currentOrchestratorMeta = node?.orchestratorMeta;
+  const isNormalRelay = Boolean(
+    currentOrchestratorMeta && isNormalOrchestratorTransition(currentOrchestratorMeta.transitionKind)
+  );
+  const isOrchestratorCombo = isOrchestratorRequestedModel(node?.requestedModel?.raw) || isOrchestratorRequestedModel(node?.requestedModel?.displayName);
+  const plannerLabel = currentOrchestratorMeta?.plannerModelLabel?.trim() || "";
+  const executorLabel = currentOrchestratorMeta?.executorModelLabel?.trim() || "";
+  const comboKey = plannerLabel && executorLabel && (isOrchestratorCombo || currentOrchestratorMeta) ? [plannerLabel, executorLabel].sort().join("<->") : "";
+  const comboChanged = Boolean(
+    comboKey && existing?.lastOrchestratorCombo && comboKey !== existing.lastOrchestratorCombo
+  );
+  const isFallbackDowngrade = currentOrchestratorMeta?.transitionKind === "fallback_downgrade";
+  const suppressNormalRelay = modelChanged && isNormalRelay && !config.stampOnOrchestratorHandoff;
   const contextCrossed = contextPct > ctxTriggerPct && (!existing || existing.lastContextAlertPct <= ctxTriggerPct);
   const quotaCrossed = gemini5hRemainingPct !== null && gemini5hRemainingPct < quotaTriggerPct && (!existing || !existing.lastQuotaAlerted);
   let stampReason = null;
@@ -716,16 +768,22 @@ function evaluatePostInvocationStamp(params) {
     stampReason = "every-turn";
   } else if (isTurn1) {
     stampReason = "turn_1";
-  } else if (modelChanged) {
-    stampReason = "model_changed";
-  } else if (hasRetryOrFallback) {
+  } else if (isFallbackDowngrade || hasRetryOrFallback) {
     stampReason = "retry_or_fallback";
+  } else if (comboChanged) {
+    stampReason = "orchestrator_combo_changed";
+  } else if (modelChanged && isNormalRelay && config.stampOnOrchestratorHandoff) {
+    stampReason = "orchestrator_handoff";
+  } else if (modelChanged && !suppressNormalRelay) {
+    stampReason = "model_changed";
   } else if (contextCrossed) {
     stampReason = "context_high";
   } else if (quotaCrossed) {
     stampReason = "quota_low";
   }
   const nextQuotaAlerted = gemini5hRemainingPct !== null ? gemini5hRemainingPct < quotaTriggerPct : existing?.lastQuotaAlerted ?? false;
+  const nextOrchestratorCombo = comboKey || existing?.lastOrchestratorCombo;
+  const nextOrchestratorRole = currentOrchestratorMeta?.orchestratorRole ?? existing?.lastOrchestratorRole;
   if (!stampReason) {
     const nextTurnEpoch2 = existing ? Math.max(
       1,
@@ -733,20 +791,24 @@ function evaluatePostInvocationStamp(params) {
       existing.lastInvocationNum,
       params.invocationNum ?? 0
     ) : 1;
-    if (existing && (existing.lastContextAlertPct !== contextPct || existing.lastQuotaAlerted !== nextQuotaAlerted || existing.turnEpoch !== nextTurnEpoch2)) {
+    const nextServedModel = suppressNormalRelay ? servedModelId || existing?.lastServedModel || "" : existing?.lastServedModel ?? "";
+    if (existing && (existing.lastContextAlertPct !== contextPct || existing.lastQuotaAlerted !== nextQuotaAlerted || existing.turnEpoch !== nextTurnEpoch2 || existing.lastServedModel !== nextServedModel || existing.lastOrchestratorCombo !== nextOrchestratorCombo || existing.lastOrchestratorRole !== nextOrchestratorRole)) {
       dedup.byConversation[params.conversationId] = {
         ...existing,
+        lastServedModel: nextServedModel,
         lastContextAlertPct: contextPct,
         lastQuotaAlerted: nextQuotaAlerted,
         turnEpoch: nextTurnEpoch2,
-        updatedAt: params.nowIso
+        updatedAt: params.nowIso,
+        ...nextOrchestratorCombo !== void 0 ? { lastOrchestratorCombo: nextOrchestratorCombo } : {},
+        ...nextOrchestratorRole !== void 0 ? { lastOrchestratorRole: nextOrchestratorRole } : {}
       };
       dedup.byConversation = pruneStampDedup(dedup.byConversation, params.conversationId);
       writeJsonAtomic(paths.stampDedup, dedup);
     }
     return { stdout: {}, stamped: false, stampReason: null };
   }
-  const userMarkdown = formatInlineTurnStamp({
+  const baseMarkdown = formatInlineTurnStamp({
     modelDisplayName: servedDisplayName,
     responseModel,
     requestedLabel,
@@ -758,6 +820,13 @@ function evaluatePostInvocationStamp(params) {
     gemini5hRemainingPct,
     stampContextTriggerPct: ctxTriggerPct,
     quotaLowTriggerPct: quotaTriggerPct
+  });
+  const userMarkdown = decorateOrchestratorStamp(baseMarkdown, {
+    stampReason,
+    transitionKind: currentOrchestratorMeta?.transitionKind,
+    plannerLabel,
+    executorLabel,
+    isFallbackDowngrade
   });
   const nextTurnEpoch = Math.max(
     1,
@@ -772,7 +841,9 @@ function evaluatePostInvocationStamp(params) {
     lastContextAlertPct: contextPct,
     lastQuotaAlerted: nextQuotaAlerted,
     turnEpoch: nextTurnEpoch,
-    updatedAt: params.nowIso
+    updatedAt: params.nowIso,
+    ...nextOrchestratorCombo !== void 0 ? { lastOrchestratorCombo: nextOrchestratorCombo } : {},
+    ...nextOrchestratorRole !== void 0 ? { lastOrchestratorRole: nextOrchestratorRole } : {}
   };
   dedup.byConversation = pruneStampDedup(dedup.byConversation, params.conversationId);
   writeJsonAtomic(paths.stampDedup, dedup);
@@ -792,6 +863,21 @@ function evaluatePostInvocationStamp(params) {
     stamped: true,
     stampReason
   };
+}
+function decorateOrchestratorStamp(markdown, meta) {
+  const linkSuffix = ` \xB7 [Model Pulse](${CANONICAL_HUD_URI})`;
+  let body = markdown.endsWith(linkSuffix) ? markdown.slice(0, markdown.length - linkSuffix.length) : markdown;
+  if (meta.stampReason === "orchestrator_handoff") {
+    body = body.replace(/^(?:⚡|🔀)/, "\u{1F504}");
+    const relayTag = meta.transitionKind === "orchestrator_review" ? "EXEC \u2192 PLAN" : "PLAN \u2192 EXEC";
+    body = `${body} \xB7 ${relayTag}`;
+  } else if (meta.stampReason === "orchestrator_combo_changed" && meta.plannerLabel && meta.executorLabel) {
+    body = `${body} \xB7 Relay ${escapeMarkdown(meta.plannerLabel)} \u21C4 ${escapeMarkdown(meta.executorLabel)}`;
+  } else if (meta.isFallbackDowngrade) {
+    body = body.replace(/^(?:⚡|🔀|🔄)/, "\u26A0");
+    body = `${body} \xB7 Fallback`;
+  }
+  return `${body}${linkSuffix}`;
 }
 function processHookPayload(rawStdin, options) {
   const startNs = process.hrtime.bigint();

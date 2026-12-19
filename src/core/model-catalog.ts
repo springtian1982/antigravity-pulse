@@ -13,6 +13,7 @@ import type {
   ModelTier,
 } from '../types/telemetry';
 import { computeRetryCount, toIntToken } from './formatters';
+import { isOrchestratorRequestedModel } from './orchestrator-detector';
 
 export interface ModelCatalog {
   defaultModelEnum: string | null;
@@ -734,16 +735,26 @@ export function reconcileRequestedVsServed(
     routingStatus = 'unknown';
   } else {
     const reqLower = requestedModel.raw.toLowerCase();
+    const isOrchestratorReq =
+      decodedReq?.isOrchestrator === true ||
+      isOrchestratorRequestedModel(requestedModel.raw) ||
+      isOrchestratorRequestedModel(requestedModel.displayName) ||
+      (params.requestedSource === 'orchestrator' && isOrchestratorRequestedModel(customModelEnum));
     const isDynamicAlias =
       requestedModel.raw === 'unknown' ||
-      decodedReq?.isOrchestrator === true ||
+      isOrchestratorReq ||
       reqLower === 'auto' ||
       reqLower === 'inherit' ||
-      reqLower === 'pro' ||
-      /orchestrator/i.test(requestedModel.displayName);
+      reqLower === 'pro';
 
     if (isDynamicAlias) {
-      routingStatus = 'routed';
+      routingStatus =
+        isOrchestratorReq &&
+        servedModel.modelEnum.toLowerCase() === reqLower &&
+        reqLower !== 'auto' &&
+        reqLower !== 'inherit'
+          ? 'matched'
+          : 'routed';
     } else if (!decodedReq && /^MODEL_PLACEHOLDER_/i.test(requestedModel.raw)) {
       routingStatus =
         servedModel.modelEnum.toLowerCase() === reqLower ||

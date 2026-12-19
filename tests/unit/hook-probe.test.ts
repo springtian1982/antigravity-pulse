@@ -4,7 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { processHookPayload } from '../../src/hook/hook-probe';
-import { saveConfig, DEFAULT_PULSE_USER_CONFIG } from '../../src/state/config-store';
+import {
+  DEFAULT_PULSE_USER_CONFIG,
+  loadConfig,
+  saveConfig,
+  validateConfigPatch,
+} from '../../src/state/config-store';
 import {
   getStatePaths,
   writeJsonAtomic,
@@ -870,5 +875,427 @@ describe('hook-probe fault isolation & zero-network invariants (L-006, RTM-24)',
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+});
+
+describe('hook-probe Orchestrator smart handoff suppression & v0.1.x config backfill (D-013, RTM-38)', () => {
+  it('backfills stampOnOrchestratorHandoff=false on v0.1.x config.json and rejects non-boolean patches', () => {
+    const stateDir = makeTempDir();
+    const paths = getStatePaths(stateDir);
+    writeFileSync(
+      paths.configPath,
+      JSON.stringify({
+        version: 1,
+        inlineStampMode: 'smart',
+        hudSortMode: 'active-first',
+        timelineScope: 'tree',
+        smartThresholds: DEFAULT_PULSE_USER_CONFIG.smartThresholds,
+        pollIntervalsMs: DEFAULT_PULSE_USER_CONFIG.pollIntervalsMs,
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      }),
+      'utf8'
+    );
+
+    const loaded = loadConfig(stateDir);
+    assert.equal(loaded.version, 1);
+    assert.equal(loaded.stampOnOrchestratorHandoff, false);
+    assert.throws(
+      () => validateConfigPatch({ stampOnOrchestratorHandoff: 'true' }),
+      /expected boolean/i
+    );
+  });
+
+  it('suppresses routine PLAN<->EXEC relays when stampOnOrchestratorHandoff=false while alerting combo change, fallback, retry, CTX, and quota', () => {
+    const stateDir = makeTempDir();
+    const cid = makeUuid(77);
+    const paths = getStatePaths(stateDir);
+    saveConfig({ ...DEFAULT_PULSE_USER_CONFIG, inlineStampMode: 'smart', stampOnOrchestratorHandoff: false }, stateDir);
+
+    // Turn 1: establishes combo baseline Neon <-> Helium
+    writeSnapshotFixture(stateDir, cid, {
+      requestedModel: {
+        raw: 'MODEL_PLACEHOLDER_M537',
+        displayName: 'Orchestrator (Neon)',
+        modelId: 'gemini-pro-orchestrator-neon',
+        source: 'orchestrator',
+      },
+      servedModel: {
+        responseModel: 'gemini-4-neon',
+        displayName: 'Gemini Neon (High)',
+        modelEnum: 'MODEL_PLACEHOLDER_M532',
+        family: 'gemini',
+        effortTier: 'high',
+        tier: 'apex',
+      },
+      routingStatus: 'routed',
+      orchestratorMeta: {
+        orchestratorRole: 'planner',
+        transitionKind: 'none',
+        plannerModelLabel: 'Gemini Neon (High)',
+        executorModelLabel: 'Gemini Helium (High)',
+      },
+    });
+    const t1 = processHookPayload(
+      JSON.stringify({ hookEventName: 'PostInvocation', conversationId: cid, invocationNum: 1 }),
+      { overrideStateDir: stateDir, nowMs: 1_700_000_001_000 }
+    );
+    assert.equal(t1.stamped, true);
+    assert.equal(t1.stampReason, 'turn_1');
+
+    // Turn 2: normal handoff Neon -> Helium -> SUPPRESSED
+    writeSnapshotFixture(stateDir, cid, {
+      requestedModel: {
+        raw: 'MODEL_PLACEHOLDER_M537',
+        displayName: 'Orchestrator (Neon)',
+        modelId: 'gemini-pro-orchestrator-neon',
+        source: 'orchestrator',
+      },
+      servedModel: {
+        responseModel: 'gemini-4-helium',
+        displayName: 'Gemini Helium (High)',
+        modelEnum: 'MODEL_PLACEHOLDER_M556',
+        family: 'gemini',
+        effortTier: 'high',
+        tier: 'workhorse',
+      },
+      routingStatus: 'routed',
+      orchestratorMeta: {
+        orchestratorRole: 'executor',
+        transitionKind: 'orchestrator_handoff',
+        plannerModelLabel: 'Gemini Neon (High)',
+        executorModelLabel: 'Gemini Helium (High)',
+      },
+    });
+    const t2 = processHookPayload(
+      JSON.stringify({ hookEventName: 'PostInvocation', conversationId: cid, invocationNum: 2 }),
+      { overrideStateDir: stateDir, nowMs: 1_700_000_002_000 }
+    );
+    assert.equal(t2.stamped, false);
+    assert.deepEqual(t2.stdout, {});
+
+    // Verify dedup silently tracked new servedModel and role
+    const dedupAfterT2 = JSON.parse(readFileSync(paths.stampDedup, 'utf8')) as {
+      byConversation: Record<string, { lastServedModel: string; lastOrchestratorRole?: string; lastOrchestratorCombo?: string }>;
+    };
+    assert.equal(dedupAfterT2.byConversation[cid].lastServedModel, 'gemini-4-helium');
+    assert.equal(dedupAfterT2.byConversation[cid].lastOrchestratorRole, 'executor');
+    assert.equal(
+      dedupAfterT2.byConversation[cid].lastOrchestratorCombo,
+      'Gemini Helium (High)<->Gemini Neon (High)'
+    );
+
+    // Turn 3: normal review Helium -> Neon -> SUPPRESSED
+    writeSnapshotFixture(stateDir, cid, {
+      requestedModel: {
+        raw: 'MODEL_PLACEHOLDER_M537',
+        displayName: 'Orchestrator (Neon)',
+        modelId: 'gemini-pro-orchestrator-neon',
+        source: 'orchestrator',
+      },
+      servedModel: {
+        responseModel: 'gemini-4-neon',
+        displayName: 'Gemini Neon (High)',
+        modelEnum: 'MODEL_PLACEHOLDER_M532',
+        family: 'gemini',
+        effortTier: 'high',
+        tier: 'apex',
+      },
+      routingStatus: 'routed',
+      orchestratorMeta: {
+        orchestratorRole: 'planner',
+        transitionKind: 'orchestrator_review',
+        plannerModelLabel: 'Gemini Neon (High)',
+        executorModelLabel: 'Gemini Helium (High)',
+      },
+    });
+    const t3 = processHookPayload(
+      JSON.stringify({ hookEventName: 'PostInvocation', conversationId: cid, invocationNum: 3 }),
+      { overrideStateDir: stateDir, nowMs: 1_700_000_003_000 }
+    );
+    assert.equal(t3.stamped, false);
+
+    // Turn 4: combo changed (Neon<->Helium -> Carbon<->Hydrogen) -> STAMPS
+    writeSnapshotFixture(stateDir, cid, {
+      requestedModel: {
+        raw: 'MODEL_PLACEHOLDER_M667',
+        displayName: 'Orchestrator (Carbon)',
+        modelId: 'gemini-pro-orchestrator',
+        source: 'orchestrator',
+      },
+      servedModel: {
+        responseModel: 'gemini-4-carbon',
+        displayName: 'Gemini 4 Carbon (High)',
+        modelEnum: 'MODEL_PLACEHOLDER_M427',
+        family: 'gemini',
+        effortTier: 'high',
+        tier: 'apex',
+      },
+      routingStatus: 'routed',
+      orchestratorMeta: {
+        orchestratorRole: 'planner',
+        transitionKind: 'none',
+        plannerModelLabel: 'Gemini 4 Carbon (High)',
+        executorModelLabel: 'Gemini Hydrogen (High)',
+      },
+    });
+    const t4 = processHookPayload(
+      JSON.stringify({ hookEventName: 'PostInvocation', conversationId: cid, invocationNum: 4 }),
+      { overrideStateDir: stateDir, nowMs: 1_700_000_004_000 }
+    );
+    assert.equal(t4.stamped, true);
+    assert.equal(t4.stampReason, 'orchestrator_combo_changed');
+
+    // Turn 5: fallback_downgrade -> STAMPS with ⚠
+    writeSnapshotFixture(stateDir, cid, {
+      requestedModel: {
+        raw: 'MODEL_PLACEHOLDER_M667',
+        displayName: 'Orchestrator (Carbon)',
+        modelId: 'gemini-pro-orchestrator',
+        source: 'orchestrator',
+      },
+      servedModel: {
+        responseModel: 'gemini-4-hydrogen',
+        displayName: 'Gemini Hydrogen (High)',
+        modelEnum: 'MODEL_PLACEHOLDER_M525',
+        family: 'gemini',
+        effortTier: 'high',
+        tier: 'workhorse',
+      },
+      routingStatus: 'routed',
+      orchestratorMeta: {
+        orchestratorRole: 'executor',
+        transitionKind: 'fallback_downgrade',
+        plannerModelLabel: 'Gemini 4 Carbon (High)',
+        executorModelLabel: 'Gemini Hydrogen (High)',
+      },
+    });
+    const t5 = processHookPayload(
+      JSON.stringify({ hookEventName: 'PostInvocation', conversationId: cid, invocationNum: 5 }),
+      { overrideStateDir: stateDir, nowMs: 1_700_000_005_000 }
+    );
+    assert.equal(t5.stamped, true);
+    assert.equal(t5.stampReason, 'retry_or_fallback');
+    assert.ok('injectSteps' in t5.stdout);
+    assert.ok(t5.stdout.injectSteps[0].systemMessage.metadata.user_markdown.startsWith('⚠'));
+    assert.ok(
+      t5.stdout.injectSteps[0].systemMessage.metadata.user_markdown.includes('Fallback')
+    );
+
+    // Turn 6: retryCount > 0 -> STAMPS
+    writeSnapshotFixture(stateDir, cid, {
+      requestedModel: {
+        raw: 'MODEL_PLACEHOLDER_M667',
+        displayName: 'Orchestrator (Carbon)',
+        modelId: 'gemini-pro-orchestrator',
+        source: 'orchestrator',
+      },
+      servedModel: {
+        responseModel: 'gemini-4-carbon',
+        displayName: 'Gemini 4 Carbon (High)',
+        modelEnum: 'MODEL_PLACEHOLDER_M427',
+        family: 'gemini',
+        effortTier: 'high',
+        tier: 'apex',
+      },
+      routingStatus: 'retrying',
+      retryCount: 1,
+      orchestratorMeta: {
+        orchestratorRole: 'planner',
+        transitionKind: 'orchestrator_review',
+        plannerModelLabel: 'Gemini 4 Carbon (High)',
+        executorModelLabel: 'Gemini Hydrogen (High)',
+      },
+    });
+    const t6 = processHookPayload(
+      JSON.stringify({ hookEventName: 'PostInvocation', conversationId: cid, invocationNum: 6 }),
+      { overrideStateDir: stateDir, nowMs: 1_700_000_006_000 }
+    );
+    assert.equal(t6.stamped, true);
+    assert.equal(t6.stampReason, 'retry_or_fallback');
+
+    // Turn 7: normal handoff crossing CTX > 75% STILL emits context_high alert
+    writeSnapshotFixture(stateDir, cid, {
+      requestedModel: {
+        raw: 'MODEL_PLACEHOLDER_M667',
+        displayName: 'Orchestrator (Carbon)',
+        modelId: 'gemini-pro-orchestrator',
+        source: 'orchestrator',
+      },
+      servedModel: {
+        responseModel: 'gemini-4-hydrogen',
+        displayName: 'Gemini Hydrogen (High)',
+        modelEnum: 'MODEL_PLACEHOLDER_M525',
+        family: 'gemini',
+        effortTier: 'high',
+        tier: 'workhorse',
+      },
+      routingStatus: 'routed',
+      contextWindow: {
+        estimatedTokensUsed: 200_000,
+        maxContextTokens: 256_000,
+        pct: 78.1,
+        level: 'warn_70',
+      },
+      orchestratorMeta: {
+        orchestratorRole: 'executor',
+        transitionKind: 'orchestrator_handoff',
+        plannerModelLabel: 'Gemini 4 Carbon (High)',
+        executorModelLabel: 'Gemini Hydrogen (High)',
+      },
+    });
+    const t7 = processHookPayload(
+      JSON.stringify({ hookEventName: 'PostInvocation', conversationId: cid, invocationNum: 7 }),
+      { overrideStateDir: stateDir, nowMs: 1_700_000_007_000 }
+    );
+    assert.equal(t7.stamped, true);
+    assert.equal(t7.stampReason, 'context_high');
+
+    // Turn 8: normal review crossing 5h quota < 20% STILL emits quota_low alert
+    writeSnapshotFixture(
+      stateDir,
+      cid,
+      {
+        requestedModel: {
+          raw: 'MODEL_PLACEHOLDER_M667',
+          displayName: 'Orchestrator (Carbon)',
+          modelId: 'gemini-pro-orchestrator',
+          source: 'orchestrator',
+        },
+        servedModel: {
+          responseModel: 'gemini-4-carbon',
+          displayName: 'Gemini 4 Carbon (High)',
+          modelEnum: 'MODEL_PLACEHOLDER_M427',
+          family: 'gemini',
+          effortTier: 'high',
+          tier: 'apex',
+        },
+        routingStatus: 'routed',
+        contextWindow: {
+          estimatedTokensUsed: 200_000,
+          maxContextTokens: 256_000,
+          pct: 78.1,
+          level: 'warn_70',
+        },
+        orchestratorMeta: {
+          orchestratorRole: 'planner',
+          transitionKind: 'orchestrator_review',
+          plannerModelLabel: 'Gemini 4 Carbon (High)',
+          executorModelLabel: 'Gemini Hydrogen (High)',
+        },
+      },
+      18.5
+    );
+    const t8 = processHookPayload(
+      JSON.stringify({ hookEventName: 'PostInvocation', conversationId: cid, invocationNum: 8 }),
+      { overrideStateDir: stateDir, nowMs: 1_700_000_008_000 }
+    );
+    assert.equal(t8.stamped, true);
+    assert.equal(t8.stampReason, 'quota_low');
+
+    // Turn 9: with stampOnOrchestratorHandoff=true on a healthy relay, normal handoff STAMPS with 🔄 & canonical URI
+    saveConfig({ ...DEFAULT_PULSE_USER_CONFIG, inlineStampMode: 'smart', stampOnOrchestratorHandoff: true }, stateDir);
+    writeSnapshotFixture(
+      stateDir,
+      cid,
+      {
+        requestedModel: {
+          raw: 'MODEL_PLACEHOLDER_M667',
+          displayName: 'Orchestrator (Carbon)',
+          modelId: 'gemini-pro-orchestrator',
+          source: 'orchestrator',
+        },
+        servedModel: {
+          responseModel: 'gemini-4-hydrogen',
+          displayName: 'Gemini Hydrogen (High)',
+          modelEnum: 'MODEL_PLACEHOLDER_M525',
+          family: 'gemini',
+          effortTier: 'high',
+          tier: 'workhorse',
+        },
+        routingStatus: 'routed',
+        contextWindow: {
+          estimatedTokensUsed: 76_800,
+          maxContextTokens: 256_000,
+          pct: 30,
+          level: 'normal',
+        },
+        orchestratorMeta: {
+          orchestratorRole: 'executor',
+          transitionKind: 'orchestrator_handoff',
+          plannerModelLabel: 'Gemini 4 Carbon (High)',
+          executorModelLabel: 'Gemini Hydrogen (High)',
+        },
+      },
+      80.0
+    );
+    const t9 = processHookPayload(
+      JSON.stringify({ hookEventName: 'PostInvocation', conversationId: cid, invocationNum: 9 }),
+      { overrideStateDir: stateDir, nowMs: 1_700_000_009_000 }
+    );
+    assert.equal(t9.stamped, true);
+    assert.equal(t9.stampReason, 'orchestrator_handoff');
+    assert.ok('injectSteps' in t9.stdout);
+    const md9 = t9.stdout.injectSteps[0].systemMessage.metadata.user_markdown;
+    assert.equal(t9.stdout.injectSteps[0].systemMessage.systemMessage, '');
+    assert.ok(md9.startsWith('🔄'), `Expected 🔄 prefix on healthy handoff, got: ${md9}`);
+    assert.ok(md9.includes('PLAN → EXEC'));
+    assert.ok(md9.endsWith('[Model Pulse](sidecar://antigravity-pulse/pulse_cockpit/hud)'));
+
+    // Turn 10: forced review while CTX > 75% preserves ⚠ warning icon AND includes EXEC → PLAN
+    writeSnapshotFixture(
+      stateDir,
+      cid,
+      {
+        requestedModel: {
+          raw: 'MODEL_PLACEHOLDER_M667',
+          displayName: 'Orchestrator (Carbon)',
+          modelId: 'gemini-pro-orchestrator',
+          source: 'orchestrator',
+        },
+        servedModel: {
+          responseModel: 'gemini-4-carbon',
+          displayName: 'Gemini 4 Carbon (High)',
+          modelEnum: 'MODEL_PLACEHOLDER_M427',
+          family: 'gemini',
+          effortTier: 'high',
+          tier: 'apex',
+        },
+        routingStatus: 'routed',
+        contextWindow: {
+          estimatedTokensUsed: 200_000,
+          maxContextTokens: 256_000,
+          pct: 78.1,
+          level: 'warn_70',
+        },
+        orchestratorMeta: {
+          orchestratorRole: 'planner',
+          transitionKind: 'orchestrator_review',
+          plannerModelLabel: 'Gemini 4 Carbon (High)',
+          executorModelLabel: 'Gemini Hydrogen (High)',
+        },
+      },
+      80.0
+    );
+    const t10 = processHookPayload(
+      JSON.stringify({ hookEventName: 'PostInvocation', conversationId: cid, invocationNum: 10 }),
+      { overrideStateDir: stateDir, nowMs: 1_700_000_010_000 }
+    );
+    assert.equal(t10.stamped, true);
+    assert.equal(t10.stampReason, 'orchestrator_handoff');
+    assert.ok('injectSteps' in t10.stdout);
+    const md10 = t10.stdout.injectSteps[0].systemMessage.metadata.user_markdown;
+    assert.ok(md10.startsWith('⚠'), `Expected ⚠ prefix when CTX > 75%, got: ${md10}`);
+    assert.ok(md10.includes('EXEC → PLAN'));
+    assert.ok(md10.endsWith('[Model Pulse](sidecar://antigravity-pulse/pulse_cockpit/hud)'));
+  });
+
+  it('keeps hook-probe and orchestrator-detector free of node:crypto imports (D-010, L-020)', () => {
+    const repoRoot = process.cwd();
+    const hookSrc = readFileSync(path.join(repoRoot, 'src', 'hook', 'hook-probe.ts'), 'utf8');
+    const detSrc = readFileSync(path.join(repoRoot, 'src', 'core', 'orchestrator-detector.ts'), 'utf8');
+    const stateSrc = readFileSync(path.join(repoRoot, 'src', 'state', 'state-dir.ts'), 'utf8');
+    assert.equal(/node:crypto/.test(hookSrc), false);
+    assert.equal(/node:crypto/.test(detSrc), false);
+    assert.equal(/node:crypto/.test(stateSrc), false);
   });
 });

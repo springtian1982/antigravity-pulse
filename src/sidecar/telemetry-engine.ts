@@ -1018,11 +1018,13 @@ export class TelemetryEngine {
       generatorMetadataByCascade: this.generatorMetadataByCascade,
       modelCatalog: this.modelCatalog,
       turnDeltaQuotaByKey: this.turnDeltaQuotaByKey,
+      stepsByCascade: this.stepsByCascade,
     });
-    const semanticPayload = {
+    const semanticPayload: Omit<TimelineSnapshotResponse, 'etag' | 'generatedAt' | 'unchanged'> = {
       rootCascadeId: result.rootCascadeId,
       scope: result.scope,
       turns: result.turns,
+      ...(result.orchestratorSplit ? { orchestratorSplit: result.orchestratorSplit } : {}),
     };
     const etag = computeDeterministicEtag(semanticPayload);
     if (isEtagMatch(clientEtag, etag)) {

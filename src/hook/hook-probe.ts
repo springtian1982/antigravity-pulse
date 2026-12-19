@@ -1,5 +1,9 @@
 import { readFileSync } from 'node:fs';
-import { formatInlineTurnStamp } from '../core/formatters';
+import { CANONICAL_HUD_URI, escapeMarkdown, formatInlineTurnStamp } from '../core/formatters';
+import {
+  isNormalOrchestratorTransition,
+  isOrchestratorRequestedModel,
+} from '../core/orchestrator-detector';
 import { loadConfig } from '../state/config-store';
 import {
   appendRingLine,
@@ -13,7 +17,13 @@ import {
   type StampDedupEntry,
 } from '../state/state-dir';
 import type { HookEventName, HookStdinPayload, HookStdoutResponse } from '../types/rpc';
-import type { CascadeNodeView, HookRingEvent, ModelConfigEntry } from '../types/telemetry';
+import type {
+  CascadeNodeView,
+  HookRingEvent,
+  ModelConfigEntry,
+  OrchestratorRole,
+  TurnTransitionKind,
+} from '../types/telemetry';
 
 export interface HookProbeOptions {
   overrideStateDir?: string;
@@ -30,6 +40,8 @@ export interface HookProbeResult {
 
 interface InternalStampDedupEntry extends StampDedupEntry {
   turnEpoch?: number;
+  lastOrchestratorCombo?: string;
+  lastOrchestratorRole?: OrchestratorRole;
 }
 
 interface InternalStampDedupFile {
@@ -44,6 +56,8 @@ const KNOWN_HOOK_EVENTS = new Set<HookEventName>([
   'PostToolUse',
   'Stop',
 ]);
+
+const VALID_ORCHESTRATOR_ROLES = new Set<OrchestratorRole>(['planner', 'executor', 'standalone']);
 
 const PROTO_POLLUTION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const STAMP_DEDUP_MAX_ENTRIES = 200;
@@ -239,6 +253,15 @@ function readStampDedup(filePath: string): InternalStampDedupFile {
         typeof entry.turnEpoch === 'number' && Number.isFinite(entry.turnEpoch)
           ? Math.trunc(entry.turnEpoch)
           : undefined;
+      const lastOrchestratorCombo =
+        typeof entry.lastOrchestratorCombo === 'string' && entry.lastOrchestratorCombo.trim() !== ''
+          ? entry.lastOrchestratorCombo.trim()
+          : undefined;
+      const lastOrchestratorRole =
+        typeof entry.lastOrchestratorRole === 'string' &&
+        VALID_ORCHESTRATOR_ROLES.has(entry.lastOrchestratorRole as OrchestratorRole)
+          ? (entry.lastOrchestratorRole as OrchestratorRole)
+          : undefined;
       byConversation[key] = {
         lastInvocationNum:
           typeof entry.lastInvocationNum === 'number' && Number.isFinite(entry.lastInvocationNum)
@@ -254,6 +277,8 @@ function readStampDedup(filePath: string): InternalStampDedupFile {
         lastQuotaAlerted: entry.lastQuotaAlerted === true,
         updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : new Date(0).toISOString(),
         ...(turnEpoch !== undefined ? { turnEpoch } : {}),
+        ...(lastOrchestratorCombo !== undefined ? { lastOrchestratorCombo } : {}),
+        ...(lastOrchestratorRole !== undefined ? { lastOrchestratorRole } : {}),
       };
     }
   }
@@ -451,6 +476,26 @@ function evaluatePostInvocationStamp(params: {
     !sameModelViaMap;
   const hasRetryOrFallback =
     retryCount > 0 || routingStatus === 'retrying' || routingStatus === 'mismatch_or_fallback';
+  const currentOrchestratorMeta = node?.orchestratorMeta;
+  const isNormalRelay = Boolean(
+    currentOrchestratorMeta &&
+      isNormalOrchestratorTransition(currentOrchestratorMeta.transitionKind)
+  );
+  const isOrchestratorCombo =
+    isOrchestratorRequestedModel(node?.requestedModel?.raw) ||
+    isOrchestratorRequestedModel(node?.requestedModel?.displayName);
+  const plannerLabel = currentOrchestratorMeta?.plannerModelLabel?.trim() || '';
+  const executorLabel = currentOrchestratorMeta?.executorModelLabel?.trim() || '';
+  const comboKey =
+    plannerLabel && executorLabel && (isOrchestratorCombo || currentOrchestratorMeta)
+      ? [plannerLabel, executorLabel].sort().join('<->')
+      : '';
+  const comboChanged = Boolean(
+    comboKey && existing?.lastOrchestratorCombo && comboKey !== existing.lastOrchestratorCombo
+  );
+  const isFallbackDowngrade = currentOrchestratorMeta?.transitionKind === 'fallback_downgrade';
+  const suppressNormalRelay =
+    modelChanged && isNormalRelay && !config.stampOnOrchestratorHandoff;
   const contextCrossed =
     contextPct > ctxTriggerPct && (!existing || existing.lastContextAlertPct <= ctxTriggerPct);
   const quotaCrossed =
@@ -463,10 +508,14 @@ function evaluatePostInvocationStamp(params: {
     stampReason = 'every-turn';
   } else if (isTurn1) {
     stampReason = 'turn_1';
-  } else if (modelChanged) {
-    stampReason = 'model_changed';
-  } else if (hasRetryOrFallback) {
+  } else if (isFallbackDowngrade || hasRetryOrFallback) {
     stampReason = 'retry_or_fallback';
+  } else if (comboChanged) {
+    stampReason = 'orchestrator_combo_changed';
+  } else if (modelChanged && isNormalRelay && config.stampOnOrchestratorHandoff) {
+    stampReason = 'orchestrator_handoff';
+  } else if (modelChanged && !suppressNormalRelay) {
+    stampReason = 'model_changed';
   } else if (contextCrossed) {
     stampReason = 'context_high';
   } else if (quotaCrossed) {
@@ -477,6 +526,9 @@ function evaluatePostInvocationStamp(params: {
     gemini5hRemainingPct !== null
       ? gemini5hRemainingPct < quotaTriggerPct
       : (existing?.lastQuotaAlerted ?? false);
+  const nextOrchestratorCombo = comboKey || existing?.lastOrchestratorCombo;
+  const nextOrchestratorRole =
+    currentOrchestratorMeta?.orchestratorRole ?? existing?.lastOrchestratorRole;
 
   if (!stampReason) {
     const nextTurnEpoch = existing
@@ -489,18 +541,31 @@ function evaluatePostInvocationStamp(params: {
           params.invocationNum ?? 0
         )
       : 1;
+    const nextServedModel = suppressNormalRelay
+      ? servedModelId || existing?.lastServedModel || ''
+      : (existing?.lastServedModel ?? '');
     if (
       existing &&
       (existing.lastContextAlertPct !== contextPct ||
         existing.lastQuotaAlerted !== nextQuotaAlerted ||
-        existing.turnEpoch !== nextTurnEpoch)
+        existing.turnEpoch !== nextTurnEpoch ||
+        existing.lastServedModel !== nextServedModel ||
+        existing.lastOrchestratorCombo !== nextOrchestratorCombo ||
+        existing.lastOrchestratorRole !== nextOrchestratorRole)
     ) {
       dedup.byConversation[params.conversationId] = {
         ...existing,
+        lastServedModel: nextServedModel,
         lastContextAlertPct: contextPct,
         lastQuotaAlerted: nextQuotaAlerted,
         turnEpoch: nextTurnEpoch,
         updatedAt: params.nowIso,
+        ...(nextOrchestratorCombo !== undefined
+          ? { lastOrchestratorCombo: nextOrchestratorCombo }
+          : {}),
+        ...(nextOrchestratorRole !== undefined
+          ? { lastOrchestratorRole: nextOrchestratorRole }
+          : {}),
       };
       dedup.byConversation = pruneStampDedup(dedup.byConversation, params.conversationId);
       writeJsonAtomic(paths.stampDedup, dedup);
@@ -508,7 +573,7 @@ function evaluatePostInvocationStamp(params: {
     return { stdout: {}, stamped: false, stampReason: null };
   }
 
-  const userMarkdown = formatInlineTurnStamp({
+  const baseMarkdown = formatInlineTurnStamp({
     modelDisplayName: servedDisplayName,
     responseModel,
     requestedLabel,
@@ -520,6 +585,13 @@ function evaluatePostInvocationStamp(params: {
     gemini5hRemainingPct,
     stampContextTriggerPct: ctxTriggerPct,
     quotaLowTriggerPct: quotaTriggerPct,
+  });
+  const userMarkdown = decorateOrchestratorStamp(baseMarkdown, {
+    stampReason,
+    transitionKind: currentOrchestratorMeta?.transitionKind,
+    plannerLabel,
+    executorLabel,
+    isFallbackDowngrade,
   });
 
   const nextTurnEpoch = Math.max(
@@ -539,6 +611,12 @@ function evaluatePostInvocationStamp(params: {
     lastQuotaAlerted: nextQuotaAlerted,
     turnEpoch: nextTurnEpoch,
     updatedAt: params.nowIso,
+    ...(nextOrchestratorCombo !== undefined
+      ? { lastOrchestratorCombo: nextOrchestratorCombo }
+      : {}),
+    ...(nextOrchestratorRole !== undefined
+      ? { lastOrchestratorRole: nextOrchestratorRole }
+      : {}),
   };
   dedup.byConversation = pruneStampDedup(dedup.byConversation, params.conversationId);
   writeJsonAtomic(paths.stampDedup, dedup);
@@ -559,6 +637,36 @@ function evaluatePostInvocationStamp(params: {
     stamped: true,
     stampReason,
   };
+}
+
+function decorateOrchestratorStamp(
+  markdown: string,
+  meta: {
+    stampReason: string;
+    transitionKind?: TurnTransitionKind;
+    plannerLabel: string;
+    executorLabel: string;
+    isFallbackDowngrade: boolean;
+  }
+): string {
+  const linkSuffix = ` · [Model Pulse](${CANONICAL_HUD_URI})`;
+  let body = markdown.endsWith(linkSuffix)
+    ? markdown.slice(0, markdown.length - linkSuffix.length)
+    : markdown;
+
+  if (meta.stampReason === 'orchestrator_handoff') {
+    body = body.replace(/^(?:⚡|🔀)/, '🔄');
+    const relayTag =
+      meta.transitionKind === 'orchestrator_review' ? 'EXEC → PLAN' : 'PLAN → EXEC';
+    body = `${body} · ${relayTag}`;
+  } else if (meta.stampReason === 'orchestrator_combo_changed' && meta.plannerLabel && meta.executorLabel) {
+    body = `${body} · Relay ${escapeMarkdown(meta.plannerLabel)} ⇄ ${escapeMarkdown(meta.executorLabel)}`;
+  } else if (meta.isFallbackDowngrade) {
+    body = body.replace(/^(?:⚡|🔀|🔄)/, '⚠');
+    body = `${body} · Fallback`;
+  }
+
+  return `${body}${linkSuffix}`;
 }
 
 /**

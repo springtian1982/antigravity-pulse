@@ -139,6 +139,7 @@ var ALLOWED_ROOT_KEYS = /* @__PURE__ */ new Set([
   "inlineStampMode",
   "hudSortMode",
   "timelineScope",
+  "stampOnOrchestratorHandoff",
   "smartThresholds",
   "pollIntervalsMs"
 ]);
@@ -160,6 +161,7 @@ var DEFAULT_PULSE_USER_CONFIG = {
   inlineStampMode: "smart",
   hudSortMode: "active-first",
   timelineScope: "tree",
+  stampOnOrchestratorHandoff: false,
   smartThresholds: {
     contextWarnPct: 70,
     contextCriticalPct: 85,
@@ -237,6 +239,12 @@ function validateConfigPatch(patch) {
     }
     out.timelineScope = scope;
   }
+  if (Object.hasOwn(patch, "stampOnOrchestratorHandoff") && patch.stampOnOrchestratorHandoff !== void 0) {
+    if (typeof patch.stampOnOrchestratorHandoff !== "boolean") {
+      throw new ConfigValidationError("Invalid stampOnOrchestratorHandoff: expected boolean");
+    }
+    out.stampOnOrchestratorHandoff = patch.stampOnOrchestratorHandoff;
+  }
   if (Object.hasOwn(patch, "smartThresholds") && patch.smartThresholds !== void 0) {
     if (!isPlainRecord(patch.smartThresholds)) {
       throw new ConfigValidationError("smartThresholds must be an object");
@@ -301,6 +309,7 @@ function mergeConfig(base, patch) {
     inlineStampMode: patch.inlineStampMode ?? base.inlineStampMode,
     hudSortMode: patch.hudSortMode ?? base.hudSortMode,
     timelineScope: patch.timelineScope ?? base.timelineScope,
+    stampOnOrchestratorHandoff: patch.stampOnOrchestratorHandoff ?? base.stampOnOrchestratorHandoff,
     smartThresholds: {
       ...base.smartThresholds,
       ...patch.smartThresholds ?? {}
@@ -539,6 +548,394 @@ function parseDurationMs(raw) {
     match = DURATION_SEGMENT_RE.exec(trimmed);
   }
   return Number.isFinite(totalMs) && totalMs >= 0 ? Math.round(totalMs) : 0;
+}
+
+// src/core/orchestrator-detector.ts
+var ORCHESTRATOR_MODEL_ENUMS = /* @__PURE__ */ new Set([
+  "MODEL_PLACEHOLDER_M537",
+  // Orchestrator (Neon)
+  "MODEL_PLACEHOLDER_M667",
+  // Orchestrator (Carbon)
+  "MODEL_PLACEHOLDER_M669",
+  // Orchestrator (Plan-Execute)
+  "MODEL_PLACEHOLDER_M681"
+  // Orchestrator (Argon, legacy)
+]);
+var PLAN_REVIEW_RE = /\[plan review due\]/i;
+var EFFORT_RANK = {
+  xhigh: 4,
+  high: 3,
+  medium: 2,
+  low: 1,
+  minimal: 0,
+  flash: 0,
+  auto: 0,
+  unknown: 0
+};
+var TIER_RANK = {
+  apex: 3,
+  orchestrator: 2,
+  workhorse: 2,
+  fast: 1,
+  alert: 0
+};
+function isOrchestratorRequestedModel(rawOrLabel) {
+  if (!rawOrLabel || typeof rawOrLabel !== "string") {
+    return false;
+  }
+  const trimmed = rawOrLabel.trim();
+  if (!trimmed) {
+    return false;
+  }
+  return ORCHESTRATOR_MODEL_ENUMS.has(trimmed) || ORCHESTRATOR_MODEL_ENUMS.has(trimmed.toUpperCase()) || /orchestrator/i.test(trimmed);
+}
+function stepContainsPlanReviewHint(step) {
+  if (typeof step.metadata?.toolCall?.argumentsJson === "string") {
+    if (PLAN_REVIEW_RE.test(step.metadata.toolCall.argumentsJson)) {
+      return true;
+    }
+  }
+  if (typeof step.type === "string" && PLAN_REVIEW_RE.test(step.type)) {
+    return true;
+  }
+  const record = step;
+  for (const field of ["text", "content", "summary", "message", "prompt", "userInput", "plannerResponse"]) {
+    const val = record[field];
+    if (typeof val === "string" && PLAN_REVIEW_RE.test(val)) {
+      return true;
+    }
+  }
+  return false;
+}
+function extractTurnStepSignals(steps, stepIndices) {
+  if (!Array.isArray(steps) || steps.length === 0 || !Array.isArray(stepIndices) || stepIndices.length === 0) {
+    return { toolNames: [], hasPlanReviewHint: false };
+  }
+  const seenTools = /* @__PURE__ */ new Set();
+  const toolNames = [];
+  let hasPlanReviewHint = false;
+  for (const rawIdx of stepIndices) {
+    if (typeof rawIdx !== "number" || !Number.isFinite(rawIdx)) {
+      continue;
+    }
+    const idx = Math.trunc(rawIdx);
+    if (idx < 0 || idx >= steps.length) {
+      continue;
+    }
+    const step = steps[idx];
+    if (!step || typeof step !== "object") {
+      continue;
+    }
+    const toolName = step.metadata?.toolCall?.name;
+    if (typeof toolName === "string") {
+      const normalized = toolName.trim().toLowerCase();
+      if (normalized && !seenTools.has(normalized)) {
+        seenTools.add(normalized);
+        toolNames.push(normalized);
+      }
+    }
+    if (!hasPlanReviewHint && stepContainsPlanReviewHint(step)) {
+      hasPlanReviewHint = true;
+    }
+  }
+  return { toolNames, hasPlanReviewHint };
+}
+function getModelFamilyWeight(turn) {
+  const normalized = `${turn.servedDisplayName} ${turn.responseModel}`.toLowerCase().replace(/[\s._-]+/g, " ");
+  if (/\bcarbon\b/.test(normalized)) return 4;
+  if (/\bneon\b/.test(normalized)) return 3;
+  if (/\bopus\b/.test(normalized)) return 3;
+  if (/\bargon\b/.test(normalized)) return 3;
+  if (/\bhydrogen\b/.test(normalized)) return 2;
+  if (/\bhelium\b/.test(normalized)) return 2;
+  if (/\bsonnet\b/.test(normalized)) return 2;
+  if (/\bhaiku\b/.test(normalized)) return 1;
+  if (/\bflash\b/.test(normalized)) return 1;
+  return 0;
+}
+function getTurnModelKey(turn) {
+  const label = turn.servedDisplayName?.trim() || "";
+  const resp = turn.responseModel?.trim() || "";
+  return (label || resp || "unknown").toLowerCase();
+}
+function getTurnModelDisplay(turn) {
+  const label = turn.servedDisplayName?.trim() || "";
+  const resp = turn.responseModel?.trim() || "";
+  return label || resp || null;
+}
+function normalizeToolNames(names) {
+  if (!Array.isArray(names) || names.length === 0) {
+    return [];
+  }
+  const out = [];
+  for (const name of names) {
+    if (typeof name === "string") {
+      const normalized = name.trim().toLowerCase();
+      if (normalized) {
+        out.push(normalized);
+      }
+    }
+  }
+  return out;
+}
+function compareRankDesc(a, b) {
+  if (a.modelWeight !== b.modelWeight) {
+    return b.modelWeight - a.modelWeight;
+  }
+  if (a.effortWeight !== b.effortWeight) {
+    return b.effortWeight - a.effortWeight;
+  }
+  if (a.tierWeight !== b.tierWeight) {
+    return b.tierWeight - a.tierWeight;
+  }
+  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+}
+function safeNonNegative(value) {
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+function makeEmptySplitSummary() {
+  return {
+    isOrchestratorSession: false,
+    activeRole: "standalone",
+    plannerModel: null,
+    executorModel: null,
+    plannerTurns: 0,
+    executorTurns: 0,
+    plannerMs: 0,
+    executorMs: 0,
+    plannerTokens: 0,
+    executorTokens: 0,
+    handoffCount: 0,
+    reviewCount: 0
+  };
+}
+function detectSingleCascadeGroup(turns) {
+  let isOrchestratorSession = false;
+  const modelRanks = /* @__PURE__ */ new Map();
+  for (let i = 0; i < turns.length; i += 1) {
+    const turn = turns[i];
+    const prevSteps = normalizeToolNames(turn.prevTurnStepNames);
+    const currSteps = normalizeToolNames(turn.currTurnStepNames);
+    const hasHint = typeof turn.currTurnTextHint === "string" && PLAN_REVIEW_RE.test(turn.currTurnTextHint);
+    if (isOrchestratorRequestedModel(turn.requestedRaw) || isOrchestratorRequestedModel(turn.requestedDisplayName) || prevSteps.includes("exit_plan_mode") || prevSteps.includes("enter_plan_mode") || currSteps.includes("exit_plan_mode") || currSteps.includes("enter_plan_mode") || hasHint) {
+      isOrchestratorSession = true;
+    }
+    const key = getTurnModelKey(turn);
+    const label = getTurnModelDisplay(turn) ?? key;
+    const modelWeight = getModelFamilyWeight(turn);
+    const effortWeight = EFFORT_RANK[turn.effortTier] ?? 0;
+    const tierWeight = TIER_RANK[turn.tier] ?? 0;
+    const existing = modelRanks.get(key);
+    if (existing) {
+      existing.count += 1;
+      existing.lastIndex = i;
+      if (modelWeight > existing.modelWeight) existing.modelWeight = modelWeight;
+      if (effortWeight > existing.effortWeight) existing.effortWeight = effortWeight;
+      if (tierWeight > existing.tierWeight) existing.tierWeight = tierWeight;
+    } else {
+      modelRanks.set(key, {
+        key,
+        label,
+        modelWeight,
+        effortWeight,
+        tierWeight,
+        count: 1,
+        lastIndex: i
+      });
+    }
+  }
+  const rankedModels = Array.from(modelRanks.values()).sort(compareRankDesc);
+  const hasDualModelPair = isOrchestratorSession && rankedModels.length >= 2;
+  const highestModelKey = hasDualModelPair ? rankedModels[0].key : null;
+  const assignedRoles = new Array(turns.length);
+  const assignedTransitions = new Array(turns.length);
+  let prevRole = null;
+  let prevModelKey = null;
+  for (let i = 0; i < turns.length; i += 1) {
+    const turn = turns[i];
+    const prevTurn = i > 0 ? turns[i - 1] : null;
+    const prevSteps = normalizeToolNames(turn.prevTurnStepNames ?? prevTurn?.currTurnStepNames);
+    const currSteps = normalizeToolNames(turn.currTurnStepNames);
+    const hasEnterPlan = currSteps.includes("enter_plan_mode");
+    const hasPlanReviewHint = typeof turn.currTurnTextHint === "string" && PLAN_REVIEW_RE.test(turn.currTurnTextHint);
+    const hasExitPlanPrev = prevSteps.includes("exit_plan_mode");
+    const hasExitPlanCurr = currSteps.includes("exit_plan_mode");
+    const isDowngradeOrRetry = turn.retryCount > 0 || turn.routingStatus === "retrying" || turn.routingStatus === "mismatch_or_fallback";
+    const currModelKey = getTurnModelKey(turn);
+    const modelSwitched = prevModelKey !== null && currModelKey !== prevModelKey;
+    let role;
+    let transitionKind;
+    if (hasEnterPlan || hasPlanReviewHint) {
+      role = "planner";
+      transitionKind = isDowngradeOrRetry ? "fallback_downgrade" : "orchestrator_review";
+    } else if (hasExitPlanPrev) {
+      role = "executor";
+      transitionKind = isDowngradeOrRetry ? "fallback_downgrade" : "orchestrator_handoff";
+    } else if (isOrchestratorSession) {
+      if (hasDualModelPair) {
+        role = currModelKey === highestModelKey ? "planner" : "executor";
+      } else if (hasExitPlanCurr) {
+        role = "planner";
+      } else {
+        role = "standalone";
+      }
+      if (isDowngradeOrRetry) {
+        transitionKind = "fallback_downgrade";
+      } else if (prevRole === "planner" && role === "executor") {
+        transitionKind = "orchestrator_handoff";
+      } else if (prevRole === "executor" && role === "planner") {
+        transitionKind = "orchestrator_review";
+      } else if (role === "standalone" && modelSwitched) {
+        transitionKind = "manual_or_auto_switch";
+      } else {
+        transitionKind = "none";
+      }
+    } else {
+      role = "standalone";
+      if (isDowngradeOrRetry) {
+        transitionKind = "fallback_downgrade";
+      } else if (modelSwitched) {
+        transitionKind = "manual_or_auto_switch";
+      } else {
+        transitionKind = "none";
+      }
+    }
+    assignedRoles[i] = role;
+    assignedTransitions[i] = transitionKind;
+    prevRole = role;
+    prevModelKey = currModelKey;
+  }
+  let plannerModelLabel = null;
+  let executorModelLabel = null;
+  if (isOrchestratorSession) {
+    if (hasDualModelPair) {
+      plannerModelLabel = rankedModels[0].label;
+      const executorCandidates = rankedModels.slice(1).sort((a, b) => {
+        if (a.count !== b.count) return b.count - a.count;
+        if (a.lastIndex !== b.lastIndex) return b.lastIndex - a.lastIndex;
+        return compareRankDesc(a, b);
+      });
+      executorModelLabel = executorCandidates[0]?.label ?? null;
+    }
+    if (!plannerModelLabel) {
+      for (let i = turns.length - 1; i >= 0; i -= 1) {
+        if (assignedRoles[i] === "planner") {
+          plannerModelLabel = getTurnModelDisplay(turns[i]);
+          if (plannerModelLabel) break;
+        }
+      }
+    }
+    if (!executorModelLabel) {
+      for (let i = turns.length - 1; i >= 0; i -= 1) {
+        if (assignedRoles[i] === "executor") {
+          executorModelLabel = getTurnModelDisplay(turns[i]);
+          if (executorModelLabel) break;
+        }
+      }
+    }
+  }
+  const out = new Array(turns.length);
+  for (let i = 0; i < turns.length; i += 1) {
+    out[i] = {
+      isOrchestratorSession,
+      meta: {
+        orchestratorRole: assignedRoles[i],
+        transitionKind: assignedTransitions[i],
+        plannerModelLabel,
+        executorModelLabel
+      }
+    };
+  }
+  return out;
+}
+function detectOrchestratorSessionTurns(chronologicalTurns) {
+  if (!Array.isArray(chronologicalTurns) || chronologicalTurns.length === 0) {
+    return {
+      perTurn: [],
+      splitSummary: makeEmptySplitSummary()
+    };
+  }
+  const indicesByCascade = /* @__PURE__ */ new Map();
+  for (let i = 0; i < chronologicalTurns.length; i += 1) {
+    const cid = chronologicalTurns[i].cascadeId;
+    const list = indicesByCascade.get(cid);
+    if (list) {
+      list.push(i);
+    } else {
+      indicesByCascade.set(cid, [i]);
+    }
+  }
+  const perTurn = new Array(chronologicalTurns.length);
+  for (const indices of indicesByCascade.values()) {
+    const groupTurns = indices.map((idx) => chronologicalTurns[idx]);
+    const groupResults = detectSingleCascadeGroup(groupTurns);
+    for (let j = 0; j < indices.length; j += 1) {
+      perTurn[indices[j]] = groupResults[j];
+    }
+  }
+  let isOrchestratorSession = false;
+  let plannerModel = null;
+  let executorModel = null;
+  let plannerTurns = 0;
+  let executorTurns = 0;
+  let plannerMs = 0;
+  let executorMs = 0;
+  let plannerTokens = 0;
+  let executorTokens = 0;
+  let handoffCount = 0;
+  let reviewCount = 0;
+  for (let i = 0; i < chronologicalTurns.length; i += 1) {
+    const turn = chronologicalTurns[i];
+    const attr = perTurn[i];
+    if (attr.isOrchestratorSession) {
+      isOrchestratorSession = true;
+    }
+    if (!plannerModel && attr.meta.plannerModelLabel) {
+      plannerModel = attr.meta.plannerModelLabel;
+    }
+    if (!executorModel && attr.meta.executorModelLabel) {
+      executorModel = attr.meta.executorModelLabel;
+    }
+    if (attr.meta.orchestratorRole === "planner") {
+      plannerTurns += 1;
+      plannerMs += safeNonNegative(turn.totalMs);
+      plannerTokens += safeNonNegative(turn.totalTokens);
+    } else if (attr.meta.orchestratorRole === "executor") {
+      executorTurns += 1;
+      executorMs += safeNonNegative(turn.totalMs);
+      executorTokens += safeNonNegative(turn.totalTokens);
+    }
+    if (attr.meta.transitionKind === "orchestrator_handoff") {
+      handoffCount += 1;
+    } else if (attr.meta.transitionKind === "orchestrator_review") {
+      reviewCount += 1;
+    }
+  }
+  const lastMeta = perTurn[perTurn.length - 1].meta;
+  const activeRole = lastMeta.orchestratorRole;
+  if (lastMeta.plannerModelLabel) {
+    plannerModel = lastMeta.plannerModelLabel;
+  }
+  if (lastMeta.executorModelLabel) {
+    executorModel = lastMeta.executorModelLabel;
+  }
+  return {
+    perTurn,
+    splitSummary: {
+      isOrchestratorSession,
+      activeRole,
+      plannerModel: isOrchestratorSession ? plannerModel : null,
+      executorModel: isOrchestratorSession ? executorModel : null,
+      plannerTurns,
+      executorTurns,
+      plannerMs,
+      executorMs,
+      plannerTokens,
+      executorTokens,
+      handoffCount,
+      reviewCount
+    }
+  };
 }
 
 // src/core/model-catalog.ts
@@ -1121,9 +1518,10 @@ function reconcileRequestedVsServed(params) {
     routingStatus = "unknown";
   } else {
     const reqLower = requestedModel.raw.toLowerCase();
-    const isDynamicAlias = requestedModel.raw === "unknown" || decodedReq?.isOrchestrator === true || reqLower === "auto" || reqLower === "inherit" || reqLower === "pro" || /orchestrator/i.test(requestedModel.displayName);
+    const isOrchestratorReq = decodedReq?.isOrchestrator === true || isOrchestratorRequestedModel(requestedModel.raw) || isOrchestratorRequestedModel(requestedModel.displayName) || params.requestedSource === "orchestrator" && isOrchestratorRequestedModel(customModelEnum);
+    const isDynamicAlias = requestedModel.raw === "unknown" || isOrchestratorReq || reqLower === "auto" || reqLower === "inherit" || reqLower === "pro";
     if (isDynamicAlias) {
-      routingStatus = "routed";
+      routingStatus = isOrchestratorReq && servedModel.modelEnum.toLowerCase() === reqLower && reqLower !== "auto" && reqLower !== "inherit" ? "matched" : "routed";
     } else if (!decodedReq && /^MODEL_PLACEHOLDER_/i.test(requestedModel.raw)) {
       routingStatus = servedModel.modelEnum.toLowerCase() === reqLower || chatModel?.model?.trim()?.toLowerCase() === reqLower ? "matched" : "routed";
     } else if (reqLower === "flash" || reqLower === "flash_lite" || reqLower === "model_placeholder_m322" && decodedReq?.tier === "fast") {
@@ -2912,6 +3310,9 @@ function buildTimelineTurns(input) {
         firstStepIndex,
         minStepIndex,
         entryIndex,
+        requestedRaw: reqRaw,
+        effortTier: routing.servedModel.effortTier,
+        routingStatus: routing.routingStatus,
         turn: {
           cascadeId,
           cascadeTitle,
@@ -2963,10 +3364,77 @@ function buildTimelineTurns(input) {
       routingChangedFromPrevTurn
     };
   });
+  const indicesByCascade = /* @__PURE__ */ new Map();
+  for (let i = 0; i < records.length; i += 1) {
+    const cid = records[i].cascadeId;
+    const list = indicesByCascade.get(cid);
+    if (list) {
+      list.push(i);
+    } else {
+      indicesByCascade.set(cid, [i]);
+    }
+  }
+  const splitByCascade = /* @__PURE__ */ new Map();
+  for (const [cid, indices] of indicesByCascade.entries()) {
+    const steps = input.stepsByCascade?.[cid];
+    const signals = indices.map((recIdx) => {
+      const rec = records[recIdx];
+      const stepSig = extractTurnStepSignals(steps, rec.turn.stepIndices);
+      return {
+        cascadeId: cid,
+        requestedRaw: rec.requestedRaw,
+        requestedDisplayName: rec.turn.requestedLabel,
+        servedDisplayName: rec.turn.servedModelDisplayName,
+        responseModel: rec.turn.responseModel,
+        tier: rec.turn.tier,
+        effortTier: rec.effortTier,
+        retryCount: rec.turn.retryCount,
+        routingStatus: rec.routingStatus,
+        stepIndices: rec.turn.stepIndices,
+        totalMs: rec.turn.totalMs,
+        totalTokens: rec.turn.inputTokens + rec.turn.cacheReadTokens + rec.turn.outputTokens,
+        currTurnStepNames: stepSig.toolNames,
+        currTurnTextHint: stepSig.hasPlanReviewHint ? "[plan review due]" : null
+      };
+    });
+    const detected = detectOrchestratorSessionTurns(signals);
+    splitByCascade.set(cid, detected.splitSummary);
+    for (let j = 0; j < indices.length; j += 1) {
+      const recIdx = indices[j];
+      const meta = detected.perTurn[j].meta;
+      chronologicalTurns[recIdx].orchestratorRole = meta.orchestratorRole;
+      chronologicalTurns[recIdx].transitionKind = meta.transitionKind;
+      chronologicalTurns[recIdx].plannerModelLabel = meta.plannerModelLabel;
+      chronologicalTurns[recIdx].executorModelLabel = meta.executorModelLabel;
+    }
+  }
+  let orchestratorSplit;
+  if (input.scope === "conversation") {
+    orchestratorSplit = splitByCascade.get(activeCid);
+  } else {
+    const activeSplit = splitByCascade.get(activeCid);
+    const rootSplit = splitByCascade.get(rootCascadeId);
+    if (activeSplit?.isOrchestratorSession) {
+      orchestratorSplit = activeSplit;
+    } else if (rootSplit?.isOrchestratorSession) {
+      orchestratorSplit = rootSplit;
+    } else {
+      for (const candidate of splitByCascade.values()) {
+        if (candidate.isOrchestratorSession) {
+          orchestratorSplit = candidate;
+          break;
+        }
+      }
+      if (!orchestratorSplit) {
+        orchestratorSplit = activeSplit ?? rootSplit;
+      }
+    }
+  }
   return {
     rootCascadeId,
     scope: input.scope,
-    turns: chronologicalTurns.reverse()
+    turns: chronologicalTurns.reverse(),
+    ...orchestratorSplit ? { orchestratorSplit } : {}
   };
 }
 
@@ -3912,12 +4380,14 @@ var TelemetryEngine = class {
       nodesByCascadeId: this.topology.nodesByCascadeId,
       generatorMetadataByCascade: this.generatorMetadataByCascade,
       modelCatalog: this.modelCatalog,
-      turnDeltaQuotaByKey: this.turnDeltaQuotaByKey
+      turnDeltaQuotaByKey: this.turnDeltaQuotaByKey,
+      stepsByCascade: this.stepsByCascade
     });
     const semanticPayload = {
       rootCascadeId: result.rootCascadeId,
       scope: result.scope,
-      turns: result.turns
+      turns: result.turns,
+      ...result.orchestratorSplit ? { orchestratorSplit: result.orchestratorSplit } : {}
     };
     const etag = computeDeterministicEtag(semanticPayload);
     if (isEtagMatch(clientEtag, etag)) {
@@ -4008,6 +4478,7 @@ function validateAllowedConfigPostKeys(payload) {
     "inlineStampMode",
     "hudSortMode",
     "timelineScope",
+    "stampOnOrchestratorHandoff",
     "smartThresholds",
     "pollIntervalsMs"
   ]);
@@ -4087,7 +4558,7 @@ async function createPulseSidecarServer(options = {}) {
       const health = engine.getHealthInfo();
       return {
         ok: true,
-        version: "0.1.1",
+        version: "0.2.0",
         lsConnected: health.lsConnected,
         stateDir: health.stateDir,
         activeConversationId: health.activeConversationId,

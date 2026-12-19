@@ -13,7 +13,7 @@ const SIDECAR_DIR = path.join(REPO_ROOT, 'sidecars', 'pulse_cockpit');
 const STRICT_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors *";
 const UUID_REGEX = /^[0-9a-f-]{36}$/i;
-const VALID_SCENARIOS = new Set(['dense', 'alert', 'idle', 'live']);
+const VALID_SCENARIOS = new Set(['dense', 'alert', 'idle', 'live', 'orchestrator']);
 
 function parsePortValue(raw) {
   if (typeof raw !== 'string' || raw.trim() === '') {
@@ -402,6 +402,183 @@ function buildScenarioSnapshot(scenario, liveStep, config, requestedCid, nowIso)
           isLowAlert: false,
           treeDelta: 0.64,
           burnRate: null,
+        },
+        nowIso
+      ),
+      config,
+      warnings: [],
+    };
+  }
+
+  if (scenario === 'orchestrator') {
+    const orchRoot = makeNode({
+      title: 'Orchestrator Relay Refactor',
+      phase: 'STREAMING',
+      phaseElapsedMs: 6800,
+      streamingTokPerSec: 74,
+      stepCount: 24,
+      turnCount: 10,
+      requestedModel: {
+        raw: 'MODEL_PLACEHOLDER_M537',
+        displayName: 'Orchestrator (Neon)',
+        modelId: 'gemini-pro-orchestrator-neon',
+        source: 'user',
+      },
+      servedModel: {
+        responseModel: 'gemini-4-helium',
+        displayName: 'Gemini Helium (High)',
+        modelEnum: 'MODEL_PLACEHOLDER_M556',
+        family: 'gemini',
+        effortTier: 'high',
+        tier: 'workhorse',
+      },
+      routingStatus: 'routed',
+      orchestratorMeta: {
+        orchestratorRole: 'executor',
+        transitionKind: 'orchestrator_handoff',
+        plannerModelLabel: 'Gemini Neon (High)',
+        executorModelLabel: 'Gemini Helium (High)',
+      },
+      contextWindow: {
+        estimatedTokensUsed: 86400,
+        maxContextTokens: 256000,
+        pct: 33.75,
+        level: 'normal',
+      },
+      cacheHitPct: 92.4,
+      deltaQuota5hPct: 0.62,
+      childrenIds: [CIDS.sub1, CIDS.sub2, CIDS.sub3],
+    });
+    const sub1 = makeNode({
+      cascadeId: CIDS.sub1,
+      parentCascadeId: CIDS.root,
+      kind: 'subagent',
+      title: 'Wave 2 Contract Verifier',
+      role: 'Verifier',
+      typeName: 'verifier',
+      depth: 1,
+      phase: 'TOOL_RUNNING',
+      phaseElapsedMs: 4200,
+      lastTool: { name: 'run_command', summary: 'npm test -- orchestrator' },
+      requestedModel: {
+        raw: 'MODEL_PLACEHOLDER_M556',
+        displayName: 'Gemini Helium (High)',
+        modelId: 'gemini-helium-high',
+        source: 'explicit',
+      },
+      servedModel: {
+        responseModel: 'gemini-4-helium',
+        displayName: 'Gemini Helium (High)',
+        modelEnum: 'MODEL_PLACEHOLDER_M556',
+        family: 'gemini',
+        effortTier: 'high',
+        tier: 'workhorse',
+      },
+      routingStatus: 'matched',
+      stepCount: 12,
+      deltaQuota5hPct: 0.24,
+      spawnStepIndex: 6,
+    });
+    const sub2 = makeNode({
+      cascadeId: CIDS.sub2,
+      parentCascadeId: CIDS.root,
+      kind: 'subagent',
+      title: 'Fast Statusline Smoke Probe',
+      role: 'Explorer',
+      typeName: 'explorer',
+      depth: 1,
+      phase: 'STREAMING',
+      phaseElapsedMs: 2100,
+      streamingTokPerSec: 96,
+      requestedModel: {
+        raw: 'MODEL_PLACEHOLDER_M558',
+        displayName: 'Gemini Helium (Minimal)',
+        modelId: 'gemini-helium-minimal',
+        source: 'explicit',
+      },
+      servedModel: {
+        responseModel: 'gemini-4-helium',
+        displayName: 'Gemini Helium (Minimal)',
+        modelEnum: 'MODEL_PLACEHOLDER_M558',
+        family: 'gemini',
+        effortTier: 'minimal',
+        tier: 'fast',
+      },
+      routingStatus: 'matched',
+      stepCount: 7,
+      deltaQuota5hPct: 0.06,
+      spawnStepIndex: 11,
+    });
+    const sub3 = makeNode({
+      cascadeId: CIDS.sub3,
+      parentCascadeId: CIDS.root,
+      kind: 'subagent',
+      title: 'Legacy Argon Comparison Run',
+      role: 'Auditor',
+      typeName: 'reviewer',
+      depth: 1,
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      phase: 'IDLE',
+      phaseStartedAt: null,
+      phaseElapsedMs: 0,
+      requestedModel: {
+        raw: 'MODEL_PLACEHOLDER_M418',
+        displayName: 'Gemini 4 Argon (Medium)',
+        modelId: 'gemini-4-argon-medium',
+        source: 'explicit',
+      },
+      servedModel: {
+        responseModel: 'gemini-4-argon',
+        displayName: 'Gemini 4 Argon (Medium)',
+        modelEnum: 'MODEL_PLACEHOLDER_M418',
+        family: 'gemini',
+        effortTier: 'medium',
+        tier: 'apex',
+      },
+      deprecationInfo: {
+        deprecated: true,
+        sunsetDate: '2026-12-15',
+        redirectTo: 'gemini-4-carbon',
+        note: 'Deprecated 2026-12-15 → redirects to gemini-4-carbon ($4/$20)',
+      },
+      routingStatus: 'matched',
+      lastModifiedTime: new Date(PREVIEW_BASE_MS - 38_000).toISOString(),
+      stepCount: 9,
+      deltaQuota5hPct: 0.19,
+      spawnStepIndex: 15,
+    });
+
+    const treeNodes = [orchRoot, sub1, sub2, sub3];
+    const activeNode =
+      (requestedCid && treeNodes.find((n) => n.cascadeId === requestedCid)) || orchRoot;
+    const breadcrumb =
+      activeNode.parentCascadeId === null
+        ? [{ cascadeId: orchRoot.cascadeId, title: orchRoot.title, role: orchRoot.role }]
+        : [
+            { cascadeId: orchRoot.cascadeId, title: orchRoot.title, role: orchRoot.role },
+            { cascadeId: activeNode.cascadeId, title: activeNode.title, role: activeNode.role },
+          ];
+    return {
+      hostConnected: true,
+      activeConversationId: activeNode.cascadeId,
+      rootCascadeId: CIDS.root,
+      breadcrumb,
+      activeNode,
+      treeNodes,
+      smartGovernanceBanner: {
+        active: false,
+        heavyConcurrentCount: 1,
+        gemini5hRemainingPct: 86.2,
+        estimatedBurnPctPerMin: 0.28,
+        message: null,
+      },
+      quota: makeQuota(
+        {
+          gemini5hPct: 86.2,
+          gemini5hLabel: '3h 05m',
+          isLowAlert: false,
+          treeDelta: 1.11,
+          burnRate: 0.28,
         },
         nowIso
       ),
@@ -1057,6 +1234,301 @@ function buildScenarioTimeline(activeScenario, cfg, requestedCid, requestedScope
     ];
   }
 
+  if (activeScenario === 'orchestrator') {
+    const plannerModel = 'Gemini Neon (High)';
+    const executorModel = 'Gemini Helium (High)';
+    allTurns = [
+      makeTurn({
+        turnIndex: 10,
+        cascadeId: CIDS.root,
+        cascadeTitle: 'Orchestrator Relay Refactor',
+        requestedLabel: 'Orchestrator (Neon)',
+        servedModelDisplayName: executorModel,
+        responseModel: 'gemini-4-helium',
+        tier: 'workhorse',
+        routingChangedFromPrevTurn: true,
+        orchestratorRole: 'executor',
+        transitionKind: 'orchestrator_handoff',
+        plannerModelLabel: plannerModel,
+        executorModelLabel: executorModel,
+        ttftMs: 1400,
+        streamingMs: 5200,
+        inputTokens: 6200,
+        cacheReadTokens: 74000,
+        thinkingOutputTokens: 420,
+        responseOutputTokens: 1430,
+        contextUsedTokens: 86400,
+        contextMaxTokens: 256000,
+        contextPct: 33.8,
+        deltaQuota5hPct: 0.08,
+      }),
+      makeTurn({
+        turnIndex: 9,
+        cascadeId: CIDS.root,
+        cascadeTitle: 'Orchestrator Relay Refactor',
+        requestedLabel: 'Orchestrator (Neon)',
+        servedModelDisplayName: executorModel,
+        responseModel: 'gemini-4-helium',
+        tier: 'workhorse',
+        orchestratorRole: 'executor',
+        transitionKind: 'none',
+        plannerModelLabel: plannerModel,
+        executorModelLabel: executorModel,
+        ttftMs: 1100,
+        streamingMs: 4100,
+        inputTokens: 5400,
+        cacheReadTokens: 71000,
+        thinkingOutputTokens: 310,
+        responseOutputTokens: 1110,
+        contextUsedTokens: 82100,
+        contextMaxTokens: 256000,
+        contextPct: 32.1,
+        deltaQuota5hPct: 0.07,
+      }),
+      makeTurn({
+        turnIndex: 8,
+        cascadeId: CIDS.root,
+        cascadeTitle: 'Orchestrator Relay Refactor',
+        requestedLabel: 'Orchestrator (Neon)',
+        servedModelDisplayName: plannerModel,
+        responseModel: 'gemini-4-neon',
+        tier: 'apex',
+        routingChangedFromPrevTurn: true,
+        orchestratorRole: 'planner',
+        transitionKind: 'orchestrator_review',
+        plannerModelLabel: plannerModel,
+        executorModelLabel: executorModel,
+        ttftMs: 4800,
+        streamingMs: 3600,
+        inputTokens: 9800,
+        cacheReadTokens: 62000,
+        thinkingOutputTokens: 640,
+        responseOutputTokens: 480,
+        contextUsedTokens: 78600,
+        contextMaxTokens: 256000,
+        contextPct: 30.7,
+        deltaQuota5hPct: 0.16,
+      }),
+      makeTurn({
+        turnIndex: 7,
+        cascadeId: CIDS.root,
+        cascadeTitle: 'Orchestrator Relay Refactor',
+        requestedLabel: 'Orchestrator (Neon)',
+        servedModelDisplayName: 'Gemini Helium (Medium)',
+        responseModel: 'gemini-4-helium',
+        tier: 'workhorse',
+        routingChangedFromPrevTurn: true,
+        orchestratorRole: 'executor',
+        transitionKind: 'fallback_downgrade',
+        plannerModelLabel: plannerModel,
+        executorModelLabel: executorModel,
+        retryCount: 1,
+        ttftMs: 5200,
+        streamingMs: 4600,
+        inputTokens: 8400,
+        cacheReadTokens: 58000,
+        thinkingOutputTokens: 290,
+        responseOutputTokens: 990,
+        contextUsedTokens: 73400,
+        contextMaxTokens: 256000,
+        contextPct: 28.7,
+        deltaQuota5hPct: 0.12,
+      }),
+      makeTurn({
+        turnIndex: 6,
+        cascadeId: CIDS.sub2,
+        cascadeTitle: 'Fast Statusline Smoke Probe',
+        role: 'Explorer',
+        requestedLabel: 'Gemini Helium (Minimal)',
+        servedModelDisplayName: 'Gemini Helium (Minimal)',
+        responseModel: 'gemini-4-helium',
+        tier: 'fast',
+        effortTier: 'minimal',
+        orchestratorRole: 'executor',
+        transitionKind: 'none',
+        plannerModelLabel: plannerModel,
+        executorModelLabel: executorModel,
+        ttftMs: 420,
+        streamingMs: 1850,
+        inputTokens: 3200,
+        cacheReadTokens: 18400,
+        thinkingOutputTokens: 80,
+        responseOutputTokens: 460,
+        contextUsedTokens: 26400,
+        contextMaxTokens: 256000,
+        contextPct: 10.3,
+        deltaQuota5hPct: 0.03,
+      }),
+      makeTurn({
+        turnIndex: 5,
+        cascadeId: CIDS.root,
+        cascadeTitle: 'Orchestrator Relay Refactor',
+        requestedLabel: 'Orchestrator (Neon)',
+        servedModelDisplayName: executorModel,
+        responseModel: 'gemini-4-helium',
+        tier: 'workhorse',
+        routingChangedFromPrevTurn: true,
+        orchestratorRole: 'executor',
+        transitionKind: 'orchestrator_handoff',
+        plannerModelLabel: plannerModel,
+        executorModelLabel: executorModel,
+        ttftMs: 1300,
+        streamingMs: 4900,
+        inputTokens: 6100,
+        cacheReadTokens: 51000,
+        thinkingOutputTokens: 350,
+        responseOutputTokens: 1210,
+        contextUsedTokens: 64200,
+        contextMaxTokens: 256000,
+        contextPct: 25.1,
+        deltaQuota5hPct: 0.08,
+      }),
+      makeTurn({
+        turnIndex: 4,
+        cascadeId: CIDS.root,
+        cascadeTitle: 'Orchestrator Relay Refactor',
+        requestedLabel: 'Orchestrator (Neon)',
+        servedModelDisplayName: plannerModel,
+        responseModel: 'gemini-4-neon',
+        tier: 'apex',
+        routingChangedFromPrevTurn: true,
+        orchestratorRole: 'planner',
+        transitionKind: 'orchestrator_review',
+        plannerModelLabel: plannerModel,
+        executorModelLabel: executorModel,
+        ttftMs: 5400,
+        streamingMs: 3800,
+        inputTokens: 8900,
+        cacheReadTokens: 44000,
+        thinkingOutputTokens: 790,
+        responseOutputTokens: 450,
+        contextUsedTokens: 58900,
+        contextMaxTokens: 256000,
+        contextPct: 23.0,
+        deltaQuota5hPct: 0.17,
+      }),
+      makeTurn({
+        turnIndex: 3,
+        cascadeId: CIDS.sub3,
+        cascadeTitle: 'Legacy Argon Comparison Run',
+        role: 'Auditor',
+        requestedLabel: 'Gemini 4 Argon (Medium)',
+        servedModelDisplayName: 'Gemini 4 Argon (Medium)',
+        responseModel: 'gemini-4-argon',
+        tier: 'apex',
+        orchestratorRole: 'executor',
+        transitionKind: 'none',
+        plannerModelLabel: plannerModel,
+        executorModelLabel: executorModel,
+        ttftMs: 2600,
+        streamingMs: 4400,
+        inputTokens: 7200,
+        cacheReadTokens: 29000,
+        thinkingOutputTokens: 480,
+        responseOutputTokens: 700,
+        contextUsedTokens: 41200,
+        contextMaxTokens: 256000,
+        contextPct: 16.1,
+        deltaQuota5hPct: 0.15,
+      }),
+      makeTurn({
+        turnIndex: 2,
+        cascadeId: CIDS.root,
+        cascadeTitle: 'Orchestrator Relay Refactor',
+        requestedLabel: 'Orchestrator (Neon)',
+        servedModelDisplayName: executorModel,
+        responseModel: 'gemini-4-helium',
+        tier: 'workhorse',
+        routingChangedFromPrevTurn: true,
+        orchestratorRole: 'executor',
+        transitionKind: 'orchestrator_handoff',
+        plannerModelLabel: plannerModel,
+        executorModelLabel: executorModel,
+        ttftMs: 1250,
+        streamingMs: 4200,
+        inputTokens: 5800,
+        cacheReadTokens: 36000,
+        thinkingOutputTokens: 300,
+        responseOutputTokens: 1090,
+        contextUsedTokens: 47600,
+        contextMaxTokens: 256000,
+        contextPct: 18.6,
+        deltaQuota5hPct: 0.07,
+      }),
+      makeTurn({
+        turnIndex: 1,
+        cascadeId: CIDS.root,
+        cascadeTitle: 'Orchestrator Relay Refactor',
+        requestedLabel: 'Orchestrator (Neon)',
+        servedModelDisplayName: plannerModel,
+        responseModel: 'gemini-4-neon',
+        tier: 'apex',
+        orchestratorRole: 'planner',
+        transitionKind: 'none',
+        plannerModelLabel: plannerModel,
+        executorModelLabel: executorModel,
+        ttftMs: 6200,
+        streamingMs: 4100,
+        inputTokens: 12400,
+        cacheReadTokens: 14000,
+        thinkingOutputTokens: 920,
+        responseOutputTokens: 560,
+        contextUsedTokens: 31200,
+        contextMaxTokens: 256000,
+        contextPct: 12.2,
+        deltaQuota5hPct: 0.18,
+      }),
+    ];
+
+    const turns =
+      scope === 'conversation'
+        ? allTurns.filter((turn) => turn.cascadeId === focusCid)
+        : allTurns;
+    let plannerTurns = 0;
+    let executorTurns = 0;
+    let plannerMs = 0;
+    let executorMs = 0;
+    let plannerTokens = 0;
+    let executorTokens = 0;
+    let handoffCount = 0;
+    let reviewCount = 0;
+    for (const turn of turns) {
+      const turnTokens = turn.inputTokens + turn.cacheReadTokens + turn.outputTokens;
+      if (turn.orchestratorRole === 'planner') {
+        plannerTurns += 1;
+        plannerMs += turn.totalMs;
+        plannerTokens += turnTokens;
+      } else if (turn.orchestratorRole === 'executor') {
+        executorTurns += 1;
+        executorMs += turn.totalMs;
+        executorTokens += turnTokens;
+      }
+      if (turn.transitionKind === 'orchestrator_handoff') handoffCount += 1;
+      if (turn.transitionKind === 'orchestrator_review') reviewCount += 1;
+    }
+    const activeRole = turns[0]?.orchestratorRole || 'standalone';
+
+    return {
+      rootCascadeId: CIDS.root,
+      scope,
+      turns,
+      orchestratorSplit: {
+        isOrchestratorSession: plannerTurns > 0 || executorTurns > 0,
+        activeRole,
+        plannerModel,
+        executorModel,
+        plannerTurns,
+        executorTurns,
+        plannerMs,
+        executorMs,
+        plannerTokens,
+        executorTokens,
+        handoffCount,
+        reviewCount,
+      },
+    };
+  }
+
   const turns =
     scope === 'conversation'
       ? allTurns.filter((turn) => turn.cascadeId === focusCid)
@@ -1431,6 +1903,7 @@ const previewConfig = {
   inlineStampMode: 'smart',
   hudSortMode: 'active-first',
   timelineScope: 'tree',
+  stampOnOrchestratorHandoff: false,
   smartThresholds: {
     contextWarnPct: 70,
     contextCriticalPct: 85,
@@ -1506,6 +1979,12 @@ const server = http.createServer((req, res) => {
   const nowIso = new Date().toISOString();
   const effectiveScenario = resolveRequestScenario(url, req, scenario);
 
+  if (url.pathname === '/favicon.ico') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
   if (url.pathname === '/' || url.pathname === '/hud' || url.pathname === '/fleet') {
     const view = url.pathname.startsWith('/fleet') ? 'fleet' : 'hud';
     const htmlPath = path.join(SIDECAR_DIR, 'index.html');
@@ -1559,7 +2038,7 @@ const server = http.createServer((req, res) => {
     res.end(
       JSON.stringify({
         ok: true,
-        version: '0.1.0',
+        version: '0.2.0',
         preview: true,
         scenario: effectiveScenario,
       })
@@ -1609,6 +2088,19 @@ const server = http.createServer((req, res) => {
             return;
           }
           previewConfig.timelineScope = patch.timelineScope;
+        }
+        if (
+          Object.hasOwn(patch, 'stampOnOrchestratorHandoff') &&
+          patch.stampOnOrchestratorHandoff !== undefined
+        ) {
+          if (typeof patch.stampOnOrchestratorHandoff !== 'boolean') {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({ error: 'Invalid stampOnOrchestratorHandoff: expected boolean' })
+            );
+            return;
+          }
+          previewConfig.stampOnOrchestratorHandoff = patch.stampOnOrchestratorHandoff;
         }
         previewConfig.updatedAt = new Date().toISOString();
         res.writeHead(200, { 'Content-Type': 'application/json' });

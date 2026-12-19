@@ -21,6 +21,7 @@
   --pulse-line: #cecdc3;
   --pulse-ink: #100f0f;
   --pulse-ink-muted: #6f6e69;
+  --pulse-ink-subtle: #575653;
 
   /* Flexoki Light 5-Tier Semantic Colors */
   --pulse-tier-apex: #5e409d;
@@ -48,6 +49,7 @@
   --pulse-surface-alt: var(--muted, var(--pulse-surface-raised));
   --pulse-fg: var(--foreground, var(--pulse-ink));
   --pulse-muted: var(--muted-foreground, var(--muted, var(--pulse-ink-muted)));
+  --pulse-subtle-ink: var(--pulse-ink-subtle);
   --pulse-border: var(--border, var(--pulse-line));
   --pulse-accent: var(--primary, var(--pulse-tier-workhorse));
   --pulse-critical: var(--destructive, var(--pulse-tier-alert));
@@ -69,6 +71,7 @@
     --pulse-line: #403e3c;
     --pulse-ink: #cecdc3;
     --pulse-ink-muted: #878580;
+    --pulse-ink-subtle: #a2a09a;
 
     --pulse-tier-apex: #8b7ec8;
     --pulse-tier-workhorse: #4385be;
@@ -98,6 +101,7 @@
     --pulse-line: light-dark(#cecdc3, #403e3c);
     --pulse-ink: light-dark(#100f0f, #cecdc3);
     --pulse-ink-muted: light-dark(#6f6e69, #878580);
+    --pulse-ink-subtle: light-dark(#575653, #a2a09a);
 
     --pulse-tier-apex: light-dark(#5e409d, #8b7ec8);
     --pulse-tier-workhorse: light-dark(#205ea6, #4385be);
@@ -130,6 +134,7 @@
   --pulse-line: #cecdc3;
   --pulse-ink: #100f0f;
   --pulse-ink-muted: #6f6e69;
+  --pulse-ink-subtle: #575653;
 
   --pulse-tier-apex: #5e409d;
   --pulse-tier-workhorse: #205ea6;
@@ -154,6 +159,7 @@
   --pulse-surface-alt: var(--muted, var(--pulse-surface-raised));
   --pulse-fg: var(--foreground, var(--pulse-ink));
   --pulse-muted: var(--muted-foreground, var(--muted, var(--pulse-ink-muted)));
+  --pulse-subtle-ink: var(--pulse-ink-subtle);
   --pulse-border: var(--border, var(--pulse-line));
   --pulse-accent: var(--primary, var(--pulse-tier-workhorse));
   --pulse-critical: var(--destructive, var(--pulse-tier-alert));
@@ -169,6 +175,7 @@
   --pulse-line: #403e3c;
   --pulse-ink: #cecdc3;
   --pulse-ink-muted: #878580;
+  --pulse-ink-subtle: #a2a09a;
 
   --pulse-tier-apex: #8b7ec8;
   --pulse-tier-workhorse: #4385be;
@@ -193,6 +200,7 @@
   --pulse-surface-alt: var(--muted, var(--pulse-surface-raised));
   --pulse-fg: var(--foreground, var(--pulse-ink));
   --pulse-muted: var(--muted-foreground, var(--muted, var(--pulse-ink-muted)));
+  --pulse-subtle-ink: var(--pulse-ink-subtle);
   --pulse-border: var(--border, var(--pulse-line));
   --pulse-accent: var(--primary, var(--pulse-tier-workhorse));
   --pulse-critical: var(--destructive, var(--pulse-tier-alert));
@@ -1016,6 +1024,8 @@ button:focus-visible,
 }
 
 .pulse-node-card {
+  container-type: inline-size;
+  container-name: pulse-node;
   margin-inline-start: calc(var(--pulse-depth, 0) * 10px);
   padding: 6px 8px;
   gap: 4px;
@@ -1049,7 +1059,8 @@ button:focus-visible,
 }
 
 .pulse-node-kind {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
+  max-width: none;
   font-size: 10px;
   padding: 1px 5px;
   border-radius: 4px;
@@ -1235,16 +1246,24 @@ button:focus-visible,
 }
 
 @media (max-width: 420px) {
+  .pulse-node-row-1 {
+    flex-wrap: wrap;
+    gap: 4px 6px;
+  }
+
   .pulse-node-identity {
+    flex: 1 1 100%;
     gap: 4px;
   }
 
   .pulse-node-actions {
-    max-width: 48%;
+    flex: 0 0 auto;
+    max-width: 100%;
+    margin-inline-start: auto;
   }
 
   .pulse-node-model-btn {
-    max-width: 118px;
+    max-width: min(240px, 100%);
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1252,14 +1271,33 @@ button:focus-visible,
   }
 
   .pulse-node-kind {
-    max-width: 72px;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    flex: 0 0 auto;
+    max-width: none;
   }
 
   .pulse-fleet-drawer-item .pulse-node-kind {
     flex: 0 0 auto;
     max-width: none;
+  }
+
+  .pulse-role-badge,
+  .pulse-timeline-badges .pulse-role-badge {
+    flex: 0 0 auto;
+    max-width: none;
+  }
+
+  .pulse-deprecation-badge {
+    max-width: 140px;
+  }
+
+  .pulse-split-ledger-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+
+  .pulse-split-sep {
+    display: none;
   }
 }
 
@@ -1869,6 +1907,257 @@ button:focus-visible,
 }
 
 /* ==========================================================================
+   Wave 2 Orchestrator Dual-Relay Bar, Split Ledger & Deprecation Badges
+   ========================================================================== */
+
+.pulse-hero-sep {
+  flex: 0 0 auto;
+  color: var(--pulse-muted);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.pulse-hero-relay-row {
+  flex-wrap: wrap;
+  gap: 4px 6px;
+}
+
+.pulse-relay-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  flex: 1 1 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.pulse-relay-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  flex: 1 1 120px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: var(--pulse-radius-sm);
+  border: 1px solid var(--pulse-border);
+  background: var(--pulse-surface-alt);
+  color: var(--pulse-subtle-ink, var(--pulse-fg));
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.pulse-relay-slot[data-role="planner"][data-active="false"],
+.pulse-relay-slot[data-role="executor"][data-active="false"] {
+  color: var(--pulse-subtle-ink, var(--pulse-fg));
+}
+
+.pulse-relay-slot[data-role="planner"][data-active="true"] {
+  border-color: var(--pulse-tier-apex);
+  background: var(--pulse-tier-apex-bg);
+  color: var(--pulse-tier-apex-ink);
+  font-weight: 600;
+}
+
+.pulse-relay-slot[data-role="executor"][data-active="true"] {
+  border-color: var(--pulse-tier-fast);
+  background: var(--pulse-tier-fast-bg);
+  color: var(--pulse-tier-fast-ink);
+  font-weight: 600;
+}
+
+.pulse-relay-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+  background: var(--pulse-muted);
+}
+
+.pulse-relay-slot[data-role="planner"][data-active="true"] .pulse-relay-dot {
+  background: var(--pulse-tier-apex);
+  animation: pulse-phase-breathe 1.6s ease-in-out infinite;
+}
+
+.pulse-relay-slot[data-role="executor"][data-active="true"] .pulse-relay-dot {
+  background: var(--pulse-tier-fast);
+  animation: pulse-phase-breathe 1.6s ease-in-out infinite;
+}
+
+.pulse-relay-arrow {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--pulse-muted);
+  line-height: 1;
+}
+
+.pulse-hero-relay-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.pulse-deprecation-badge {
+  flex: 0 1 auto;
+  max-width: 140px;
+  min-width: 0;
+  overflow: hidden;
+  border-color: var(--pulse-tier-orchestrator);
+  background: var(--pulse-tier-orchestrator-bg);
+  color: var(--pulse-tier-orchestrator-ink);
+}
+
+.pulse-popover-deprecation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin-bottom: 4px;
+}
+
+.pulse-role-badge,
+.pulse-timeline-badges .pulse-role-badge {
+  flex: 0 0 auto;
+  max-width: none;
+  white-space: nowrap;
+  min-height: 18px;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.pulse-role-badge[data-role="planner"] {
+  border-color: var(--pulse-tier-apex);
+  background: var(--pulse-tier-apex-bg);
+  color: var(--pulse-tier-apex-ink);
+}
+
+.pulse-role-badge[data-role="executor"] {
+  border-color: var(--pulse-tier-fast);
+  background: var(--pulse-tier-fast-bg);
+  color: var(--pulse-tier-fast-ink);
+}
+
+.pulse-transition-chip {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  min-height: 18px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px dashed var(--pulse-border);
+  background: transparent;
+  color: var(--pulse-muted);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.pulse-split-ledger {
+  background: var(--pulse-surface);
+  border: 1px solid var(--pulse-border);
+  border-radius: var(--pulse-radius-md);
+  padding: 6px 8px;
+  color: var(--pulse-fg);
+  min-width: 0;
+}
+
+.pulse-split-ledger-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 8px;
+  font-size: 10.5px;
+  line-height: 1.35;
+  min-width: 0;
+}
+
+.pulse-split-item {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.pulse-split-item[data-role="planner"] strong {
+  color: var(--pulse-tier-apex-ink);
+}
+
+.pulse-split-item[data-role="executor"] strong {
+  color: var(--pulse-tier-fast-ink);
+}
+
+.pulse-split-sep {
+  color: var(--pulse-muted);
+  flex: 0 0 auto;
+}
+
+.pulse-split-meta {
+  color: var(--pulse-muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.pulse-stamp-handoff-row {
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.pulse-stamp-handoff-row > span:first-child {
+  flex: 1 1 160px;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.pulse-stamp-handoff-row .pulse-btn-compact {
+  font-feature-settings: "palt" 1;
+  padding-inline: 8px;
+}
+
+@container pulse-node (max-width: 440px) {
+  .pulse-node-row-1 {
+    flex-wrap: wrap;
+    gap: 4px 6px;
+  }
+
+  .pulse-node-identity {
+    flex: 1 1 100%;
+    gap: 4px;
+  }
+
+  .pulse-node-actions {
+    flex: 0 0 auto;
+    max-width: 100%;
+    margin-inline-start: auto;
+  }
+
+  .pulse-node-model-btn {
+    max-width: min(240px, 100%);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pulse-node-kind {
+    flex: 0 0 auto;
+    max-width: none;
+    white-space: nowrap;
+  }
+}
+
+/* ==========================================================================
    Responsive Breakpoints (340px-480px Aux Pane vs >=640px Fleet Radar)
    ========================================================================== */
 
@@ -1879,12 +2168,21 @@ button:focus-visible,
   }
 
   .pulse-matrix {
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
   }
 
   .pulse-fleet-grid {
     grid-template-columns: minmax(0, 1.35fr) minmax(300px, 1fr);
     gap: var(--pulse-space-3);
+  }
+
+  .pulse-relay-bar {
+    flex-wrap: nowrap;
+    flex: 1 1 280px;
+  }
+
+  .pulse-split-meta {
+    margin-inline-start: auto;
   }
 }
 
@@ -1894,7 +2192,8 @@ button:focus-visible,
 
 @media (prefers-reduced-motion: reduce) {
   .pulse-phase-dot[data-phase="streaming"],
-  .pulse-phase-dot[data-phase="scanning"] {
+  .pulse-phase-dot[data-phase="scanning"],
+  .pulse-relay-slot[data-active="true"] .pulse-relay-dot {
     animation: none;
   }
 
@@ -1913,6 +2212,7 @@ button:focus-visible,
   .pulse-hero,
   .pulse-node-card,
   .pulse-timeline-card,
+  .pulse-split-ledger,
   .pulse-fleet-project-card,
   .pulse-fleet-tree-card,
   .pulse-burner-row,
@@ -1952,9 +2252,19 @@ button:focus-visible,
     background-color: ButtonText;
   }
 
-  .pulse-pill {
+  .pulse-pill,
+  .pulse-relay-slot,
+  .pulse-transition-chip,
+  .pulse-deprecation-badge {
     background: Canvas;
     color: ButtonText;
     border: 1px solid ButtonText;
+  }
+
+  .pulse-relay-slot[data-active="true"],
+  .pulse-role-badge {
+    background: Canvas;
+    color: ButtonText;
+    border: 1px solid Highlight;
   }
 }

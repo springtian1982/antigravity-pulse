@@ -1,6 +1,6 @@
 {
   "name": "antigravity-pulse",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Real-time active model indicator, multi-agent topology HUD, and quota telemetry plugin & CLI for Google Antigravity 2.0.",
   "author": "springtian <springtian@gmail.com>",
   "license": "MIT",

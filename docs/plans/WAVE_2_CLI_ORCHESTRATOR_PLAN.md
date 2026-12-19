@@ -5,8 +5,8 @@
 > **Canonical Blueprint**: [`01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) (`D-013`, `RTM-35`–`RTM-40`, `RTM-56`)  
 > **Upstream RFCs**: [`ecosystem-analysis-and-proposals.md`](../roadmap/ecosystem-analysis-and-proposals.md) · [`architecture-v2-upgrade-design.md`](../roadmap/architecture-v2-upgrade-design.md)  
 > **Design System**: [`DESIGN.md`](../../DESIGN.md) · [`sidecars/pulse_cockpit/styles.css`](../../sidecars/pulse_cockpit/styles.css)  
-> **Companion Ledgers**: [`DECISION_LOG.md`](./DECISION_LOG.md) · [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md) (`L-001`–`L-024`)  
-> **Status**: `[ ] Planned` *(MISSION I Step M1.2 — depends on Wave 1 `v0.1.1` / `D-012`)*
+> **Companion Ledgers**: [`DECISION_LOG.md`](./DECISION_LOG.md) (`D-001`–`D-013`) · [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md) (`L-001`–`L-033`)  
+> **Status**: `[x] Done` *(Round 2 `VERDICT: APPROVED` — [`V2_WAVE_2_AUDIT.md`](./V2_WAVE_2_AUDIT.md), `w2-vis-v3` Visual QA `PASS`, pending atomic Wave 2 commit)*
 
 ---
 
@@ -548,7 +548,7 @@ All new styles in [`sidecars/pulse_cockpit/styles.css`](../../sidecars/pulse_coc
 - Fixture data for `?scenario=orchestrator`:
   - Root cascade requesting `MODEL_PLACEHOLDER_M537` (`Orchestrator (Neon)`), active `orchestratorMeta` pairing `Gemini Neon (High)` (`PLAN`, active) ⇄ `Gemini Helium (High)` (`EXEC`).
   - Timeline with `10` turns showing alternating `PLAN` / `EXEC` turns (`exit_plan_mode` handoff + `[plan review due]` review), `1` `fallback_downgrade` turn (`retryCount: 1`), `1` historical deprecated `gemini-4-argon` turn (triggers `.pulse-deprecation-badge`), and `1` `minimal` effort turn (`MINIMAL` pill).
-  - Precomputed `orchestratorSplit` summary (`plannerTurns: 4`, `executorTurns: 6`, `handoffCount: 3`, `reviewCount: 2`).
+  - Precomputed `orchestratorSplit` summary (`plannerTurns: 3`, `executorTurns: 7`, `handoffCount: 3`, `reviewCount: 2` — 10 turns total; updated per `W2-F04` closeout sync to match rendered UI, `scripts/preview-ui.mjs`, and `tests/e2e/fleet-timeline.test.ts:917-933`).
   - `POST /api/config` handler in `preview-ui.mjs` also accepts boolean `stampOnOrchestratorHandoff` (rejecting non-boolean values with HTTP `400`).
   - Bump `/api/health` `version` (line 1562) from `'0.1.0'` → `'0.2.0'`.
 
@@ -600,26 +600,26 @@ agy-pulse doctor
 
 ## 6. Pre-Commit Documentation & Ledger Sync Checklist
 
-- [ ] Append `D-013` (`Orchestrator` relay contracts, `stampOnOrchestratorHandoff`, `src/sidecar/server.ts` `allowedPostKeys` & `0.2.0` sync, and `agy-pulse statusline`) to [`DECISION_LOG.md`](./DECISION_LOG.md).
-- [ ] Update [`01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) §6 Wave Commit Ledger row `Wave 2` (`[x] Done`, verdict, exact test counts, benchmark numbers, commit SHA).
-- [ ] Confirm [`src/types/telemetry.ts`](../../src/types/telemetry.ts) and [`src/core/timeline-builder.ts`](../../src/core/timeline-builder.ts) preserve all Wave 3 `[CONTRACT_SYNC]` hooks (`orchestratorSplit`, `data-slot="orchestrator-split"`, untouched `isOverthinkingTurn()`).
-- [ ] Append any newly discovered CLI/UI pitfalls (`L-025+`) to [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md).
-- [ ] Confirm `docs/plans/V2_WAVE_2_AUDIT.md` contains Light/Dark `360×820` & `1024×820` screenshot evidence, `80`/`120`-col CJK `statusline` captures, and `VERDICT: APPROVED`.
+- [x] Append `D-013` (`Orchestrator` relay contracts, `stampOnOrchestratorHandoff`, `src/sidecar/server.ts` `allowedPostKeys` & `0.2.0` sync, `agy-pulse statusline`, plus `W2-F03` out-of-plan lock-table addendum) to [`DECISION_LOG.md`](./DECISION_LOG.md).
+- [x] Update [`01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) §6 Wave Commit Ledger rows (`Wave 1` SHA `e144b9a`, `Wave 2` `[x] Done`, verdict, exact test counts, benchmark numbers; commit SHA updated on commit).
+- [x] Confirm [`src/types/telemetry.ts`](../../src/types/telemetry.ts) and [`src/core/timeline-builder.ts`](../../src/core/timeline-builder.ts) preserve all Wave 3 `[CONTRACT_SYNC]` hooks (`orchestratorSplit`, `data-slot="orchestrator-split"`, untouched `isOverthinkingTurn()`).
+- [x] Append newly discovered Wave 2 CLI/UI/relay pitfalls (`L-029`–`L-033`) to [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md).
+- [x] Confirm [`V2_WAVE_2_AUDIT.md`](./V2_WAVE_2_AUDIT.md) contains Light/Dark `360×820` & `1024×820` screenshot evidence (`w2-vis-v3` `PASS`, `0` defects), `80`/`120`-col CJK `statusline` captures, and Round 2 `VERDICT: APPROVED`.
 
 ---
 
 ## Implementation Results & Audit Sign-off
 
-> *Placeholder — populate atomically during Wave 2 closeout (`W2-BUILD` & `W2-QA`).*
+> *Populated during Wave 2 closeout from Round 2 Re-Audit [`V2_WAVE_2_AUDIT.md`](./V2_WAVE_2_AUDIT.md) §6.*
 
 | Field | Result |
 | :--- | :--- |
-| **Wave 2 Status** | `[ ] Pending` |
-| **Commit SHA** | `—` |
-| **Functional Test Count** | `— / — pass` |
-| **Hook Latency Benchmark (`D-010`)** | Metric 1 JS median: `— ms` · Metric 2 bare/probe/delta: `— / — / — ms` |
-| **`statusline` Latency & Exit Check** | Bus overlay: `— ms` · `80`/`120` col CJK width ok: `—` · Fail-open `exit 0`: `—` |
-| **Visual QA (`?scenario=orchestrator`)** | `360×820` L/D: `—` · `1024×820` L/D: `—` · console errors: `—` |
-| **`agy plugin validate --strict --json`** | Installed `findings`: `—` (expected `[]`) |
-| **`W2-QA` Audit Report** | `docs/plans/V2_WAVE_2_AUDIT.md` — Verdict: `—` |
-| **Sign-off Date** | `—` |
+| **Wave 2 Status** | `[x] Done` *(Round 2 `VERDICT: APPROVED`, pending atomic Wave 2 git commit)* |
+| **Commit SHA** | `pending` *(working tree on top of `e144b9a` — Wave 1 `v0.1.1`)* |
+| **Functional Test Count** | `132 / 132 pass` (`31` suites, `0` fail, `0` skipped, `7417ms`) |
+| **Hook Latency Benchmark (`D-010` / `D-012`)** | Metric 1 JS median: `0.540 ms` (`p95: 1.322 ms`, `max: 4.275 ms`, `<= 8.0 ms`) · Metric 2 (`THROTTLED_REGIME`, `scale=1.87x`): `bare 65.366 / probe 86.183 / raw_delta 22.458 / norm_delta 12.025 ms` (`ratio=1.318x`, `p95=93.469 ms`, `2/2 pass`) |
+| **`statusline` Latency & Exit Check** | Default `'two-line'` (`W2-F01` closed) · live `M669` `[Helium·Orch ✓]` `w=78/80` (`Cache 86%` & `plan` preserved, `W2-F02` closed) · `80`/`120` col CJK width ok (`L2 w=34/80`, `34/120`) · Fail-open `exit 0` on empty/malformed stdin · `NO_CRYPTO_OK` |
+| **Visual QA (`?scenario=orchestrator`)** | `w2-vis-v3` `PASS` (`0` defects): `360×820` L/D `overflowOk: true` · `1024×820` L/D (`+ /fleet`) `overflowOk: true`, 3-col `@container pulse-node`, popover `hitSelf: true` · `.pulse-relay-slot` WCAG AA `5.47–7.75:1` · console/page/bad-response errors: `0` |
+| **`agy plugin validate --strict --json`** | Installed `findings`: `[]` (`0` errors, `0` warnings; `rules=0`, `19` files installed, SHA-256 parity `MATCH`); repo root: `0` errors, 1 expected `AGENTS.md` warning (`L-008`) · `agy-pulse doctor --json`: `ok: true`, `version: "0.2.0"`, `5/5` pass |
+| **`W2-QA` Audit Report** | [`V2_WAVE_2_AUDIT.md`](./V2_WAVE_2_AUDIT.md) — Round 2 Verdict: `VERDICT: APPROVED` |
+| **Sign-off Date** | `2026-12-19` |

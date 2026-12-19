@@ -1,7 +1,17 @@
-import type { GeneratorMetadataEntryRaw } from '../types/rpc';
-import type { CascadeNodeView, TimelineTurnItem } from '../types/telemetry';
+import type { GeneratorMetadataEntryRaw, TrajectoryStepRaw } from '../types/rpc';
+import type {
+  CascadeNodeView,
+  EffortTier,
+  OrchestratorSplitSummary,
+  TimelineTurnItem,
+} from '../types/telemetry';
 import { computeCacheHitPct, parseDurationMs, toIntToken } from './formatters';
 import { type ModelCatalog, reconcileRequestedVsServed } from './model-catalog';
+import {
+  detectOrchestratorSessionTurns,
+  extractTurnStepSignals,
+  type TurnBoundarySignalInput,
+} from './orchestrator-detector';
 
 export const OVERTHINKING_RATIO_THRESHOLD_PCT = 75;
 export const OVERTHINKING_SHORT_RESPONSE_MAX_TOKENS = 500;
@@ -13,12 +23,14 @@ export interface BuildTimelineInput {
   generatorMetadataByCascade: Record<string, GeneratorMetadataEntryRaw[]>;
   modelCatalog: ModelCatalog;
   turnDeltaQuotaByKey?: Record<string, number>;
+  stepsByCascade?: Record<string, TrajectoryStepRaw[]>;
 }
 
 export interface BuildTimelineResult {
   rootCascadeId: string | null;
   scope: 'conversation' | 'tree';
   turns: TimelineTurnItem[];
+  orchestratorSplit?: OrchestratorSplitSummary;
 }
 
 export function isOverthinkingTurn(
@@ -83,6 +95,9 @@ interface SortableTurnRecord {
   firstStepIndex: number;
   minStepIndex: number;
   entryIndex: number;
+  requestedRaw: string | null;
+  effortTier: EffortTier;
+  routingStatus: CascadeNodeView['routingStatus'];
   turn: Omit<TimelineTurnItem, 'turnIndex' | 'routingChangedFromPrevTurn'>;
 }
 
@@ -254,6 +269,9 @@ export function buildTimelineTurns(input: BuildTimelineInput): BuildTimelineResu
         firstStepIndex,
         minStepIndex,
         entryIndex,
+        requestedRaw: reqRaw,
+        effortTier: routing.servedModel.effortTier,
+        routingStatus: routing.routingStatus,
         turn: {
           cascadeId,
           cascadeTitle,
@@ -316,9 +334,81 @@ export function buildTimelineTurns(input: BuildTimelineInput): BuildTimelineResu
     };
   });
 
+  const indicesByCascade = new Map<string, number[]>();
+  for (let i = 0; i < records.length; i += 1) {
+    const cid = records[i].cascadeId;
+    const list = indicesByCascade.get(cid);
+    if (list) {
+      list.push(i);
+    } else {
+      indicesByCascade.set(cid, [i]);
+    }
+  }
+
+  const splitByCascade = new Map<string, OrchestratorSplitSummary>();
+  for (const [cid, indices] of indicesByCascade.entries()) {
+    const steps = input.stepsByCascade?.[cid];
+    const signals: TurnBoundarySignalInput[] = indices.map((recIdx) => {
+      const rec = records[recIdx];
+      const stepSig = extractTurnStepSignals(steps, rec.turn.stepIndices);
+      return {
+        cascadeId: cid,
+        requestedRaw: rec.requestedRaw,
+        requestedDisplayName: rec.turn.requestedLabel,
+        servedDisplayName: rec.turn.servedModelDisplayName,
+        responseModel: rec.turn.responseModel,
+        tier: rec.turn.tier,
+        effortTier: rec.effortTier,
+        retryCount: rec.turn.retryCount,
+        routingStatus: rec.routingStatus,
+        stepIndices: rec.turn.stepIndices,
+        totalMs: rec.turn.totalMs,
+        totalTokens: rec.turn.inputTokens + rec.turn.cacheReadTokens + rec.turn.outputTokens,
+        currTurnStepNames: stepSig.toolNames,
+        currTurnTextHint: stepSig.hasPlanReviewHint ? '[plan review due]' : null,
+      };
+    });
+
+    const detected = detectOrchestratorSessionTurns(signals);
+    splitByCascade.set(cid, detected.splitSummary);
+
+    for (let j = 0; j < indices.length; j += 1) {
+      const recIdx = indices[j];
+      const meta = detected.perTurn[j].meta;
+      chronologicalTurns[recIdx].orchestratorRole = meta.orchestratorRole;
+      chronologicalTurns[recIdx].transitionKind = meta.transitionKind;
+      chronologicalTurns[recIdx].plannerModelLabel = meta.plannerModelLabel;
+      chronologicalTurns[recIdx].executorModelLabel = meta.executorModelLabel;
+    }
+  }
+
+  let orchestratorSplit: OrchestratorSplitSummary | undefined;
+  if (input.scope === 'conversation') {
+    orchestratorSplit = splitByCascade.get(activeCid);
+  } else {
+    const activeSplit = splitByCascade.get(activeCid);
+    const rootSplit = splitByCascade.get(rootCascadeId);
+    if (activeSplit?.isOrchestratorSession) {
+      orchestratorSplit = activeSplit;
+    } else if (rootSplit?.isOrchestratorSession) {
+      orchestratorSplit = rootSplit;
+    } else {
+      for (const candidate of splitByCascade.values()) {
+        if (candidate.isOrchestratorSession) {
+          orchestratorSplit = candidate;
+          break;
+        }
+      }
+      if (!orchestratorSplit) {
+        orchestratorSplit = activeSplit ?? rootSplit;
+      }
+    }
+  }
+
   return {
     rootCascadeId,
     scope: input.scope,
     turns: chronologicalTurns.reverse(),
+    ...(orchestratorSplit ? { orchestratorSplit } : {}),
   };
 }

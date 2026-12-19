@@ -745,6 +745,29 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
     assert.equal(tlDefaultScope.scope, 'conversation');
     assert.equal(tlDefaultScope.turns.length, 1);
 
+    // POST /api/config accepts boolean stampOnOrchestratorHandoff and rejects non-boolean with 400 (L-007)
+    const badHandoffRes = await fetch(`${baseUrl}/api/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-sidecar-token': uiToken,
+      },
+      body: JSON.stringify({ stampOnOrchestratorHandoff: 'yes' }),
+    });
+    assert.equal(badHandoffRes.status, 400);
+
+    const okHandoffRes = await fetch(`${baseUrl}/api/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-sidecar-token': uiToken,
+      },
+      body: JSON.stringify({ stampOnOrchestratorHandoff: true }),
+    });
+    assert.equal(okHandoffRes.status, 200);
+    const okHandoffCfg = (await okHandoffRes.json()) as PulseUserConfig;
+    assert.equal(okHandoffCfg.stampOnOrchestratorHandoff, true);
+
     // 400 validation guards on invalid conversationId or scope
     const badCidRes = await fetch(`${baseUrl}/api/timeline?conversationId=not-a-uuid`);
     assert.equal(badCidRes.status, 400);
@@ -789,6 +812,11 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
       '.pulse-burner-row',
       '.pulse-fleet-drawer',
       'minmax(0, 1.35fr) minmax(300px, 1fr)',
+      '.pulse-relay-bar',
+      '.pulse-role-badge',
+      '.pulse-split-ledger',
+      '.pulse-transition-chip',
+      '.pulse-deprecation-badge',
     ]) {
       assert.ok(css.includes(selector), `Expected styles.css to include ${selector}`);
     }
@@ -885,6 +913,40 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
     assert.equal(idleFleet.activeHeadline.totalRunningNodes, 0);
     assert.equal(idleFleet.activeHeadline.modelHistogram.length, 0);
     assert.equal(idleFleet.topQuotaBurners.length, 0);
+
+    // Orchestrator scenario (v0.2.0 health, Plan 3 / Exec 7 split, POST /api/config stampOnOrchestratorHandoff)
+    const healthRes = await fetch(`${previewUrl}/api/health?scenario=orchestrator`);
+    assert.equal(healthRes.status, 200);
+    const healthBody = (await healthRes.json()) as { ok: boolean; version: string; scenario: string };
+    assert.equal(healthBody.version, '0.2.0');
+    assert.equal(healthBody.scenario, 'orchestrator');
+
+    const orchTlRes = await fetch(`${previewUrl}/api/timeline?scenario=orchestrator&scope=tree`);
+    assert.equal(orchTlRes.status, 200);
+    const orchTl = (await orchTlRes.json()) as TimelineSnapshotResponse;
+    assert.equal(orchTl.turns.length, 10);
+    assert.ok(orchTl.orchestratorSplit?.isOrchestratorSession);
+    assert.equal(orchTl.orchestratorSplit?.activeRole, 'executor');
+    assert.equal(orchTl.orchestratorSplit?.plannerTurns, 3);
+    assert.equal(orchTl.orchestratorSplit?.executorTurns, 7);
+    assert.equal(orchTl.orchestratorSplit?.handoffCount, 3);
+    assert.equal(orchTl.orchestratorSplit?.reviewCount, 2);
+
+    const previewBadCfg = await fetch(`${previewUrl}/api/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stampOnOrchestratorHandoff: 'true' }),
+    });
+    assert.equal(previewBadCfg.status, 400);
+
+    const previewOkCfg = await fetch(`${previewUrl}/api/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stampOnOrchestratorHandoff: true }),
+    });
+    assert.equal(previewOkCfg.status, 200);
+    const previewUpdated = (await previewOkCfg.json()) as PulseUserConfig;
+    assert.equal(previewUpdated.stampOnOrchestratorHandoff, true);
   });
 
   it('renders HUD Timeline & Fleet views safely (XSS escaping, non-reversed flame turns, drawer state & actions)', () => {
@@ -909,6 +971,7 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
       const rootHud = makeMockElement('hud-root');
       const scopeChanges: string[] = [];
       const hudJumps: string[] = [];
+      let handoffToggleCount = 0;
       const hudView = createHudView(rootHud as unknown as HTMLElement, {
         onTabChange() {},
         onSetSortMode() {},
@@ -921,6 +984,9 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
         onSetStampMode() {},
         onSetTimelineScope(scope) {
           scopeChanges.push(scope);
+        },
+        onToggleHandoffStamp() {
+          handoffToggleCount += 1;
         },
       });
 
@@ -1017,6 +1083,7 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
           inlineStampMode: 'smart',
           hudSortMode: 'active-first',
           timelineScope: 'tree',
+          stampOnOrchestratorHandoff: false,
           smartThresholds: {
             contextWarnPct: 70,
             contextCriticalPct: 85,
@@ -1113,6 +1180,9 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
       assert.ok(timelineHtml.includes('Overthinking'));
       assert.ok(timelineHtml.includes('⚠ Retried ×2'));
       assert.ok(timelineHtml.includes('Auto ➔ Argon (Medium)'));
+      assert.equal(timelineHtml.includes('data-testid="hero-relay-bar"'), false);
+      assert.equal(timelineHtml.includes('data-testid="timeline-split-ledger"'), false);
+      assert.equal(timelineHtml.includes('data-testid="timeline-role-badge"'), false);
       assert.equal(timelineHtml.includes('<script>'), false);
       assert.equal(timelineHtml.includes('<img '), false);
 
@@ -1126,6 +1196,146 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
         'data-cid': CID_ALPHA_SUB,
       });
       assert.deepEqual(hudJumps, [CID_ALPHA_SUB]);
+
+      // Wave 2 Orchestrator PLAN ⇄ EXEC relay bar, Split Ledger, role badges, MINIMAL, Argon Sunset & handoff toggle
+      const orchNode: CascadeNodeView = {
+        ...nodeA,
+        title: 'Orchestrator Session',
+        requestedModel: {
+          raw: 'MODEL_PLACEHOLDER_M537',
+          displayName: 'Orchestrator (Neon)',
+          modelId: 'gemini-pro-orchestrator-neon',
+          source: 'user',
+        },
+        servedModel: {
+          responseModel: 'gemini-4-argon',
+          displayName: 'Gemini 4 Argon (Minimal)',
+          modelEnum: 'MODEL_PLACEHOLDER_M418',
+          family: 'gemini',
+          effortTier: 'minimal',
+          tier: 'fast',
+        },
+        routingStatus: 'routed',
+        orchestratorMeta: {
+          orchestratorRole: 'executor',
+          transitionKind: 'orchestrator_handoff',
+          plannerModelLabel: 'Gemini Neon (High)',
+          executorModelLabel: 'Gemini Helium (High)',
+        },
+      };
+      const orchHudSnap: HudSnapshotResponse = {
+        ...hudSnap,
+        activeNode: orchNode,
+        treeNodes: [orchNode],
+      };
+      const orchTurns: TimelineTurnItem[] = [
+        {
+          ...turnNewest,
+          turnIndex: 3,
+          cascadeId: CID_ALPHA_ROOT,
+          requestedLabel: 'Orchestrator (Neon)',
+          servedModelDisplayName: 'Gemini Helium (High)',
+          responseModel: 'gemini-4-helium',
+          tier: 'workhorse',
+          routingChangedFromPrevTurn: true,
+          retryCount: 0,
+          orchestratorRole: 'executor',
+          transitionKind: 'orchestrator_handoff',
+          plannerModelLabel: 'Gemini Neon (High)',
+          executorModelLabel: 'Gemini Helium (High)',
+        },
+        {
+          ...turnOldest,
+          turnIndex: 2,
+          cascadeId: CID_ALPHA_ROOT,
+          requestedLabel: 'Orchestrator (Neon)',
+          servedModelDisplayName: 'Gemini Neon (High)',
+          responseModel: 'gemini-4-neon',
+          tier: 'apex',
+          routingChangedFromPrevTurn: true,
+          retryCount: 0,
+          orchestratorRole: 'planner',
+          transitionKind: 'orchestrator_review',
+          plannerModelLabel: 'Gemini Neon (High)',
+          executorModelLabel: 'Gemini Helium (High)',
+        },
+        {
+          ...turnOldest,
+          turnIndex: 1,
+          cascadeId: CID_ALPHA_ROOT,
+          requestedLabel: 'Gemini Helium (Minimal)',
+          servedModelDisplayName: 'Gemini 4 Argon (Medium)',
+          responseModel: 'gemini-4-argon',
+          tier: 'apex',
+          routingChangedFromPrevTurn: true,
+          retryCount: 0,
+          orchestratorRole: 'executor',
+          transitionKind: 'fallback_downgrade',
+          plannerModelLabel: 'Gemini Neon (High)',
+          executorModelLabel: 'Gemini Helium (High)',
+        },
+      ];
+      hudView.render(
+        orchHudSnap,
+        {
+          ...hudUiState,
+          timelineSnapshot: {
+            etag: 'tl-orch',
+            generatedAt: '2026-11-14T10:03:00.000Z',
+            rootCascadeId: CID_ALPHA_ROOT,
+            scope: 'tree',
+            turns: orchTurns,
+            orchestratorSplit: {
+              isOrchestratorSession: true,
+              activeRole: 'executor',
+              plannerModel: 'Gemini Neon (High)',
+              executorModel: 'Gemini Helium (High)',
+              plannerTurns: 1,
+              executorTurns: 2,
+              plannerMs: 32500,
+              executorMs: 47500,
+              plannerTokens: 12000,
+              executorTokens: 24000,
+              handoffCount: 1,
+              reviewCount: 1,
+            },
+          },
+        },
+        Date.now()
+      );
+      const orchHeroHtml = rootHud.querySelector('[data-slot="hero"]')?.innerHTML || '';
+      assert.ok(orchHeroHtml.includes('data-testid="hero-relay-bar"'));
+      assert.ok(orchHeroHtml.includes('data-active-role="executor"'));
+      assert.ok(orchHeroHtml.includes('data-testid="hero-nameplate"'));
+      assert.ok(orchHeroHtml.includes('Plan: Neon (H)'));
+      assert.ok(orchHeroHtml.includes('Exec: Helium (H)'));
+      assert.ok(orchHeroHtml.includes('title="Plan: Gemini Neon (High)"'));
+      assert.ok(orchHeroHtml.includes('title="Exec: Gemini Helium (High)"'));
+      assert.ok(orchHeroHtml.includes('MINIMAL'));
+      assert.ok(orchHeroHtml.includes('data-testid="deprecation-badge"'));
+      assert.ok(orchHeroHtml.includes('⚠ Argon Sunset'));
+
+      const orchTlHtml = rootHud.querySelector('#pulse-panel-timeline')?.innerHTML || '';
+      assert.ok(orchTlHtml.includes('data-testid="timeline-split-ledger"'));
+      assert.ok(orchTlHtml.includes('data-slot="orchestrator-split"'));
+      assert.ok(orchTlHtml.includes('Plan</strong> 1轮'));
+      assert.ok(orchTlHtml.includes('Exec</strong> 2轮'));
+      assert.ok(orchTlHtml.includes('data-role="planner" data-testid="timeline-role-badge">PLAN</span>'));
+      assert.ok(orchTlHtml.includes('data-role="executor" data-testid="timeline-role-badge">EXEC</span>'));
+      assert.ok(orchTlHtml.includes('data-transition="handoff">→ Exec</span>'));
+      assert.ok(orchTlHtml.includes('data-transition="review">→ Plan</span>'));
+      assert.equal(orchTlHtml.includes('pulse-timeline-shift-pill'), false);
+      assert.ok(orchTlHtml.includes('data-testid="timeline-fallback-badge">⚠ Fallback</span>'));
+      assert.ok(orchTlHtml.includes('MINIMAL'));
+      assert.ok(orchTlHtml.includes('⚠ Argon Sunset'));
+
+      const quotaHtml = rootHud.querySelector('#pulse-panel-quota')?.innerHTML || '';
+      assert.ok(quotaHtml.includes('data-slot="stamp-settings"'));
+      assert.ok(quotaHtml.includes('data-testid="toggle-handoff-stamp"'));
+      assert.ok(quotaHtml.includes('aria-pressed="false"'));
+      dispatchSyntheticAction(rootHud, { 'data-action': 'toggle-handoff-stamp' });
+      assert.equal(handoffToggleCount, 1);
+
       hudView.destroy();
 
       // Fleet view DOM & XSS & drawer expansion + scrollTop preservation + jump action

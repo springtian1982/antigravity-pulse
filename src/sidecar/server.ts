@@ -69,6 +69,7 @@ function validateAllowedConfigPostKeys(payload: Record<string, unknown>): void {
     'inlineStampMode',
     'hudSortMode',
     'timelineScope',
+    'stampOnOrchestratorHandoff',
     'smartThresholds',
     'pollIntervalsMs',
   ]);
@@ -159,7 +160,7 @@ export async function createPulseSidecarServer(
       const health = engine.getHealthInfo();
       return {
         ok: true,
-        version: '0.1.1',
+        version: '0.2.0',
         lsConnected: health.lsConnected,
         stateDir: health.stateDir,
         activeConversationId: health.activeConversationId,

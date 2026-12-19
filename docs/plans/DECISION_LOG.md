@@ -196,3 +196,37 @@
   - **Nominal** (`bareMedianMs <= 60.0`): retains exact `D-010` thresholds (`pairedDelta <= 20.0ms`, `medianMs <= max(50.0, bareMedianMs + 20.0)`, `medianMs <= 100.0ms`).
   - **Throttled** (`bareMedianMs > 60.0`, `clockScale = bareMedianMs / 35.0`): enforces `normalizedDeltaMs <= 20.0`, `overheadRatio <= 1.65`, and `medianMs <= 400.0`.
 - **Governance Note**: `D-001`–`D-011` remain unaltered; `D-013`, `D-014`, and `D-015` numbering remain reserved and untouched.
+
+---
+
+## `D-013`: `[CONTRACT_CHANGE_REQUEST]` — `Orchestrator` Relay Meta, Smart Handoff Suppression, `server.ts` Allowlist & `agy-pulse statusline` Contract (Wave 2, `v0.2.0`)
+
+- **Date**: 2026-12-19
+- **Stage**: MISSION II — Wave 2 (`v0.2.0`, `W2-A` kickoff; `RTM-35`–`RTM-40`, `RTM-56`)
+- **Supersedes / Refines**: Extends [`00_MASTER_IMPLEMENTATION_BLUEPRINT.md`](./00_MASTER_IMPLEMENTATION_BLUEPRINT.md) §3.1 frozen contracts (`PulseUserConfig`, `CascadeNodeView`, `TimelineTurnItem`, `TimelineSnapshotResponse`), [`src/sidecar/server.ts`](../../src/sidecar/server.ts) `/api/config` allowlist & `/api/health` version, and adds the `agy-pulse statusline` CLI contract per [`01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) §3.2 & §4.1 and [`WAVE_2_CLI_ORCHESTRATOR_PLAN.md`](./WAVE_2_CLI_ORCHESTRATOR_PLAN.md) §4.1–§4.2.
+- **Context**:
+  1. **Dual-Model Relay Blindness (`P1.4`, `RTM-37`–`RTM-39`)**: Antigravity `Orchestrator` sessions (`M537` Neon, `M667` Carbon, `M669` Plan-Execute, `M681` Argon legacy) alternate between a Planner model (e.g., `Gemini Neon (High)`) and an Executor model (e.g., `Gemini Helium (High)`). Without role/transition attribution, Timeline lacks a `PLAN ⇄ EXEC` Split Ledger, and `hook-probe.cjs` in `smart` mode emits noisy `🔀 model_changed` inline stamps on every routine handoff/review relay.
+  2. **Sidecar Config Allowlist & Version Drift (`H-02`, `L-04`)**: [`src/sidecar/server.ts`](../../src/sidecar/server.ts) strictly rejects unknown `POST /api/config` keys via `allowedPostKeys` (HTTP `400`, `L-007`) and reports `/api/health` `version` (`'0.1.1'` → `'0.2.0'`). Adding `stampOnOrchestratorHandoff` requires updating both `config-store.ts` and `server.ts` atomically.
+  3. **CLI `/statusline` Integration (`P1.3`, `RTM-35`–`RTM-36`)**: `agy` CLI `/statusline` polls every `300ms` (`5s` timeout) and auto-disables after `30` consecutive failures, requiring a zero-network, crypto-free, bounded-stdin (`25ms`), fail-open (`exit 0`) `agy-pulse statusline` subcommand reusing `codePointDisplayWidth` / `displayWidth` from [`src/cli/top-tui.ts`](../../src/cli/top-tui.ts) (`L-018`).
+- **Options Considered**:
+  1. Treat every `Orchestrator` model transition as a standalone `model_changed` switch and suppress stamps via ad-hoc regexes inside `hook-probe.ts`, leaving `server.ts` and `TimelineTurnItem` unchanged.
+  2. Introduce a coordinated additive Wave 2 contract (`D-013`, keeping `PulseUserConfig.version: 1` non-breaking):
+     - Add `OrchestratorRole`, `TurnTransitionKind`, `OrchestratorTurnMeta`, and `OrchestratorSplitSummary` to [`src/types/telemetry.ts`](../../src/types/telemetry.ts).
+     - Add additive fields: `PulseUserConfig.stampOnOrchestratorHandoff: boolean` (default `false`; `loadConfig()` backfills `false` on `v0.1.x` configs), `CascadeNodeView.orchestratorMeta?`, `TimelineTurnItem.{orchestratorRole,transitionKind,plannerModelLabel,executorModelLabel}?`, and `TimelineSnapshotResponse.orchestratorSplit?`.
+     - Add pure zero-I/O, zero-`node:crypto` [`src/core/orchestrator-detector.ts`](../../src/core/orchestrator-detector.ts) with 3-tier attribution priority (Tier 1 explicit `exit_plan_mode`/`enter_plan_mode`/`[plan review due]` step signals; Tier 2 dual-model weight/effort pair signature inside `isOrchestratorSession`; Tier 3 `'standalone'` default).
+     - Preserve `OVERTHINKING_RATIO_THRESHOLD_PCT = 75`, `OVERTHINKING_SHORT_RESPONSE_MAX_TOKENS = 500`, and `isOverthinkingTurn()` untouched inside [`src/core/timeline-builder.ts`](../../src/core/timeline-builder.ts) for Wave 3 (`D-014`).
+     - Update [`src/core/model-catalog.ts`](../../src/core/model-catalog.ts) so valid `Orchestrator` relays (`M537`/`M667`/`M669`/`M681` and `requestedSource === 'orchestrator'` sub-roles) resolve cleanly to `'routed'` (or `'matched'` on exact enum match) rather than false `'mismatch_or_fallback'`.
+     - Update [`src/hook/hook-probe.ts`](../../src/hook/hook-probe.ts) (keeping zero `node:crypto`, `D-010`/`L-020`) to suppress routine `orchestrator_handoff`/`orchestrator_review` `modelChanged` stamps in `smart` mode when `stampOnOrchestratorHandoff === false`, while continuing to emit on Turn 1, combo pair changes (`orchestrator_combo_changed`), `fallback_downgrade`/retries, `context_high`, and `quota_low`.
+     - Update [`src/sidecar/server.ts`](../../src/sidecar/server.ts) to add `'stampOnOrchestratorHandoff'` to `allowedPostKeys` (non-boolean still returns HTTP `400` `Response`, `L-007`) and bump `/api/health` `version` to `'0.2.0'`.
+     - Lock `agy-pulse statusline [--layout <compact|two-line>] [--no-color] [--show-cost] [--state-dir <path>]` (`25ms` stdin cap, `<= 1ms` Bus overlay, `stdin.context_window.used_percentage` precedence, `codePointDisplayWidth` truncation, unconditional fail-open `exit 0`).
+- **Chosen Decision & Rationale**: Adopt **Option 2**. Delivers honest dual-model `PLAN ⇄ EXEC` attribution, eliminates smart-stamp spam without hiding genuine downgrades or combo changes, preserves strict v1 backward compatibility (`version: 1`, `isOverthinkingTurn()`, zero `node:crypto`), and locks clean additive hooks for Wave 3 (`D-014`) and Wave 4 (`D-015`).
+- **Verification Evidence**: [`01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) §3.2 & §4.1; [`WAVE_2_CLI_ORCHESTRATOR_PLAN.md`](./WAVE_2_CLI_ORCHESTRATOR_PLAN.md) §4.1–§4.2; Wave 2 `W2-A` unit tests (`orchestrator-detector.test.ts`, `timeline-fleet.test.ts`, `hook-probe.test.ts`, `core-catalog.test.ts`) and upcoming `W2-BUILD` / `W2-QA` (`docs/plans/V2_WAVE_2_AUDIT.md`).
+- **Governance Note**: `D-001`–`D-012` remain unaltered; `D-014` and `D-015` numbering remain reserved and untouched.
+
+### Lock-Table Addendum (`W2-F03` — Out-of-Plan Files)
+
+- **Context ([`V2_WAVE_2_AUDIT.md`](./V2_WAVE_2_AUDIT.md) `W2-F03`)**: Four minimal, clean files outside the original [`WAVE_2_CLI_ORCHESTRATOR_PLAN.md`](./WAVE_2_CLI_ORCHESTRATOR_PLAN.md) §3.1 lock table were updated during Wave 2 implementation for `v0.2.0` version lockstep and `/api/timeline` relay wiring:
+  1. [`src/mcp/server.ts`](../../src/mcp/server.ts) — bumped `MCP_SERVER_VERSION` from `'0.1.1'` to `'0.2.0'` (1 line).
+  2. [`src/sidecar/telemetry-engine.ts`](../../src/sidecar/telemetry-engine.ts) — passed cached `stepsByCascade: this.stepsByCascade` (zero extra RPC calls, `L-004`) into `buildTimelineTurns()` and forwarded defined `result.orchestratorSplit` into `semanticPayload` (leaving `stripVolatileFleetFields` untouched for Wave 3 `L-028` and deferring `topology-builder.ts` `orchestratorMeta` population to Wave 3 `W3-A`).
+  3. [`tests/contracts/manifest-contracts.test.ts`](../../tests/contracts/manifest-contracts.test.ts) — updated CLI version lock assertion from `'antigravity-pulse v0.1.1'` to `'antigravity-pulse v0.2.0'` (1 line).
+  4. [`tests/e2e/full-system.test.ts`](../../tests/e2e/full-system.test.ts) — updated 4 version assertions (`/api/health` and CLI/launcher `--version` checks) from `'0.1.1'` to `'0.2.0'`.

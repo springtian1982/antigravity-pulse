@@ -13,6 +13,7 @@ export interface PulseUserConfigPatch {
   inlineStampMode?: InlineStampMode;
   hudSortMode?: PulseUserConfig['hudSortMode'];
   timelineScope?: PulseUserConfig['timelineScope'];
+  stampOnOrchestratorHandoff?: boolean;
   smartThresholds?: Partial<PulseUserConfig['smartThresholds']>;
   pollIntervalsMs?: Partial<PulseUserConfig['pollIntervalsMs']>;
 }
@@ -34,6 +35,7 @@ const ALLOWED_ROOT_KEYS = new Set([
   'inlineStampMode',
   'hudSortMode',
   'timelineScope',
+  'stampOnOrchestratorHandoff',
   'smartThresholds',
   'pollIntervalsMs',
 ]);
@@ -56,6 +58,7 @@ export const DEFAULT_PULSE_USER_CONFIG: PulseUserConfig = {
   inlineStampMode: 'smart',
   hudSortMode: 'active-first',
   timelineScope: 'tree',
+  stampOnOrchestratorHandoff: false,
   smartThresholds: {
     contextWarnPct: 70,
     contextCriticalPct: 85,
@@ -156,6 +159,16 @@ export function validateConfigPatch(patch: unknown): PulseUserConfigPatch {
     out.timelineScope = scope as PulseUserConfig['timelineScope'];
   }
 
+  if (
+    Object.hasOwn(patch, 'stampOnOrchestratorHandoff') &&
+    patch.stampOnOrchestratorHandoff !== undefined
+  ) {
+    if (typeof patch.stampOnOrchestratorHandoff !== 'boolean') {
+      throw new ConfigValidationError('Invalid stampOnOrchestratorHandoff: expected boolean');
+    }
+    out.stampOnOrchestratorHandoff = patch.stampOnOrchestratorHandoff;
+  }
+
   if (Object.hasOwn(patch, 'smartThresholds') && patch.smartThresholds !== undefined) {
     if (!isPlainRecord(patch.smartThresholds)) {
       throw new ConfigValidationError('smartThresholds must be an object');
@@ -229,6 +242,8 @@ export function mergeConfig(
     inlineStampMode: patch.inlineStampMode ?? base.inlineStampMode,
     hudSortMode: patch.hudSortMode ?? base.hudSortMode,
     timelineScope: patch.timelineScope ?? base.timelineScope,
+    stampOnOrchestratorHandoff:
+      patch.stampOnOrchestratorHandoff ?? base.stampOnOrchestratorHandoff,
     smartThresholds: {
       ...base.smartThresholds,
       ...(patch.smartThresholds ?? {}),

@@ -118,7 +118,7 @@ describe('cli router, config, doctor, and launchers', () => {
       stderr: verErr.stream,
     });
     assert.equal(verCode, 0);
-    assert.equal(CLI_VERSION, '0.1.1');
+    assert.equal(CLI_VERSION, '0.2.0');
     assert.equal(verOut.readText(), `antigravity-pulse v${CLI_VERSION}\n`);
     assert.equal(verErr.readText(), '');
 
@@ -132,6 +132,18 @@ describe('cli router, config, doctor, and launchers', () => {
     );
     assert.match(helpOut.readText(), /Usage:/);
     assert.match(helpOut.readText(), /agy-pulse status/);
+    assert.match(helpOut.readText(), /agy-pulse statusline/);
+
+    const statuslineHelpOut = collectStream();
+    assert.equal(
+      await runCli(['node', 'agy-pulse', 'statusline', '--help'], {
+        stdout: statuslineHelpOut.stream,
+        stderr: collectStream().stream,
+      }),
+      0
+    );
+    assert.match(statuslineHelpOut.readText(), /Usage: agy-pulse statusline/);
+    assert.match(statuslineHelpOut.readText(), /--layout <compact\|two-line>/);
 
     const statusOut = collectStream();
     const statusCode = await runCli(
@@ -212,14 +224,38 @@ describe('cli router, config, doctor, and launchers', () => {
     );
     assert.equal(getThreshOut.readText().trim(), '65');
 
+    // Boolean coercion for stampOnOrchestratorHandoff (D-013)
+    const setBoolTrueOut = collectStream();
+    assert.equal(
+      await runConfigCommand(
+        ['set', 'stampOnOrchestratorHandoff', 'true', '--state-dir', dir],
+        { stdout: setBoolTrueOut.stream, stderr: collectStream().stream }
+      ),
+      0
+    );
+    assert.equal(setBoolTrueOut.readText().trim(), 'stampOnOrchestratorHandoff=true');
+    assert.equal(JSON.parse(readFileSync(expectedConfigPath, 'utf8')).stampOnOrchestratorHandoff, true);
+
+    const setBoolFalseOut = collectStream();
+    assert.equal(
+      await runConfigCommand(
+        ['set', 'stampOnOrchestratorHandoff', 'false', '--state-dir', dir],
+        { stdout: setBoolFalseOut.stream, stderr: collectStream().stream }
+      ),
+      0
+    );
+    assert.equal(setBoolFalseOut.readText().trim(), 'stampOnOrchestratorHandoff=false');
+    assert.equal(JSON.parse(readFileSync(expectedConfigPath, 'utf8')).stampOnOrchestratorHandoff, false);
+
     const snapshotBeforeInvalid = readFileSync(expectedConfigPath, 'utf8');
 
-    // Reject unknown, prototype, readonly, non-numeric, invalid enum, out-of-range
+    // Reject unknown, prototype, readonly, non-numeric, non-boolean, invalid enum, out-of-range
     const invalidCases: string[][] = [
       ['set', 'unknownField', '1'],
       ['set', '__proto__.polluted', 'true'],
       ['set', 'version', '9'],
       ['set', 'smartThresholds.contextWarnPct', 'not-a-number'],
+      ['set', 'stampOnOrchestratorHandoff', 'maybe'],
       ['set', 'inlineStampMode', 'sometimes'],
       ['set', 'pollIntervalsMs.active', '10'],
       ['get', 'nonexistentKey'],

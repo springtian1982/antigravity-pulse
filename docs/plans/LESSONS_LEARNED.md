@@ -340,3 +340,60 @@
   1. Hash HUD quota snapshots strictly through `stripQuotaVolatileFields()` / `stripBucketVolatileFields()` in [`src/core/etag.ts`](../../src/core/etag.ts) (stripping ONLY `fetchedAt` and `resetInSeconds` while preserving `remainingFraction`, `resetTime`, `resetInLabel`, `isLowAlert`, `treeNetDelta5hPct`, and `burnRate5hPctPerMin`).
   2. **Wave 3 Follow-Up**: Reuse `stripQuotaVolatileFields()` inside `stripVolatileFleetFields()` at [`src/sidecar/telemetry-engine.ts`](../../src/sidecar/telemetry-engine.ts) line 121 (currently strips only `fetchedAt`, leaving `resetInSeconds` exposed on `/api/fleet`).
 - **Verified By**: [`src/core/etag.ts`](../../src/core/etag.ts) lines 80–120; [`tests/unit/core-etag.test.ts`](../../tests/unit/core-etag.test.ts) lines 136–231; [`V2_WAVE_1_AUDIT.md`](./V2_WAVE_1_AUDIT.md) §3 (`stripQuotaVolatileFields`).
+
+---
+
+## `L-029`: `buildConfigPatch()` Missing Boolean Coercion for CLI `config set` Writes
+
+- **Symptom**: Running `agy-pulse config set stampOnOrchestratorHandoff true` failed validation in `config-store.ts` because `buildConfigPatch()` passed the raw string `"true"` instead of boolean `true` when `stampOnOrchestratorHandoff` introduced the first boolean leaf in `DEFAULT_PULSE_USER_CONFIG`.
+- **Root Cause**: [`src/cli/main.ts`](../../src/cli/main.ts) `buildConfigPatch()` (lines 141–195) previously coerced only `typeof defaultLookup.value === 'number'`, leaving boolean strings uncoerced.
+- **Actionable Prevention Rule**:
+  1. Coerce boolean leaves explicitly (`else if (typeof defaultLookup.value === 'boolean') { coerced = rawValue === 'true' ? true : rawValue === 'false' ? false : rawValue; }`) so `'true'`/`'false'` parse cleanly while invalid strings still trigger `ConfigValidationError`.
+  2. Whenever a wave adds a new primitive type to `PulseUserConfig` (e.g., Wave 3 `preview2027CachePricing`), audit `buildConfigPatch()`, `config-store.ts`, `src/sidecar/server.ts` `allowedPostKeys`, `src/ui/state.ts` `applyConfigPatch`, and `scripts/preview-ui.mjs` together.
+- **Verified By**: [`src/cli/main.ts`](../../src/cli/main.ts) lines 180–182; `tests/unit/cli-commands.test.ts` (`W2-B`).
+
+---
+
+## `L-030`: `stepOffset` Tail-Array Indexing Nuance in `extractTurnStepSignals()`
+
+- **Symptom**: `extractTurnStepSignals(steps, stepIndices)` finds Tier-1 `exit_plan_mode` / `enter_plan_mode` / `[plan review due]` step signals cleanly on full-array unit fixtures, but silently misses signals when given tail-sliced RPC responses fetched with `stepOffset = Math.max(0, stepCount - 4)` (`L-004`).
+- **Root Cause**: [`src/core/orchestrator-detector.ts`](../../src/core/orchestrator-detector.ts) lines 100–138 indexes `steps[idx]` using absolute `stepIndices`, whereas `GetCascadeTrajectorySteps` returns a short 3–4 element tail array whose local index `0` corresponds to global step `stepOffset`.
+- **Actionable Prevention Rule**:
+  1. Keep full-history indexing explicit and, when wiring live `CascadeNodeView.orchestratorMeta` / Tier-1 step signals across truncated RPC slices (Wave 3 `W3-A` `topology-builder.ts` handoff), track `{ steps, stepOffset }` and compute `localIdx = rawIdx - stepOffset` before bounds-checking.
+  2. Never replace `stepOffset` with full-trajectory fetches (`GetCascadeTrajectory` remains strictly forbidden).
+- **Verified By**: [`src/core/orchestrator-detector.ts`](../../src/core/orchestrator-detector.ts) lines 100–138; [`V2_WAVE_2_AUDIT.md`](./V2_WAVE_2_AUDIT.md) `W2-F05a`.
+
+---
+
+## `L-031`: Live `M669` `Gemini Helium (Orchestrator)` 80-Col Truncation & `'two-line'` Default Parity (`W2-F01`, `W2-F02`)
+
+- **Symptom**: Round 1 `W2-QA` rejected `agy-pulse statusline` because (1) default layout was `'compact'` instead of plan-mandated `'two-line'` (`W2-F01`), and (2) live `MODEL_PLACEHOLDER_M669` (`displayName: "Gemini Helium (Orchestrator)"`, `effortTier: "flash"`) formatted to a 27-cell bracket `[Helium (Orchestrator)·F ✓]`, dropping the progress bar, clipping `Cache 77%` → `Cach…`, and dropping `| plan` at `80` cols (`W2-F02`).
+- **Root Cause**: `compactModelDisplay()` did not strip `(Orchestrator)` and appended a redundant `·F` suffix for orchestrator entries whose underlying executor hint was `'flash'`; default layout drifted from `WAVE_2_CLI_ORCHESTRATOR_PLAN.md` L334/L387 without a `D-013` override.
+- **Actionable Prevention Rule**:
+  1. Default `parseStatuslineArgs()` and `--help` to `'two-line'` matching frozen plan specs (any default change requires an explicit `DECISION_LOG.md` entry).
+  2. In `compactModelDisplay()`, strip `\s*\(orchestrator\)\s*`, skip redundant `·F` when `isOrchestrator && effort === 'flash'`, and emit compact `·Orch` only when no effort suffix or role tag is present (`[Helium·Orch ✓]` fits `w=78/80` preserving the CTX bar, `Cache 86%`, and `plan`).
+  3. Always verify `statusline` output against live `$PULSE_STATE_DIR` snapshots at both `80` and `120` cols, not synthetic short labels like `[Neon·H]` alone.
+- **Verified By**: [`src/cli/statusline.ts`](../../src/cli/statusline.ts) lines 234, 245, 453–508; `tests/unit/cli-statusline.test.ts` lines 221–226, 647, 657–743; [`V2_WAVE_2_AUDIT.md`](./V2_WAVE_2_AUDIT.md) §6.1–§6.2 (`w=78/80` live output).
+
+---
+
+## `L-032`: `L-013` Entrypoint Regex Rejects Hyphenated Temp Smoke Bundle Names (`w2b-smoke-cli.cjs`)
+
+- **Symptom**: Running `node /tmp/w2b-smoke-cli.cjs --help` exits `0` with empty stdout instead of invoking `runCli()`.
+- **Root Cause**: Per `L-013`, [`src/cli/main.ts`](../../src/cli/main.ts) gates CLI auto-execution on `/(?:^|[\\/])cli\.(?:c?js|mjs|ts)$/i` matching `require.main?.filename` so `esbuild`-bundled unit tests do not execute CLI side effects on import. A hyphenated filename like `w2b-smoke-cli.cjs` fails the filename regex.
+- **Actionable Prevention Rule**:
+  1. Place standalone temporary smoke bundles inside an isolated temp directory named literally `cli.cjs` (or `mcp.cjs` / `hook-probe.cjs`), or invoke the exported function directly (`runCli()`).
+  2. Never weaken the `L-013` entrypoint regex or add test-only environment bypass flags.
+- **Verified By**: `L-013` (`src/cli/main.ts`, `src/hook/hook-probe.ts`, `src/mcp/server.ts`).
+
+---
+
+## `L-033`: Container Queries for 3-Col Wide Matrices, `--pulse-subtle-ink` Contrast & Canonical Term `微章`
+
+- **Symptom**: (1) At `1024×820`, 3-column `.pulse-matrix` cards (`minmax(320px, 1fr)`) render at `328px` wide, yet viewport `@media (max-width: 420px)` fails to trigger narrow-card wrapping; (2) muted gray text on inactive `.pulse-relay-slot` buttons risked dropping below WCAG AA `4.5:1` contrast (note pre-existing Stage 1 `.pulse-node-kind` light Overview at `4.01:1`); (3) ad-hoc copy edits risk mixing `徽章` vs `微章`.
+- **Root Cause**: Media queries inspect viewport width (`1024px`), not individual card width (`328px`). Meanwhile canonical project copy standardizes on `微章` (`32` occurrences across `docs/` & `src/` vs `9` `徽章`).
+- **Actionable Prevention Rule**:
+  1. Set `container-type: inline-size; container-name: pulse-node;` on `.pulse-node-card` and drive internal compact wrapping with `@container pulse-node (max-width: 440px)` (verified at `344px` on `360px` and `328px` on `1024px`).
+  2. Style inactive relay slots with `--pulse-subtle-ink` (`var(--pulse-ink-subtle)`, measured `5.75:1` light / `5.70:1` dark WCAG AA) instead of low-contrast `--pulse-muted` tints; track `.pulse-node-kind` (`4.01:1` light) for Wave 3 polish.
+  3. Grep repository terminology (`微章` vs `徽章`) before introducing new CJK UI copy.
+- **Verified By**: [`sidecars/pulse_cockpit/styles.css`](../../sidecars/pulse_cockpit/styles.css) lines 52, 162, 203, 1947, 1955, 2128; [`V2_WAVE_2_AUDIT.md`](./V2_WAVE_2_AUDIT.md) §6.2–§6.3 (`w2-vis-v3` `PASS`, `w2-vis-v2` WCAG matrix `5.47–7.75:1`).

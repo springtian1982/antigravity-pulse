@@ -560,6 +560,146 @@ describe('core/timeline-builder — RTM-07, RTM-15, L-001..L-003', () => {
       ]
     );
   });
+
+  it('attaches orchestratorRole, transitionKind, and orchestratorSplit before reversing (D-013, RTM-38)', () => {
+    const catalog = makeCatalog();
+    const nodesByCascadeId = {
+      [ROOT_CID]: makeNode({
+        cascadeId: ROOT_CID,
+        rootCascadeId: ROOT_CID,
+        title: 'Neon Relay Root',
+        requestedModel: {
+          raw: 'MODEL_PLACEHOLDER_M537',
+          displayName: 'Orchestrator (Neon)',
+          modelId: 'gemini-pro-orchestrator-neon',
+          source: 'orchestrator',
+        },
+      }),
+      [SUB_CID]: makeNode({
+        cascadeId: SUB_CID,
+        rootCascadeId: ROOT_CID,
+        parentCascadeId: ROOT_CID,
+        kind: 'subagent',
+        title: 'Standalone Subagent',
+        depth: 1,
+        requestedModel: {
+          raw: 'MODEL_PLACEHOLDER_M556',
+          displayName: 'Gemini Helium (High)',
+          modelId: 'gemini-helium-high',
+          source: 'explicit',
+        },
+      }),
+    };
+
+    const generatorMetadataByCascade: Record<string, GeneratorMetadataEntryRaw[]> = {
+      [ROOT_CID]: [
+        {
+          stepIndices: [0],
+          chatModel: {
+            model: 'MODEL_PLACEHOLDER_M532',
+            modelDisplayName: 'Gemini Neon (High)',
+            responseModel: 'gemini-4-neon',
+            timeToFirstToken: '1s',
+            streamingDuration: '1s',
+            customMetadata: { model_enum: 'MODEL_PLACEHOLDER_M537' },
+            chatStartMetadata: { createdAt: '2026-12-19T05:00:00.000Z' },
+            usage: { inputTokens: '1000', cacheReadTokens: '4000', outputTokens: '500' },
+          },
+        },
+        {
+          stepIndices: [1],
+          chatModel: {
+            model: 'MODEL_PLACEHOLDER_M556',
+            modelDisplayName: 'Gemini Helium (High)',
+            responseModel: 'gemini-4-helium',
+            timeToFirstToken: '0.5s',
+            streamingDuration: '0.5s',
+            customMetadata: { model_enum: 'MODEL_PLACEHOLDER_M537' },
+            chatStartMetadata: { createdAt: '2026-12-19T05:00:10.000Z' },
+            usage: { inputTokens: '500', cacheReadTokens: '3500', outputTokens: '300' },
+          },
+        },
+        {
+          stepIndices: [2],
+          chatModel: {
+            model: 'MODEL_PLACEHOLDER_M532',
+            modelDisplayName: 'Gemini Neon (High)',
+            responseModel: 'gemini-4-neon',
+            timeToFirstToken: '1s',
+            streamingDuration: '2s',
+            customMetadata: { model_enum: 'MODEL_PLACEHOLDER_M537' },
+            chatStartMetadata: { createdAt: '2026-12-19T05:00:20.000Z' },
+            usage: { inputTokens: '800', cacheReadTokens: '4200', outputTokens: '600' },
+          },
+        },
+      ],
+      [SUB_CID]: [
+        {
+          stepIndices: [0],
+          chatModel: {
+            model: 'MODEL_PLACEHOLDER_M556',
+            modelDisplayName: 'Gemini Helium (High)',
+            responseModel: 'gemini-4-helium',
+            timeToFirstToken: '0.4s',
+            streamingDuration: '0.4s',
+            chatStartMetadata: { createdAt: '2026-12-19T05:00:15.000Z' },
+            usage: { inputTokens: '200', cacheReadTokens: '800', outputTokens: '100' },
+          },
+        },
+      ],
+    };
+
+    const treeRes = buildTimelineTurns({
+      activeConversationId: SUB_CID,
+      scope: 'tree',
+      nodesByCascadeId,
+      generatorMetadataByCascade,
+      modelCatalog: catalog,
+      stepsByCascade: {
+        [ROOT_CID]: [
+          { metadata: { toolCall: { name: 'exit_plan_mode' } } },
+          { metadata: { toolCall: { name: 'edit_file' } } },
+          { metadata: { toolCall: { name: 'enter_plan_mode' } } },
+        ],
+      },
+    });
+
+    // Subagent isn't orchestrator, so tree scope selects root's split summary
+    assert.ok(treeRes.orchestratorSplit);
+    assert.equal(treeRes.orchestratorSplit.isOrchestratorSession, true);
+    assert.equal(treeRes.orchestratorSplit.plannerModel, 'Gemini Neon (High)');
+    assert.equal(treeRes.orchestratorSplit.executorModel, 'Gemini Helium (High)');
+    assert.equal(treeRes.orchestratorSplit.plannerTurns, 2);
+    assert.equal(treeRes.orchestratorSplit.executorTurns, 1);
+    assert.equal(treeRes.orchestratorSplit.handoffCount, 1);
+    assert.equal(treeRes.orchestratorSplit.reviewCount, 1);
+    assert.equal(treeRes.orchestratorSplit.plannerMs, 5000);
+    assert.equal(treeRes.orchestratorSplit.executorMs, 1000);
+    assert.equal(treeRes.orchestratorSplit.plannerTokens, 11100);
+    assert.equal(treeRes.orchestratorSplit.executorTokens, 4300);
+
+    // Reverse chronological order: [root#3(plan/review), sub#1(standalone), root#2(exec/handoff), root#1(plan/none)]
+    assert.deepEqual(
+      treeRes.turns.map((t) => [t.cascadeId, t.orchestratorRole, t.transitionKind]),
+      [
+        [ROOT_CID, 'planner', 'orchestrator_review'],
+        [SUB_CID, 'standalone', 'none'],
+        [ROOT_CID, 'executor', 'orchestrator_handoff'],
+        [ROOT_CID, 'planner', 'none'],
+      ]
+    );
+
+    // Conversation scope on subagent stays standalone
+    const convRes = buildTimelineTurns({
+      activeConversationId: SUB_CID,
+      scope: 'conversation',
+      nodesByCascadeId,
+      generatorMetadataByCascade,
+      modelCatalog: catalog,
+    });
+    assert.equal(convRes.orchestratorSplit?.isOrchestratorSession, false);
+    assert.equal(convRes.orchestratorSplit?.activeRole, 'standalone');
+  });
 });
 
 describe('core/fleet-builder — RTM-18 cross-project aggregation & Top 5 burners', () => {
@@ -1332,6 +1472,7 @@ describe('sidecar/telemetry-engine & server — /api/timeline, /api/fleet, live-
       inlineStampMode: 'smart',
       hudSortMode: 'active-first',
       timelineScope: 'conversation',
+      stampOnOrchestratorHandoff: false,
       smartThresholds: {
         contextWarnPct: 70,
         contextCriticalPct: 85,
@@ -1457,6 +1598,38 @@ describe('sidecar/telemetry-engine & server — /api/timeline, /api/fleet, live-
       ).json()) as TimelineSnapshotResponse;
       assert.equal(tlAfterCfg.scope, 'tree');
       assert.equal(tlAfterCfg.turns.length, 2);
+
+      // /api/health reports Wave 2 version 0.2.0
+      const healthJson = (await (await fetch(`${baseUrl}/api/health`)).json()) as {
+        ok: boolean;
+        version: string;
+      };
+      assert.equal(healthJson.ok, true);
+      assert.equal(healthJson.version, '0.2.0');
+
+      // POST /api/config accepts boolean stampOnOrchestratorHandoff and rejects non-boolean with HTTP 400 (L-007)
+      const badHandoffRes = await fetch(`${baseUrl}/api/config`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-sidecar-token': uiToken,
+        },
+        body: JSON.stringify({ stampOnOrchestratorHandoff: 'yes' }),
+      });
+      assert.equal(badHandoffRes.status, 400);
+      assert.match(badHandoffRes.headers.get('content-type') ?? '', /^application\/json/i);
+
+      const goodHandoffRes = await fetch(`${baseUrl}/api/config`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-sidecar-token': uiToken,
+        },
+        body: JSON.stringify({ stampOnOrchestratorHandoff: true }),
+      });
+      assert.equal(goodHandoffRes.status, 200);
+      const updatedHandoffCfg = (await goodHandoffRes.json()) as PulseUserConfig;
+      assert.equal(updatedHandoffCfg.stampOnOrchestratorHandoff, true);
     } finally {
       if (child.exitCode === null) {
         child.kill('SIGTERM');

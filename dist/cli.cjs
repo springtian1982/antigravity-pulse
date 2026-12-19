@@ -318,6 +318,7 @@ var ALLOWED_ROOT_KEYS = /* @__PURE__ */ new Set([
   "inlineStampMode",
   "hudSortMode",
   "timelineScope",
+  "stampOnOrchestratorHandoff",
   "smartThresholds",
   "pollIntervalsMs"
 ]);
@@ -339,6 +340,7 @@ var DEFAULT_PULSE_USER_CONFIG = {
   inlineStampMode: "smart",
   hudSortMode: "active-first",
   timelineScope: "tree",
+  stampOnOrchestratorHandoff: false,
   smartThresholds: {
     contextWarnPct: 70,
     contextCriticalPct: 85,
@@ -416,6 +418,12 @@ function validateConfigPatch(patch) {
     }
     out.timelineScope = scope;
   }
+  if (Object.hasOwn(patch, "stampOnOrchestratorHandoff") && patch.stampOnOrchestratorHandoff !== void 0) {
+    if (typeof patch.stampOnOrchestratorHandoff !== "boolean") {
+      throw new ConfigValidationError("Invalid stampOnOrchestratorHandoff: expected boolean");
+    }
+    out.stampOnOrchestratorHandoff = patch.stampOnOrchestratorHandoff;
+  }
   if (Object.hasOwn(patch, "smartThresholds") && patch.smartThresholds !== void 0) {
     if (!isPlainRecord(patch.smartThresholds)) {
       throw new ConfigValidationError("smartThresholds must be an object");
@@ -480,6 +488,7 @@ function mergeConfig(base, patch) {
     inlineStampMode: patch.inlineStampMode ?? base.inlineStampMode,
     hudSortMode: patch.hudSortMode ?? base.hudSortMode,
     timelineScope: patch.timelineScope ?? base.timelineScope,
+    stampOnOrchestratorHandoff: patch.stampOnOrchestratorHandoff ?? base.stampOnOrchestratorHandoff,
     smartThresholds: {
       ...base.smartThresholds,
       ...patch.smartThresholds ?? {}
@@ -659,6 +668,28 @@ function formatDeltaQuotaPct(consumedPct) {
   }
   const formatted = consumedPct.toFixed(2);
   return formatted === "0.00" ? "0.00%" : `-${formatted}%`;
+}
+
+// src/core/orchestrator-detector.ts
+var ORCHESTRATOR_MODEL_ENUMS = /* @__PURE__ */ new Set([
+  "MODEL_PLACEHOLDER_M537",
+  // Orchestrator (Neon)
+  "MODEL_PLACEHOLDER_M667",
+  // Orchestrator (Carbon)
+  "MODEL_PLACEHOLDER_M669",
+  // Orchestrator (Plan-Execute)
+  "MODEL_PLACEHOLDER_M681"
+  // Orchestrator (Argon, legacy)
+]);
+function isOrchestratorRequestedModel(rawOrLabel) {
+  if (!rawOrLabel || typeof rawOrLabel !== "string") {
+    return false;
+  }
+  const trimmed = rawOrLabel.trim();
+  if (!trimmed) {
+    return false;
+  }
+  return ORCHESTRATOR_MODEL_ENUMS.has(trimmed) || ORCHESTRATOR_MODEL_ENUMS.has(trimmed.toUpperCase()) || /orchestrator/i.test(trimmed);
 }
 
 // src/core/model-catalog.ts
@@ -1241,9 +1272,10 @@ function reconcileRequestedVsServed(params) {
     routingStatus = "unknown";
   } else {
     const reqLower = requestedModel.raw.toLowerCase();
-    const isDynamicAlias = requestedModel.raw === "unknown" || decodedReq?.isOrchestrator === true || reqLower === "auto" || reqLower === "inherit" || reqLower === "pro" || /orchestrator/i.test(requestedModel.displayName);
+    const isOrchestratorReq = decodedReq?.isOrchestrator === true || isOrchestratorRequestedModel(requestedModel.raw) || isOrchestratorRequestedModel(requestedModel.displayName) || params.requestedSource === "orchestrator" && isOrchestratorRequestedModel(customModelEnum);
+    const isDynamicAlias = requestedModel.raw === "unknown" || isOrchestratorReq || reqLower === "auto" || reqLower === "inherit" || reqLower === "pro";
     if (isDynamicAlias) {
-      routingStatus = "routed";
+      routingStatus = isOrchestratorReq && servedModel.modelEnum.toLowerCase() === reqLower && reqLower !== "auto" && reqLower !== "inherit" ? "matched" : "routed";
     } else if (!decodedReq && /^MODEL_PLACEHOLDER_/i.test(requestedModel.raw)) {
       routingStatus = servedModel.modelEnum.toLowerCase() === reqLower || chatModel?.model?.trim()?.toLowerCase() === reqLower ? "matched" : "routed";
     } else if (reqLower === "flash" || reqLower === "flash_lite" || reqLower === "model_placeholder_m322" && decodedReq?.tier === "fast") {
@@ -4401,8 +4433,727 @@ async function runTopCommand(args, io = {}) {
   return 0;
 }
 
+// src/cli/statusline.ts
+var DEFAULT_STDIN_TIMEOUT_MS = 25;
+var DEFAULT_MAX_STDIN_BYTES = 256 * 1024;
+var DEFAULT_CONTEXT_WARN_PCT = 70;
+var DEFAULT_CONTEXT_CRITICAL_PCT = 85;
+var DEFAULT_QUOTA_LOW_PCT = 15;
+var ANSI_ESCAPE_RE2 = /\x1b\[[0-9;]*m/g;
+var CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/g;
+var ESCAPE_SEQ_STRIP_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+var ANSI2 = {
+  reset: "\x1B[0m",
+  bold: "\x1B[1m",
+  dim: "\x1B[2m",
+  red: "\x1B[31m",
+  yellow: "\x1B[33m",
+  blue: "\x1B[34m",
+  magenta: "\x1B[35m",
+  cyan: "\x1B[36m"
+};
+var TIER_ANSI2 = {
+  apex: ANSI2.magenta,
+  workhorse: ANSI2.blue,
+  fast: ANSI2.cyan,
+  orchestrator: ANSI2.yellow,
+  alert: ANSI2.red
+};
+var EFFORT_ABBR = {
+  xhigh: "XH",
+  extra: "XH",
+  high: "H",
+  medium: "M",
+  med: "M",
+  low: "L",
+  minimal: "min",
+  flash: "F"
+};
+var INACTIVE_SUBAGENT_STATUSES = /* @__PURE__ */ new Set([
+  "done",
+  "completed",
+  "complete",
+  "stopped",
+  "killed",
+  "idle",
+  "cancelled",
+  "canceled",
+  "error",
+  "failed"
+]);
+function isPlainRecord3(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function sanitizeText(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.replace(ESCAPE_SEQ_STRIP_RE, "").replace(CONTROL_CHAR_RE, " ").replace(/\s+/g, " ").trim();
+}
+function parseFiniteNumber(raw) {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  return raw;
+}
+function parseBoundedPct(raw) {
+  const num = parseFiniteNumber(raw);
+  if (num === null || num < 0) return null;
+  return Math.min(100, num);
+}
+function parsePositiveInt(raw) {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 1 ? Math.trunc(raw) : void 0;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return void 0;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : void 0;
+  }
+  return void 0;
+}
+function resolveColumns(stdinWidth, stdoutColumns, envColumns) {
+  return parsePositiveInt(stdinWidth) ?? parsePositiveInt(stdoutColumns) ?? parsePositiveInt(envColumns) ?? 100;
+}
+function paint2(text, color, noColor) {
+  if (noColor || !color) return text;
+  return `${color}${text}${ANSI2.reset}`;
+}
+function truncateToDisplayWidth(input, maxCols, noColor) {
+  if (maxCols <= 0) return "";
+  if (displayWidth(input) <= maxCols) return input;
+  const hasAnsi = !noColor && ANSI_ESCAPE_RE2.test(input);
+  ANSI_ESCAPE_RE2.lastIndex = 0;
+  if (maxCols === 1) {
+    return hasAnsi ? `\u2026${ANSI2.reset}` : "\u2026";
+  }
+  const limit = maxCols - 1;
+  const sgrPattern = /\x1b\[[0-9;]*m/g;
+  let usedCols = 0;
+  let out = "";
+  let lastIndex = 0;
+  let truncated = false;
+  const appendPlainSlice = (segment) => {
+    for (const ch of segment) {
+      const cp = ch.codePointAt(0);
+      if (cp === void 0) continue;
+      const chWidth = codePointDisplayWidth(cp);
+      if (chWidth > 0 && usedCols + chWidth > limit) {
+        return false;
+      }
+      out += ch;
+      usedCols += chWidth;
+    }
+    return true;
+  };
+  for (const match of input.matchAll(sgrPattern)) {
+    const matchIndex = match.index ?? 0;
+    if (matchIndex > lastIndex) {
+      if (!appendPlainSlice(input.slice(lastIndex, matchIndex))) {
+        truncated = true;
+        break;
+      }
+    }
+    if (!noColor) {
+      out += match[0];
+    }
+    lastIndex = matchIndex + match[0].length;
+  }
+  if (!truncated && lastIndex < input.length) {
+    if (!appendPlainSlice(input.slice(lastIndex))) {
+      truncated = true;
+    }
+  }
+  if (!truncated) return input;
+  return hasAnsi ? `${out}\u2026${ANSI2.reset}` : `${out}\u2026`;
+}
+function getStatuslineHelpText() {
+  return [
+    "Usage: agy-pulse statusline [options]",
+    "",
+    "Options:",
+    "  --layout <compact|two-line>  Output layout (default: two-line)",
+    "  --no-color                   Disable ANSI color codes",
+    "  --show-cost                  Show cost.total_usd when available",
+    "  --state-dir <path>           Override $PULSE_STATE_DIR",
+    "  -h, --help                   Show this help message",
+    ""
+  ].join("\n");
+}
+function parseStatuslineArgs(args) {
+  const options = {
+    layout: "two-line",
+    noColor: false,
+    showCost: false
+  };
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "-h" || arg === "--help") {
+      options.help = true;
+      continue;
+    }
+    if (arg === "--no-color") {
+      options.noColor = true;
+      continue;
+    }
+    if (arg === "--show-cost") {
+      options.showCost = true;
+      continue;
+    }
+    if (arg === "--layout" || arg.startsWith("--layout=")) {
+      let value;
+      if (arg === "--layout") {
+        const next = args[i + 1];
+        if (next && !next.startsWith("-")) {
+          value = next;
+          i += 1;
+        }
+      } else {
+        value = arg.slice("--layout=".length);
+      }
+      if (value === "compact" || value === "two-line") {
+        options.layout = value;
+      }
+      continue;
+    }
+    if (arg === "--state-dir" || arg.startsWith("--state-dir=")) {
+      let value;
+      if (arg === "--state-dir") {
+        const next = args[i + 1];
+        if (next && !next.startsWith("-")) {
+          value = next;
+          i += 1;
+        }
+      } else {
+        value = arg.slice("--state-dir=".length);
+      }
+      if (value && value.trim()) {
+        options.stateDir = value.trim();
+      }
+      continue;
+    }
+  }
+  return options;
+}
+function readStdinBounded(stream, timeoutMs = DEFAULT_STDIN_TIMEOUT_MS, maxBytes = DEFAULT_MAX_STDIN_BYTES) {
+  return new Promise((resolve2) => {
+    try {
+      const readStream = stream;
+      if (readStream.isTTY || readStream.readableEnded || readStream.destroyed) {
+        resolve2("");
+        return;
+      }
+      const safeTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : DEFAULT_STDIN_TIMEOUT_MS;
+      const safeMaxBytes = Number.isFinite(maxBytes) && maxBytes >= 0 ? Math.trunc(maxBytes) : DEFAULT_MAX_STDIN_BYTES;
+      const chunks = [];
+      let totalBytes = 0;
+      let settled = false;
+      let timer;
+      const cleanup = () => {
+        if (timer !== void 0) {
+          clearTimeout(timer);
+          timer = void 0;
+        }
+        try {
+          readStream.removeListener("data", onData);
+          readStream.removeListener("end", onEnd);
+          readStream.removeListener("close", onClose);
+          readStream.removeListener("error", onError);
+        } catch {
+        }
+      };
+      const finish = (pauseStream) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (pauseStream) {
+          try {
+            readStream.pause?.();
+          } catch {
+          }
+        }
+        try {
+          resolve2(chunks.length > 0 ? Buffer.concat(chunks).toString("utf8") : "");
+        } catch {
+          resolve2("");
+        }
+      };
+      const onData = (chunk) => {
+        if (settled) return;
+        if (safeMaxBytes <= 0) {
+          finish(true);
+          return;
+        }
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+        const remaining = safeMaxBytes - totalBytes;
+        if (buf.length >= remaining) {
+          chunks.push(buf.subarray(0, remaining));
+          totalBytes += remaining;
+          finish(true);
+          return;
+        }
+        chunks.push(buf);
+        totalBytes += buf.length;
+      };
+      const onEnd = () => finish(false);
+      const onClose = () => finish(false);
+      const onError = () => finish(false);
+      readStream.on("data", onData);
+      readStream.once("end", onEnd);
+      readStream.once("close", onClose);
+      readStream.once("error", onError);
+      timer = setTimeout(() => {
+        finish(true);
+      }, safeTimeoutMs);
+      timer.unref?.();
+    } catch {
+      resolve2("");
+    }
+  });
+}
+function parseStatuslinePayload(raw) {
+  try {
+    const trimmed = raw.trim();
+    if (!trimmed || !trimmed.startsWith("{")) {
+      return null;
+    }
+    const parsed = JSON.parse(trimmed);
+    return isPlainRecord3(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function normalizeSnapshot(raw) {
+  if (!isPlainRecord3(raw)) return null;
+  const nodesRaw = raw.nodesByCascadeId;
+  const hasNodes = isPlainRecord3(nodesRaw);
+  const hasQuota = isPlainRecord3(raw.quota);
+  if (!hasNodes && !hasQuota) return null;
+  return raw;
+}
+function selectSnapshotNode(snapshot, stdinPayload) {
+  if (!snapshot || !isPlainRecord3(snapshot.nodesByCascadeId)) {
+    return null;
+  }
+  const nodes = snapshot.nodesByCascadeId;
+  const requestedId = typeof stdinPayload?.conversation_id === "string" && isValidUuid(stdinPayload.conversation_id) ? stdinPayload.conversation_id : null;
+  if (requestedId) {
+    const matched = Object.hasOwn(nodes, requestedId) ? nodes[requestedId] : null;
+    return isPlainRecord3(matched) ? matched : null;
+  }
+  const activeId = typeof snapshot.activeConversationId === "string" && snapshot.activeConversationId ? snapshot.activeConversationId : null;
+  if (activeId && Object.hasOwn(nodes, activeId)) {
+    const active = nodes[activeId];
+    return isPlainRecord3(active) ? active : null;
+  }
+  return null;
+}
+function compactModelDisplay(rawLabel, effortHint, options) {
+  let label = sanitizeText(rawLabel);
+  if (!label) return "Model Pulse";
+  const hasOrchestratorTag = /\(orchestrator\)/i.test(label);
+  label = label.replace(/\s*\(orchestrator\)\s*/gi, " ").replace(/\s+/g, " ").trim();
+  label = label.replace(/\s*\((?:pending|thinking)\)\s*$/i, "").trim() || label;
+  let effortSuffix = "";
+  const parenEffort = /\s*\((xhigh|extra|high|medium|med|low|minimal|flash)\)\s*$/i.exec(label);
+  if (parenEffort?.[1]) {
+    const abbr = EFFORT_ABBR[parenEffort[1].toLowerCase()];
+    if (abbr) effortSuffix = `\xB7${abbr}`;
+    label = label.slice(0, parenEffort.index).trim();
+  }
+  const dotEffortMatch = /·(XH|H|M|L|min|F)$/i.exec(label);
+  if (dotEffortMatch && !effortSuffix) {
+    effortSuffix = dotEffortMatch[0];
+    label = label.slice(0, dotEffortMatch.index).trim();
+  }
+  const isOrchestrator = Boolean(options?.isOrchestrator) || hasOrchestratorTag || /^orchestrator\b/i.test(label);
+  if (!effortSuffix && effortHint) {
+    const normalizedHint = sanitizeText(effortHint).toLowerCase();
+    if (!(isOrchestrator && normalizedHint === "flash")) {
+      const abbr = EFFORT_ABBR[normalizedHint];
+      if (abbr) effortSuffix = `\xB7${abbr}`;
+    }
+  }
+  if (hasOrchestratorTag && !effortSuffix && !options?.suppressOrchTag) {
+    effortSuffix = "\xB7Orch";
+  }
+  label = label.replace(/^(?:Gemini|Claude)\s+(?:\d+(?:\.\d+)*\s+)?/i, "").replace(/^OpenAI\s+/i, "").replace(
+    /^(Opus|Sonnet|Haiku|Carbon|Neon|Helium|Hydrogen|Argon|Flash(?:\s+Lite)?)\s+\d+(?:\.\d+)*$/i,
+    "$1"
+  ).trim();
+  if (!label) label = sanitizeText(rawLabel) || "Model Pulse";
+  return `${label}${effortSuffix}`;
+}
+function extractStdinModel(payload) {
+  const rawModel = payload?.model;
+  if (typeof rawModel === "string") {
+    const label = sanitizeText(rawModel);
+    return label ? { label } : null;
+  }
+  if (isPlainRecord3(rawModel)) {
+    const display = sanitizeText(rawModel.display_name) || sanitizeText(rawModel.id);
+    const effort = sanitizeText(rawModel.effort) || void 0;
+    return display ? { label: display, effort } : null;
+  }
+  return null;
+}
+function resolveContextPct(stdinPayload, node) {
+  const ctx = stdinPayload?.context_window;
+  if (isPlainRecord3(ctx)) {
+    const usedPct = parseBoundedPct(ctx.used_percentage);
+    if (usedPct !== null) {
+      return usedPct;
+    }
+    const inputTokens = parseFiniteNumber(ctx.total_input_tokens);
+    const size = parseFiniteNumber(ctx.context_window_size);
+    if (inputTokens !== null && inputTokens >= 0 && size !== null && size > 0) {
+      return Math.min(100, inputTokens / size * 100);
+    }
+  }
+  if (node && isPlainRecord3(node.contextWindow)) {
+    return parseBoundedPct(node.contextWindow.pct);
+  }
+  return null;
+}
+function readBucketPct(quota, key) {
+  if (!isPlainRecord3(quota)) return null;
+  const bucket = quota[key];
+  if (!isPlainRecord3(bucket)) return null;
+  return parseBoundedPct(bucket.remainingPct);
+}
+function readBucketResetLabel(quota, key) {
+  if (!isPlainRecord3(quota)) return "";
+  const bucket = quota[key];
+  if (!isPlainRecord3(bucket)) return "";
+  const label = sanitizeText(bucket.resetInLabel);
+  if (!label || label === "\u2014" || label === "-") return "";
+  return label;
+}
+function renderQuotaSegment(stdinPayload, snapshot, lowTriggerPct, noColor) {
+  const stdinQuota = isPlainRecord3(stdinPayload?.quota) ? stdinPayload.quota : null;
+  const snapQuota = snapshot && isPlainRecord3(snapshot.quota) ? snapshot.quota : null;
+  const fiveHourPct = parseBoundedPct(stdinQuota?.five_hour_pct) ?? readBucketPct(snapQuota, "gemini5h");
+  const weeklyPct = parseBoundedPct(stdinQuota?.weekly_pct) ?? readBucketPct(snapQuota, "geminiWeekly");
+  const thirdParty5hPct = readBucketPct(snapQuota, "thirdParty5h");
+  const thirdPartyWeeklyPct = parseBoundedPct(stdinQuota?.third_party_weekly_pct) ?? readBucketPct(snapQuota, "thirdPartyWeekly");
+  const candidates = [];
+  if (fiveHourPct !== null) candidates.push({ id: "5h", label: "5h", pct: fiveHourPct });
+  if (weeklyPct !== null) candidates.push({ id: "wk", label: "Wk", pct: weeklyPct });
+  if (thirdParty5hPct !== null) candidates.push({ id: "3p5h", label: "3p5h", pct: thirdParty5hPct });
+  if (thirdPartyWeeklyPct !== null) {
+    candidates.push({ id: "3pWk", label: "3pWk", pct: thirdPartyWeeklyPct });
+  }
+  if (candidates.length === 0) {
+    return null;
+  }
+  let bottleneck = candidates[0];
+  for (let i = 1; i < candidates.length; i += 1) {
+    if (candidates[i].pct < bottleneck.pct) {
+      bottleneck = candidates[i];
+    }
+  }
+  const formatBucket = (bucket, resetIn = "") => {
+    const isLow = bucket.pct < lowTriggerPct;
+    const displayPct = Math.floor(bucket.pct);
+    const suffix = resetIn ? ` (${resetIn})` : "";
+    const alertMark = isLow ? "!" : "";
+    const rawText = `${bucket.label} ${displayPct}%${alertMark}${suffix}`;
+    if (!isLow) return rawText;
+    return paint2(rawText, bucket.pct < 10 ? ANSI2.red : ANSI2.yellow, noColor);
+  };
+  const parts = [];
+  if (fiveHourPct !== null) {
+    const rawReset = sanitizeText(stdinQuota?.reset_in) || readBucketResetLabel(snapQuota, "gemini5h");
+    const safeReset = rawReset && rawReset !== "\u2014" && rawReset !== "-" ? rawReset : "";
+    parts.push(formatBucket({ id: "5h", label: "5h", pct: fiveHourPct }, safeReset));
+    if (bottleneck.id !== "5h" && bottleneck.pct < lowTriggerPct) {
+      parts.push(formatBucket(bottleneck));
+    }
+  } else {
+    parts.push(formatBucket(bottleneck));
+  }
+  return parts.join(" \xB7 ");
+}
+function isRunningSnapshotNode(node) {
+  return node.status === "CASCADE_RUN_STATUS_RUNNING" || node.phase !== "IDLE" && node.phase !== "ERROR_OR_QUOTA";
+}
+function pickRoleIcon(label) {
+  const lower = label.toLowerCase();
+  if (/research|search|explore|调研|搜索|检索|研究/.test(lower)) return "\u26A1";
+  if (/audit|review|plan|qa|judge|审计|评审|规划|质检/.test(lower)) return "\u{1F9E0}";
+  if (/code|coder|dev|build|impl|fix|写|代码|开发|实现|修复/.test(lower)) return "\u{1F527}";
+  return "\u2022";
+}
+function resolveSubagents(stdinPayload, snapshot, activeNode) {
+  const entries = [];
+  if (Array.isArray(stdinPayload?.subagents)) {
+    for (const rawItem of stdinPayload.subagents) {
+      if (!isPlainRecord3(rawItem)) continue;
+      const status = sanitizeText(rawItem.status).toLowerCase();
+      if (status && INACTIVE_SUBAGENT_STATUSES.has(status)) continue;
+      const label = sanitizeText(rawItem.role) || sanitizeText(rawItem.name) || "agent";
+      const rawModel = sanitizeText(rawItem.model);
+      const model = rawModel ? compactModelDisplay(rawModel) : "";
+      entries.push({ label, model });
+    }
+    if (entries.length > 0 || stdinPayload.subagents.length > 0) {
+      return { count: entries.length, entries };
+    }
+  }
+  if (snapshot && isPlainRecord3(snapshot.nodesByCascadeId)) {
+    const activeId = activeNode?.cascadeId ?? null;
+    const rootId = activeNode?.rootCascadeId ?? activeId;
+    for (const rawNode of Object.values(snapshot.nodesByCascadeId)) {
+      if (!isPlainRecord3(rawNode)) continue;
+      const node = rawNode;
+      if (node.cascadeId === activeId) continue;
+      if (node.kind === "root") continue;
+      if (rootId && node.rootCascadeId !== rootId) continue;
+      if (!isRunningSnapshotNode(node)) continue;
+      const label = sanitizeText(node.role) || sanitizeText(node.title) || node.kind;
+      const rawModel = sanitizeText(node.servedModel?.displayName) || sanitizeText(node.servedModel?.responseModel);
+      const model = rawModel ? compactModelDisplay(rawModel) : "";
+      entries.push({ label, model });
+    }
+    if (entries.length > 0) {
+      return { count: entries.length, entries };
+    }
+  }
+  if (typeof stdinPayload?.subagents === "number" && Number.isFinite(stdinPayload.subagents)) {
+    const count = Math.max(0, Math.trunc(stdinPayload.subagents));
+    return { count, entries: [] };
+  }
+  return { count: 0, entries: [] };
+}
+function renderProgressBar(pct, width, warnPct, critPct, noColor) {
+  const safeWidth = Math.max(1, Math.trunc(width));
+  const clamped = Math.max(0, Math.min(100, pct));
+  const filled = Math.round(clamped / 100 * safeWidth);
+  const empty = Math.max(0, safeWidth - filled);
+  const raw = `${"\u2588".repeat(filled)}${"\u2591".repeat(empty)}`;
+  const color = clamped >= critPct ? ANSI2.red : clamped >= warnPct ? ANSI2.yellow : ANSI2.cyan;
+  return paint2(raw, color, noColor);
+}
+function roleTag(role) {
+  if (role === "planner") return "PLAN";
+  if (role === "executor") return "EXEC";
+  return "";
+}
+function resolveThresholds(config) {
+  const raw = config && isPlainRecord3(config.smartThresholds) ? config.smartThresholds : null;
+  const warn = parseBoundedPct(raw?.contextWarnPct);
+  const crit = parseBoundedPct(raw?.contextCriticalPct);
+  const quotaLow = parseBoundedPct(raw?.quotaLowTriggerPct);
+  return {
+    contextWarnPct: warn !== null && warn > 0 ? warn : DEFAULT_CONTEXT_WARN_PCT,
+    contextCriticalPct: crit !== null && crit > 0 ? crit : DEFAULT_CONTEXT_CRITICAL_PCT,
+    quotaLowPct: quotaLow !== null && quotaLow > 0 ? quotaLow : DEFAULT_QUOTA_LOW_PCT
+  };
+}
+function buildLine1(bracketSegment, contextPct, barWidth, thresholds, quotaSegment, metaSegment, modeSegment, noColor) {
+  const mainSegments = [];
+  if (contextPct !== null) {
+    const pctRounded = Math.round(contextPct);
+    const bar = barWidth > 0 ? ` ${renderProgressBar(
+      contextPct,
+      barWidth,
+      thresholds.contextWarnPct,
+      thresholds.contextCriticalPct,
+      noColor
+    )}` : "";
+    mainSegments.push(`CTX ${pctRounded}%${bar}`);
+  }
+  if (quotaSegment) mainSegments.push(quotaSegment);
+  if (metaSegment) mainSegments.push(metaSegment);
+  if (modeSegment) mainSegments.push(modeSegment);
+  const head = contextPct !== null ? `${bracketSegment} ${mainSegments[0]}` : bracketSegment;
+  const rest = contextPct !== null ? mainSegments.slice(1) : mainSegments;
+  return rest.length > 0 ? `${head} | ${rest.join(" | ")}` : head;
+}
+function renderStatusline(stdinPayload, snapshot, options) {
+  try {
+    const noColor = Boolean(options.noColor) || options.noColorEnv !== void 0 && options.noColorEnv !== "";
+    const maxCols = parsePositiveInt(options.columns) ?? 100;
+    const safeSnapshot = normalizeSnapshot(snapshot);
+    const node = selectSnapshotNode(safeSnapshot, stdinPayload);
+    const thresholds = resolveThresholds(options.config ?? null);
+    const orchRole = isPlainRecord3(node?.orchestratorMeta) ? node.orchestratorMeta.orchestratorRole : void 0;
+    const roleLabel = roleTag(orchRole);
+    const stdinModel = extractStdinModel(stdinPayload);
+    const snapModelRaw = sanitizeText(node?.servedModel?.displayName) || sanitizeText(node?.servedModel?.responseModel);
+    const snapEffort = sanitizeText(node?.servedModel?.effortTier) || void 0;
+    const isSnapOrch = node?.servedModel?.tier === "orchestrator";
+    const modelLabel = snapModelRaw ? compactModelDisplay(snapModelRaw, snapEffort, {
+      isOrchestrator: isSnapOrch,
+      suppressOrchTag: Boolean(roleLabel)
+    }) : stdinModel ? compactModelDisplay(stdinModel.label, stdinModel.effort, {
+      suppressOrchTag: Boolean(roleLabel)
+    }) : "Model Pulse";
+    const routingStatus = node?.routingStatus;
+    const retryCount = typeof node?.retryCount === "number" && Number.isFinite(node.retryCount) && node.retryCount > 0 ? Math.trunc(node.retryCount) : 0;
+    const isDegraded = retryCount > 0 || routingStatus === "mismatch_or_fallback" || routingStatus === "retrying";
+    let trustGlyph = "";
+    if (isDegraded) {
+      trustGlyph = "\u26A0";
+    } else if (routingStatus === "matched" || routingStatus === "routed") {
+      trustGlyph = "\u2713";
+    }
+    const bracketParts = [modelLabel];
+    if (roleLabel) bracketParts.push(roleLabel);
+    if (trustGlyph) bracketParts.push(trustGlyph);
+    const rawBracket = `[${bracketParts.join(" ")}]`;
+    let bracketColor = ANSI2.blue;
+    if (isDegraded) {
+      bracketColor = ANSI2.red;
+    } else if (orchRole === "planner") {
+      bracketColor = ANSI2.magenta;
+    } else if (orchRole === "executor") {
+      bracketColor = ANSI2.cyan;
+    } else if (node?.servedModel?.tier && Object.hasOwn(TIER_ANSI2, node.servedModel.tier)) {
+      bracketColor = TIER_ANSI2[node.servedModel.tier];
+    } else if (!snapModelRaw && !stdinModel) {
+      bracketColor = ANSI2.dim;
+    }
+    const bracketSegment = paint2(rawBracket, bracketColor, noColor);
+    const contextPct = resolveContextPct(stdinPayload, node);
+    const quotaSegment = renderQuotaSegment(
+      stdinPayload,
+      safeSnapshot,
+      thresholds.quotaLowPct,
+      noColor
+    );
+    const subagents = resolveSubagents(stdinPayload, safeSnapshot, node);
+    const metaParts = [];
+    if (options.showCost) {
+      const usd = parseFiniteNumber(stdinPayload?.cost?.total_usd);
+      if (usd !== null && usd >= 0) {
+        metaParts.push(`$${usd.toFixed(2)}`);
+      }
+    }
+    if (options.layout === "two-line" && node) {
+      const cachePct = parseBoundedPct(node.cacheHitPct);
+      const totalIn = (parseFiniteNumber(node.tokens?.inputTokens) ?? 0) + (parseFiniteNumber(node.tokens?.cacheReadTokens) ?? 0);
+      if (cachePct !== null && totalIn > 0) {
+        metaParts.push(`Cache ${Math.round(cachePct)}%`);
+      }
+    } else if (options.layout === "compact" && subagents.count > 0) {
+      metaParts.push(`${subagents.count} agt`);
+    }
+    const metaSegment = metaParts.length > 0 ? metaParts.join(" \xB7 ") : null;
+    const modeParts = [];
+    const cycleMode = sanitizeText(stdinPayload?.cycle_mode);
+    const agentState = sanitizeText(stdinPayload?.agent_state);
+    if (cycleMode) {
+      modeParts.push(cycleMode);
+    } else if (agentState) {
+      modeParts.push(agentState);
+    }
+    if (options.layout === "two-line" && isPlainRecord3(stdinPayload?.vcs)) {
+      const branch = sanitizeText(stdinPayload.vcs.branch);
+      if (branch) {
+        modeParts.push(`${branch}${stdinPayload.vcs.dirty === true ? "*" : ""}`);
+      }
+    }
+    const modeSegment = modeParts.length > 0 ? modeParts.join(" \xB7 ") : null;
+    let line1 = buildLine1(
+      bracketSegment,
+      contextPct,
+      10,
+      thresholds,
+      quotaSegment,
+      metaSegment,
+      modeSegment,
+      noColor
+    );
+    if (displayWidth(line1) > maxCols && contextPct !== null) {
+      line1 = buildLine1(
+        bracketSegment,
+        contextPct,
+        5,
+        thresholds,
+        quotaSegment,
+        metaSegment,
+        modeSegment,
+        noColor
+      );
+    }
+    if (displayWidth(line1) > maxCols && contextPct !== null) {
+      line1 = buildLine1(
+        bracketSegment,
+        contextPct,
+        0,
+        thresholds,
+        quotaSegment,
+        metaSegment,
+        modeSegment,
+        noColor
+      );
+    }
+    line1 = truncateToDisplayWidth(line1, maxCols, noColor);
+    if (options.layout === "compact" || subagents.count === 0) {
+      return line1;
+    }
+    const agentNoun = subagents.count === 1 ? "agent" : "agents";
+    const prefix = `  \u21B3 ${subagents.count} ${agentNoun}`;
+    const line2Raw = subagents.entries.length > 0 ? `${prefix}: ${subagents.entries.map((entry) => {
+      const icon = pickRoleIcon(entry.label);
+      const modelPart = entry.model ? `(${entry.model})` : "";
+      return `${icon}${entry.label}${modelPart}`;
+    }).join(" \xB7 ")}` : prefix;
+    const line2 = truncateToDisplayWidth(
+      paint2(line2Raw, ANSI2.dim, noColor),
+      maxCols,
+      noColor
+    );
+    return `${line1}
+${line2}`;
+  } catch {
+    return "[Model Pulse]";
+  }
+}
+async function runStatuslineCommand(args, io = {}) {
+  const stdout = io.stdout ?? process.stdout;
+  const stdin = io.stdin ?? process.stdin;
+  try {
+    const options = parseStatuslineArgs(args);
+    if (options.help) {
+      stdout.write(getStatuslineHelpText());
+      return 0;
+    }
+    const rawStdin = await readStdinBounded(
+      stdin,
+      io.stdinTimeoutMs ?? options.stdinTimeoutMs ?? DEFAULT_STDIN_TIMEOUT_MS,
+      DEFAULT_MAX_STDIN_BYTES
+    );
+    const stdinPayload = parseStatuslinePayload(rawStdin);
+    const statePaths = getStatePaths(options.stateDir ?? io.stateDir);
+    const snapshot = readJsonSafe(statePaths.liveSnapshot, null);
+    const config = readJsonSafe(statePaths.configPath, null);
+    const stdoutCols = stdout.columns;
+    const columns = resolveColumns(
+      stdinPayload?.terminal_width,
+      io.columns ?? stdoutCols,
+      process.env.COLUMNS
+    );
+    const rendered = renderStatusline(stdinPayload, snapshot, {
+      layout: options.layout,
+      noColor: options.noColor,
+      showCost: options.showCost,
+      columns,
+      noColorEnv: process.env.NO_COLOR,
+      config
+    });
+    stdout.write(`${rendered}
+`);
+    return 0;
+  } catch {
+    try {
+      stdout.write("[Model Pulse]\n");
+    } catch {
+    }
+    return 0;
+  }
+}
+
 // src/cli/main.ts
-var CLI_VERSION = "0.1.1";
+var CLI_VERSION = "0.2.0";
 var REQUIRED_PLUGIN_FILES = [
   "plugin.json",
   "hooks.json",
@@ -4422,6 +5173,7 @@ function getMainHelpText() {
     "",
     "Usage:",
     "  agy-pulse status [--format <waybar|tmux|json|text>] [--watch] [--interval <ms>] [--conversation <uuid>] [--live]",
+    "  agy-pulse statusline [--layout <compact|two-line>] [--no-color] [--show-cost] [--state-dir <path>]",
     "  agy-pulse top [--interval <ms>] [--once] [--conversation <uuid>] [--sort <active-first|topology-tree>] [--no-color]",
     "  agy-pulse config [get [key] | set <key> <value> | reset | path]",
     "  agy-pulse doctor [--json]",
@@ -4457,7 +5209,7 @@ function getDoctorHelpText() {
     ""
   ].join("\n");
 }
-function isPlainRecord3(value) {
+function isPlainRecord4(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function resolveConfigPath(source, dottedKey) {
@@ -4467,7 +5219,7 @@ function resolveConfigPath(source, dottedKey) {
   }
   let current = source;
   for (const seg of segments) {
-    if (!isPlainRecord3(current) || !Object.hasOwn(current, seg)) {
+    if (!isPlainRecord4(current) || !Object.hasOwn(current, seg)) {
       return { found: false, value: void 0 };
     }
     current = current[seg];
@@ -4486,7 +5238,7 @@ function buildConfigPatch(dottedKey, rawValue) {
     return { error: `Unknown config key: ${dottedKey}`, exitCode: 1 };
   }
   const defaultLookup = resolveConfigPath(DEFAULT_PULSE_USER_CONFIG, dottedKey);
-  if (!defaultLookup.found || isPlainRecord3(defaultLookup.value)) {
+  if (!defaultLookup.found || isPlainRecord4(defaultLookup.value)) {
     return {
       error: defaultLookup.found ? `Cannot set nested section "${dottedKey}" directly; specify a leaf key.` : `Unknown config key: ${dottedKey}`,
       exitCode: 1
@@ -4503,6 +5255,8 @@ function buildConfigPatch(dottedKey, rawValue) {
       };
     }
     coerced = num;
+  } else if (typeof defaultLookup.value === "boolean") {
+    coerced = rawValue === "true" ? true : rawValue === "false" ? false : rawValue;
   }
   if (segments.length === 1) {
     return {
@@ -4600,7 +5354,7 @@ async function runConfigCommand(args, io = {}) {
 `);
       return 1;
     }
-    if (isPlainRecord3(resolved.value)) {
+    if (isPlainRecord4(resolved.value)) {
       stdout.write(`${JSON.stringify(resolved.value, null, 2)}
 `);
     } else {
@@ -4944,6 +5698,14 @@ async function runCli(argv, io = {}) {
       signal: io.signal,
       fetchFn: io.fetchFn,
       registerProcessSignals: io.registerProcessSignals
+    });
+  }
+  if (command === "statusline") {
+    return runStatuslineCommand(subArgs, {
+      stdin: io.stdin,
+      stdout,
+      stderr,
+      stateDir: io.stateDir
     });
   }
   if (command === "top") {

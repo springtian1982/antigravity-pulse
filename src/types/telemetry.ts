@@ -1,7 +1,7 @@
 /**
  * Frozen cross-module telemetry domain, state machine, snapshot, config, and budget contracts.
  * Canonical source: docs/plans/00_MASTER_IMPLEMENTATION_BLUEPRINT.md §3.1 &
- * docs/plans/01_V2_MASTER_UPGRADE_BLUEPRINT.md §3.1 (D-012).
+ * docs/plans/01_V2_MASTER_UPGRADE_BLUEPRINT.md §3.1–§3.2 (D-012, D-013).
  * Any modification requires an approved [CONTRACT_CHANGE_REQUEST] in DECISION_LOG.md.
  */
 
@@ -32,6 +32,41 @@ export type EffortTier =
   | 'flash'
   | 'auto'
   | 'unknown';
+
+/** Orchestrator dual-model relay role attribution (D-013). */
+export type OrchestratorRole = 'planner' | 'executor' | 'standalone';
+
+/** Turn-to-turn routing transition classification (D-013). */
+export type TurnTransitionKind =
+  | 'none'
+  | 'orchestrator_handoff'   // Planner -> Executor (e.g. after exit_plan_mode)
+  | 'orchestrator_review'    // Executor -> Planner (e.g. enter_plan_mode / [plan review due])
+  | 'manual_or_auto_switch'  // Non-Orchestrator model switch
+  | 'fallback_downgrade';    // Retry / tier downgrade / unexpected mismatch
+
+/** Per-node or per-turn Orchestrator relay metadata (D-013). */
+export interface OrchestratorTurnMeta {
+  orchestratorRole: OrchestratorRole;
+  transitionKind: TurnTransitionKind;
+  plannerModelLabel: string | null;
+  executorModelLabel: string | null;
+}
+
+/** Aggregated Planner vs Executor split ledger for a session/timeline (D-013). */
+export interface OrchestratorSplitSummary {
+  isOrchestratorSession: boolean;
+  activeRole: OrchestratorRole;
+  plannerModel: string | null;
+  executorModel: string | null;
+  plannerTurns: number;
+  executorTurns: number;
+  plannerMs: number;
+  executorMs: number;
+  plannerTokens: number;
+  executorTokens: number;
+  handoffCount: number;
+  reviewCount: number;
+}
 
 /** Sunset / redirect notice for deprecated models (e.g. gemini-4-argon). */
 export interface ModelDeprecationInfo {
@@ -149,6 +184,7 @@ export interface CascadeNodeView {
     wakeMode?: string;
     killed?: boolean;
   };
+  orchestratorMeta?: OrchestratorTurnMeta;
   childrenIds: string[];
 }
 
@@ -166,6 +202,8 @@ export interface PulseUserConfig {
   inlineStampMode: InlineStampMode;
   hudSortMode: 'active-first' | 'topology-tree';
   timelineScope: 'conversation' | 'tree';
+  /** Default false: suppress normal PLAN⇄EXEC relay noise in smart inline stamp mode (D-013). */
+  stampOnOrchestratorHandoff: boolean;
   smartThresholds: {
     contextWarnPct: number;
     contextCriticalPct: number;
@@ -239,6 +277,10 @@ export interface TimelineTurnItem {
   contextPct: number;
   deltaQuota5hPct: number | null;
   apiProvider: string | null;
+  orchestratorRole?: OrchestratorRole;
+  transitionKind?: TurnTransitionKind;
+  plannerModelLabel?: string | null;
+  executorModelLabel?: string | null;
 }
 
 /** GET /api/timeline full payload (reverse-chronological turns). */
@@ -249,6 +291,7 @@ export interface TimelineSnapshotResponse {
   rootCascadeId: string | null;
   scope: 'conversation' | 'tree';
   turns: TimelineTurnItem[];
+  orchestratorSplit?: OrchestratorSplitSummary;
 }
 
 export interface FleetTreeSummary {
