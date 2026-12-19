@@ -159,7 +159,7 @@ export async function createPulseSidecarServer(
       const health = engine.getHealthInfo();
       return {
         ok: true,
-        version: '0.1.0',
+        version: '0.1.1',
         lsConnected: health.lsConnected,
         stateDir: health.stateDir,
         activeConversationId: health.activeConversationId,

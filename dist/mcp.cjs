@@ -40,6 +40,7 @@ __export(server_exports, {
   SIDECAR_PILL_MARKDOWN: () => SIDECAR_PILL_MARKDOWN,
   dispatchToolCall: () => dispatchToolCall,
   evaluateComputeBudget: () => evaluateComputeBudget,
+  findBottleneckBucket: () => findBottleneckBucket,
   handleJsonRpcMessage: () => handleJsonRpcMessage,
   loadMcpTelemetry: () => loadMcpTelemetry,
   serializeJsonRpcMessage: () => serializeJsonRpcMessage,
@@ -175,7 +176,136 @@ function escapeHtml(raw) {
 }
 
 // src/core/model-catalog.ts
+var ARGON_DEPRECATION_INFO = {
+  deprecated: true,
+  sunsetDate: "2026-12-15",
+  redirectTo: "gemini-4-carbon",
+  note: "Deprecated 2026-12-15; legacy API calls redirect to gemini-4-carbon and bill at Carbon ($4.00/$20.00 per 1M tokens)."
+};
+function resolveModelDeprecationInfo(combinedRaw) {
+  if (/\bargon\b/i.test(combinedRaw)) {
+    return { ...ARGON_DEPRECATION_INFO };
+  }
+  return void 0;
+}
 var BUILTIN_ALIASES = {
+  MODEL_PLACEHOLDER_M532: {
+    modelEnum: "MODEL_PLACEHOLDER_M532",
+    modelId: "gemini-4-neon-high",
+    label: "Gemini Neon (High)",
+    family: "gemini",
+    effortTier: "high",
+    tier: "apex",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M533: {
+    modelEnum: "MODEL_PLACEHOLDER_M533",
+    modelId: "gemini-4-neon-medium",
+    label: "Gemini Neon (Medium)",
+    family: "gemini",
+    effortTier: "medium",
+    tier: "workhorse",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M534: {
+    modelEnum: "MODEL_PLACEHOLDER_M534",
+    modelId: "gemini-4-neon-low",
+    label: "Gemini Neon (Low)",
+    family: "gemini",
+    effortTier: "low",
+    tier: "workhorse",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M535: {
+    modelEnum: "MODEL_PLACEHOLDER_M535",
+    modelId: "gemini-4-neon-xhigh",
+    label: "Gemini Neon (XHigh)",
+    family: "gemini",
+    effortTier: "xhigh",
+    tier: "apex",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M537: {
+    modelEnum: "MODEL_PLACEHOLDER_M537",
+    modelId: "gemini-pro-orchestrator-neon",
+    label: "Orchestrator (Neon)",
+    family: "auto",
+    effortTier: "auto",
+    tier: "orchestrator",
+    isOrchestrator: true
+  },
+  MODEL_PLACEHOLDER_M556: {
+    modelEnum: "MODEL_PLACEHOLDER_M556",
+    modelId: "gemini-helium-high",
+    label: "Gemini Helium (High)",
+    family: "gemini",
+    effortTier: "high",
+    tier: "workhorse",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M557: {
+    modelEnum: "MODEL_PLACEHOLDER_M557",
+    modelId: "gemini-helium-medium",
+    label: "Gemini Helium (Medium)",
+    family: "gemini",
+    effortTier: "medium",
+    tier: "workhorse",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M558: {
+    modelEnum: "MODEL_PLACEHOLDER_M558",
+    modelId: "gemini-helium-low",
+    label: "Gemini Helium (Low)",
+    family: "gemini",
+    effortTier: "low",
+    tier: "fast",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M559: {
+    modelEnum: "MODEL_PLACEHOLDER_M559",
+    modelId: "gemini-helium-xhigh",
+    label: "Gemini Helium (XHigh)",
+    family: "gemini",
+    effortTier: "xhigh",
+    tier: "apex",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M525: {
+    modelEnum: "MODEL_PLACEHOLDER_M525",
+    modelId: "gemini-4-hydrogen-high",
+    label: "Gemini Hydrogen (High)",
+    family: "gemini",
+    effortTier: "high",
+    tier: "workhorse",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M526: {
+    modelEnum: "MODEL_PLACEHOLDER_M526",
+    modelId: "gemini-4-hydrogen-medium",
+    label: "Gemini Hydrogen (Medium)",
+    family: "gemini",
+    effortTier: "medium",
+    tier: "workhorse",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M527: {
+    modelEnum: "MODEL_PLACEHOLDER_M527",
+    modelId: "gemini-4-hydrogen-low",
+    label: "Gemini Hydrogen (Low)",
+    family: "gemini",
+    effortTier: "low",
+    tier: "fast",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M528: {
+    modelEnum: "MODEL_PLACEHOLDER_M528",
+    modelId: "gemini-4-hydrogen-xhigh",
+    label: "Gemini Hydrogen (XHigh)",
+    family: "gemini",
+    effortTier: "xhigh",
+    tier: "apex",
+    isOrchestrator: false
+  },
   MODEL_PLACEHOLDER_M427: {
     modelEnum: "MODEL_PLACEHOLDER_M427",
     modelId: "gemini-4-carbon-high",
@@ -185,14 +315,87 @@ var BUILTIN_ALIASES = {
     tier: "apex",
     isOrchestrator: false
   },
+  MODEL_PLACEHOLDER_M437: {
+    modelEnum: "MODEL_PLACEHOLDER_M437",
+    modelId: "gemini-4-carbon-medium",
+    label: "Gemini Carbon (Medium)",
+    family: "gemini",
+    effortTier: "medium",
+    tier: "workhorse",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M438: {
+    modelEnum: "MODEL_PLACEHOLDER_M438",
+    modelId: "gemini-4-carbon-low",
+    label: "Gemini Carbon (Low)",
+    family: "gemini",
+    effortTier: "low",
+    tier: "workhorse",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M400: {
+    modelEnum: "MODEL_PLACEHOLDER_M400",
+    modelId: "claude-opus-5-5-low",
+    label: "Claude Opus 5.5 (Low)",
+    family: "claude",
+    effortTier: "low",
+    tier: "workhorse",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M401: {
+    modelEnum: "MODEL_PLACEHOLDER_M401",
+    modelId: "claude-opus-5-5-medium",
+    label: "Claude Opus 5.5 (Medium)",
+    family: "claude",
+    effortTier: "medium",
+    tier: "workhorse",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M402: {
+    modelEnum: "MODEL_PLACEHOLDER_M402",
+    modelId: "claude-opus-5-5-high",
+    label: "Claude Opus 5.5 (High)",
+    family: "claude",
+    effortTier: "high",
+    tier: "apex",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M403: {
+    modelEnum: "MODEL_PLACEHOLDER_M403",
+    modelId: "claude-sonnet-5-5-low",
+    label: "Claude Sonnet 5.5 (Low)",
+    family: "claude",
+    effortTier: "low",
+    tier: "workhorse",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M404: {
+    modelEnum: "MODEL_PLACEHOLDER_M404",
+    modelId: "claude-sonnet-5-5-medium",
+    label: "Claude Sonnet 5.5 (Medium)",
+    family: "claude",
+    effortTier: "medium",
+    tier: "workhorse",
+    isOrchestrator: false
+  },
+  MODEL_PLACEHOLDER_M405: {
+    modelEnum: "MODEL_PLACEHOLDER_M405",
+    modelId: "claude-sonnet-5-5-high",
+    label: "Claude Sonnet 5.5 (High)",
+    family: "claude",
+    effortTier: "high",
+    tier: "workhorse",
+    isOrchestrator: false
+  },
   MODEL_PLACEHOLDER_M418: {
     modelEnum: "MODEL_PLACEHOLDER_M418",
     modelId: "gemini-4-argon-medium",
     label: "Gemini 4 Argon (Medium)",
     family: "gemini",
     effortTier: "medium",
-    tier: "workhorse",
-    isOrchestrator: false
+    tier: "apex",
+    isOrchestrator: false,
+    deprecationInfo: { ...ARGON_DEPRECATION_INFO }
   },
   MODEL_PLACEHOLDER_M667: {
     modelEnum: "MODEL_PLACEHOLDER_M667",
@@ -219,7 +422,8 @@ var BUILTIN_ALIASES = {
     family: "auto",
     effortTier: "auto",
     tier: "orchestrator",
-    isOrchestrator: true
+    isOrchestrator: true,
+    deprecationInfo: { ...ARGON_DEPRECATION_INFO }
   },
   MODEL_PLACEHOLDER_M322: {
     modelEnum: "MODEL_PLACEHOLDER_M322",
@@ -292,7 +496,7 @@ function normalizeModelFamily(raw) {
   return "unknown";
 }
 function normalizeEffortTier(raw) {
-  if (/\bxhigh\b|\(xhigh\)|_xhigh\b/i.test(raw)) {
+  if (/\b(?:xhigh|extra)\b|\((?:xhigh|extra)\)|_(?:xhigh|extra)\b/i.test(raw)) {
     return "xhigh";
   }
   if (/\bhigh\b|\(high\)|_high\b/i.test(raw)) {
@@ -300,6 +504,9 @@ function normalizeEffortTier(raw) {
   }
   if (/\bmed(?:ium)?\b|\(medium\)|\(med\)|_med(?:ium)?\b/i.test(raw)) {
     return "medium";
+  }
+  if (/\bminimal\b|\(minimal\)|_minimal\b/i.test(raw)) {
+    return "minimal";
   }
   if (/\blow\b|\(low\)|_low\b/i.test(raw)) {
     return "low";
@@ -317,10 +524,10 @@ function classifyModelTier(family, effortTier, isOrchestrator, label = "", model
     return "orchestrator";
   }
   const combined = `${label} ${modelId}`;
-  if (effortTier === "xhigh" || effortTier === "high" && /hydrogen|carbon|opus/i.test(combined)) {
+  if (effortTier === "xhigh" || effortTier === "high" && /\b(neon|carbon|opus)\b/i.test(combined) || /\bargon\b/i.test(combined) && effortTier !== "low" && effortTier !== "minimal") {
     return "apex";
   }
-  if (effortTier === "flash" || /flash|haiku|flash_lite/i.test(combined) || family === "gemini" && /argon/i.test(combined) && effortTier === "low") {
+  if (effortTier === "minimal" || effortTier === "flash" || /\b(flash|flash[-_]lite|haiku)\b/i.test(combined) || /\b(helium|hydrogen)\b/i.test(combined) && effortTier === "low" || family === "gemini" && /\bargon\b/i.test(combined) && effortTier === "low") {
     return "fast";
   }
   return "workhorse";
@@ -346,6 +553,10 @@ function parseClientModelConfig(raw) {
     tier,
     isOrchestrator
   };
+  const deprecationInfo = resolveModelDeprecationInfo(combined);
+  if (deprecationInfo) {
+    entry.deprecationInfo = deprecationInfo;
+  }
   if (raw.tagTitle) {
     entry.tagTitle = raw.tagTitle;
   }
@@ -405,14 +616,14 @@ function decodeModelDescriptor(raw, catalog) {
     return catalog.modelsById[key];
   }
   const lower = key.toLowerCase();
-  for (const entry of Object.values(catalog.modelsByEnum)) {
-    if (entry.modelEnum.toLowerCase() === lower || entry.modelId.toLowerCase() === lower || entry.label.toLowerCase() === lower) {
-      return entry;
+  for (const entry2 of Object.values(catalog.modelsByEnum)) {
+    if (entry2.modelEnum.toLowerCase() === lower || entry2.modelId.toLowerCase() === lower || entry2.label.toLowerCase() === lower) {
+      return entry2;
     }
   }
   for (const [aliasKey, aliasEntry] of Object.entries(BUILTIN_ALIASES)) {
     if (aliasKey.toLowerCase() === lower || aliasEntry.modelId.toLowerCase() === lower || aliasEntry.label.toLowerCase() === lower) {
-      return aliasEntry;
+      return aliasEntry.deprecationInfo ? { ...aliasEntry, deprecationInfo: { ...aliasEntry.deprecationInfo } } : aliasEntry;
     }
   }
   if (/^MODEL_PLACEHOLDER_/i.test(key)) {
@@ -422,7 +633,8 @@ function decodeModelDescriptor(raw, catalog) {
   const effortTier = normalizeEffortTier(key);
   const isOrchestrator = family === "auto" || /orchestrator|\bauto\b/i.test(key);
   const tier = classifyModelTier(family, effortTier, isOrchestrator, key, key);
-  return {
+  const deprecationInfo = resolveModelDeprecationInfo(key);
+  const entry = {
     modelEnum: key,
     modelId: key,
     label: key,
@@ -431,6 +643,10 @@ function decodeModelDescriptor(raw, catalog) {
     tier,
     isOrchestrator
   };
+  if (deprecationInfo) {
+    entry.deprecationInfo = deprecationInfo;
+  }
+  return entry;
 }
 function computeContextWindow(meta, thresholds) {
   const estimatedTokensUsed = toIntToken(meta?.estimatedTokensUsed);
@@ -460,6 +676,7 @@ var TIER_WEIGHT = {
 };
 var EFFORT_WEIGHT = {
   flash: 0,
+  minimal: 0,
   low: 1,
   medium: 2,
   auto: 2,
@@ -468,7 +685,7 @@ var EFFORT_WEIGHT = {
   xhigh: 4
 };
 function canonicalBaseModel(raw) {
-  return raw.trim().toLowerCase().replace(/\((xhigh|high|medium|med|low)\)/gi, "").replace(/[\s._]+/g, "-").replace(/-(xhigh|high|medium|med|low)$/i, "").replace(/-+/g, "-").replace(/^-|-$/g, "");
+  return raw.trim().toLowerCase().replace(/\((xhigh|high|medium|med|low|minimal|extra)\)/gi, "").replace(/[\s._]+/g, "-").replace(/^gemini-4-(neon|carbon|helium|hydrogen|argon)(?=-|$)/i, "gemini-$1").replace(/-(xhigh|high|medium|med|low|minimal|extra)$/i, "").replace(/-+/g, "-").replace(/^-|-$/g, "");
 }
 function reconcileRequestedVsServed(params) {
   const chatModel = params.latestGenMeta?.chatModel;
@@ -2926,7 +3143,7 @@ function writeStatusCardFile(input, options = {}) {
 
 // src/mcp/server.ts
 var MCP_SERVER_NAME = "antigravity-pulse";
-var MCP_SERVER_VERSION = "0.1.0";
+var MCP_SERVER_VERSION = "0.1.1";
 var DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 var SIDECAR_PILL_MARKDOWN = `[Model Pulse](${CANONICAL_HUD_URI})`;
 var MAX_CONTENT_LENGTH_BYTES = 16 * 1024 * 1024;
@@ -2959,7 +3176,7 @@ var MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "pulse_get_compute_budget",
-    description: "Query live active model routing, context window saturation (%), and 5h/weekly quota headroom before spawning parallel subagents or swarms; recommends inherit, argon, or flash.",
+    description: "Query live active model routing, context window saturation (%), and 5h/weekly quota headroom before spawning parallel subagents or swarms; recommends inherit, pro, flash, or flash_lite with recommendedDisplayModel, 4-bucket bottleneckBucket, and crossFamilyFallbackSuggested.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3433,12 +3650,47 @@ async function loadMcpTelemetry(options = {}) {
     warnings
   };
 }
+function findBottleneckBucket(quota) {
+  if (!quota) {
+    return null;
+  }
+  const candidates = [
+    quota.gemini5h,
+    quota.geminiWeekly,
+    quota.thirdParty5h,
+    quota.thirdPartyWeekly
+  ];
+  let best = null;
+  let bestWindowRank = Number.POSITIVE_INFINITY;
+  let bestFamilyRank = Number.POSITIVE_INFINITY;
+  for (const bucket of candidates) {
+    if (!bucket || typeof bucket.remainingPct !== "number" || !Number.isFinite(bucket.remainingPct)) {
+      continue;
+    }
+    const windowRank = bucket.window === "5h" ? 0 : bucket.window === "weekly" ? 1 : 2;
+    const familyRank = /gemini/i.test(bucket.bucketId) ? 0 : 1;
+    if (best === null || bucket.remainingPct < best.remainingPct || bucket.remainingPct === best.remainingPct && (windowRank < bestWindowRank || windowRank === bestWindowRank && familyRank < bestFamilyRank)) {
+      best = {
+        bucketId: bucket.bucketId,
+        window: bucket.window,
+        remainingPct: bucket.remainingPct,
+        resetInLabel: bucket.resetInLabel
+      };
+      bestWindowRank = windowRank;
+      bestFamilyRank = familyRank;
+    }
+  }
+  return best;
+}
 function evaluateComputeBudget(params) {
   const { telemetry, plannedSubagentCount, taskKind } = params;
   const g5h = telemetry.quota?.gemini5h?.remainingPct ?? null;
   const gWk = telemetry.quota?.geminiWeekly?.remainingPct ?? null;
-  const p3 = telemetry.quota?.thirdParty5h?.remainingPct ?? null;
+  const p3_5h = telemetry.quota?.thirdParty5h?.remainingPct ?? null;
+  const p3_wk = telemetry.quota?.thirdPartyWeekly?.remainingPct ?? null;
   const resetInLabel = telemetry.quota?.gemini5h?.resetInLabel ?? null;
+  const bottleneckBucket = findBottleneckBucket(telemetry.quota);
+  const activeIsClaude = telemetry.activeNode?.servedModel.family === "claude";
   const scopeNodes = telemetry.treeNodes.length > 0 ? telemetry.treeNodes : telemetry.allNodes;
   const runningApexNodes = scopeNodes.filter(
     (n) => n.phase !== "IDLE" && n.phase !== "ERROR_OR_QUOTA" && n.servedModel.tier === "apex"
@@ -3446,37 +3698,94 @@ function evaluateComputeBudget(params) {
   const planned = plannedSubagentCount ?? 0;
   const projectedHeavyCount = runningApexNodes + planned;
   let recommendedSubagentModel = "inherit";
+  let recommendedDisplayModel = telemetry.activeNode?.servedModel.displayName ?? null;
+  let crossFamilyFallbackSuggested = false;
   let reason = "";
-  if (g5h !== null && g5h < 25) {
+  if (g5h !== null && g5h < 15 || gWk !== null && gWk < 10) {
+    recommendedSubagentModel = "flash_lite";
+    recommendedDisplayModel = "Gemini Helium (Low)";
+    if (g5h !== null && g5h < 15 && gWk !== null && gWk < 10) {
+      reason = `CRITICAL: Gemini 5h quota is ${g5h.toFixed(1)}% (< 15%) and weekly quota is ${gWk.toFixed(1)}% (< 10%); downgrade subagents to flash_lite (Gemini Helium (Low)).`;
+    } else if (g5h !== null && g5h < 15) {
+      reason = `CRITICAL: Gemini 5h quota is ${g5h.toFixed(1)}% (< 15%); downgrade subagents to flash_lite (Gemini Helium (Low)).`;
+    } else {
+      reason = `CRITICAL: Gemini weekly quota is ${(gWk ?? 0).toFixed(1)}% (< 10%); downgrade subagents to flash_lite (Gemini Helium (Low)).`;
+    }
+  } else if (g5h !== null && g5h < 25 || gWk !== null && gWk < 20 || runningApexNodes >= 3 && (g5h ?? 100) < 40) {
     recommendedSubagentModel = "flash";
-    reason = `Gemini 5h quota is ${g5h.toFixed(1)}% (< 25%); downgrade non-critical subagents to flash.`;
-  } else if (runningApexNodes >= 3 && (g5h ?? 100) < 40) {
+    recommendedDisplayModel = "Gemini Helium (Medium)";
+    if (g5h !== null && g5h < 25) {
+      reason = `Gemini 5h quota is ${g5h.toFixed(1)}% (< 25%); downgrade non-critical subagents to flash (Gemini Helium (Medium)).`;
+    } else if (gWk !== null && gWk < 20) {
+      reason = `Gemini weekly quota is ${gWk.toFixed(1)}% (< 20%); downgrade non-critical subagents to flash (Gemini Helium (Medium)).`;
+    } else {
+      reason = `Smart Governance: ${runningApexNodes} concurrent apex nodes running with Gemini 5h quota at ${(g5h ?? 0).toFixed(1)}% (< 40%); use flash (Gemini Helium (Medium)) for subagents.`;
+    }
+  } else if (taskKind === "exploration" && (g5h !== null && g5h < 50 || planned >= 3)) {
     recommendedSubagentModel = "flash";
-    reason = `Smart Governance: ${runningApexNodes} concurrent apex nodes running with Gemini 5h quota at ${(g5h ?? 0).toFixed(1)}% (< 40%); use flash for subagents.`;
-  } else if (taskKind === "exploration" && g5h !== null && g5h < 45) {
-    recommendedSubagentModel = "flash";
-    reason = `Exploration task under moderate Gemini 5h quota (${g5h.toFixed(1)}% < 45%); use flash for fast low-cost retrieval.`;
+    recommendedDisplayModel = "Gemini Helium (Medium)";
+    reason = g5h !== null && g5h < 50 ? `Exploration task under moderate Gemini 5h quota (${g5h.toFixed(1)}% < 50%); use flash (Gemini Helium (Medium)) for fast low-cost retrieval.` : `Exploration fan-out (${planned} planned >= 3); use flash (Gemini Helium (Medium)) for fast low-cost retrieval.`;
   } else if (planned >= 4 && (g5h ?? 100) < 55 || projectedHeavyCount >= 5 && (g5h ?? 100) < 50) {
     recommendedSubagentModel = "flash";
-    reason = `Heavy subagent fan-out (${planned} planned, ${runningApexNodes} active apex) with Gemini 5h quota at ${g5h !== null ? g5h.toFixed(1) : "unknown"}%; use flash.`;
-  } else if (g5h !== null && g5h < 45) {
-    recommendedSubagentModel = "argon";
-    reason = `Gemini 5h quota is ${g5h.toFixed(1)}% (25%..45%); use argon for balanced cost and capability.`;
+    recommendedDisplayModel = "Gemini Helium (Medium)";
+    reason = `Heavy subagent fan-out (${planned} planned, ${runningApexNodes} active apex) with Gemini 5h quota at ${g5h !== null ? g5h.toFixed(1) : "unknown"}%; use flash (Gemini Helium (Medium)).`;
+  } else if (activeIsClaude && (p3_5h !== null && p3_5h < 20 || p3_wk !== null && p3_wk < 15) && (g5h ?? 0) >= 40) {
+    recommendedSubagentModel = "flash";
+    recommendedDisplayModel = "Gemini Helium (High)";
+    crossFamilyFallbackSuggested = true;
+    const low3pDetail = p3_5h !== null && p3_5h < 20 ? `${telemetry.quota?.thirdParty5h?.bucketId || "3p-5h"} ${p3_5h.toFixed(1)}% (< 20%)` : `${telemetry.quota?.thirdPartyWeekly?.bucketId || "3p-weekly"} ${(p3_wk ?? 0).toFixed(1)}% (< 15%)`;
+    reason = `Active Claude model with low third-party quota (${low3pDetail}) while Gemini 5h is ${(g5h ?? 0).toFixed(1)}% (>= 40%); suggest cross-family fallback to Gemini Helium (High).`;
+  } else if (g5h !== null && g5h >= 25 && g5h < 45) {
+    recommendedSubagentModel = "pro";
+    recommendedDisplayModel = "Gemini Helium (High)";
+    reason = `Gemini 5h quota is ${g5h.toFixed(1)}% (25%..45%); use pro (Gemini Helium (High)) for balanced cost and capability.`;
   } else if (g5h === null) {
     recommendedSubagentModel = "inherit";
+    recommendedDisplayModel = telemetry.activeNode?.servedModel.displayName ?? null;
     reason = "Live quota telemetry unavailable; defaulting to inherit.";
   } else {
     recommendedSubagentModel = "inherit";
+    recommendedDisplayModel = telemetry.activeNode?.servedModel.displayName ?? null;
     reason = `Gemini 5h quota is healthy (${g5h.toFixed(1)}% >= 45%); safe to inherit active model.`;
   }
   const contextWindowPct = telemetry.activeNode ? Math.round(telemetry.activeNode.contextWindow.pct * 10) / 10 : null;
   const warnings = [];
   if (g5h === null) {
     warnings.push("Live quota telemetry unavailable; defaulting to inherit");
+  } else if (g5h < 15) {
+    warnings.push(
+      `CRITICAL: Gemini 5h quota critically low (${g5h.toFixed(1)}% < 15%); downgrade subagents to flash_lite.`
+    );
   } else if (g5h < 20) {
     warnings.push(`CRITICAL: Gemini 5h quota critically low (${g5h.toFixed(1)}% < 20%).`);
   } else if (g5h < 25) {
     warnings.push(`Low Gemini 5h quota (${g5h.toFixed(1)}% < 25%); preserve budget with flash.`);
+  }
+  if (gWk !== null) {
+    if (gWk < 10) {
+      warnings.push(
+        `CRITICAL: Gemini weekly quota critically low (${gWk.toFixed(1)}% < 10%); downgrade subagents to flash_lite.`
+      );
+    } else if (gWk < 20) {
+      warnings.push(
+        `Low Gemini weekly quota (${gWk.toFixed(1)}% < 20%); preserve budget with flash.`
+      );
+    }
+  }
+  if (p3_5h !== null && p3_5h < 20) {
+    const bucketId = telemetry.quota?.thirdParty5h?.bucketId || "3p-5h";
+    warnings.push(`Low third-party quota (${bucketId}: ${p3_5h.toFixed(1)}% < 20%).`);
+  }
+  if (p3_wk !== null && p3_wk < 15) {
+    const bucketId = telemetry.quota?.thirdPartyWeekly?.bucketId || "3p-weekly";
+    warnings.push(`Low third-party quota (${bucketId}: ${p3_wk.toFixed(1)}% < 15%).`);
+  }
+  const activeRespModel = telemetry.activeNode?.servedModel.responseModel ?? "";
+  const activeDepInfo = resolveModelDeprecationInfo(activeRespModel);
+  if (activeDepInfo) {
+    warnings.push(
+      `DEPRECATED MODEL: ${activeRespModel} sunset ${activeDepInfo.sunsetDate}; redirects to ${activeDepInfo.redirectTo} billing.`
+    );
   }
   if (contextWindowPct !== null) {
     if (contextWindowPct > 85) {
@@ -3504,10 +3813,14 @@ function evaluateComputeBudget(params) {
     quota: {
       gemini5hRemainingPct: g5h,
       geminiWeeklyRemainingPct: gWk,
-      thirdParty5hRemainingPct: p3,
+      thirdParty5hRemainingPct: p3_5h,
+      thirdPartyWeeklyRemainingPct: p3_wk,
       resetInLabel
     },
+    bottleneckBucket,
+    crossFamilyFallbackSuggested,
     recommendedSubagentModel,
+    recommendedDisplayModel,
     reason,
     warnings
   };
@@ -3829,6 +4142,7 @@ if (isMcpEntrypoint) {
   SIDECAR_PILL_MARKDOWN,
   dispatchToolCall,
   evaluateComputeBudget,
+  findBottleneckBucket,
   handleJsonRpcMessage,
   loadMcpTelemetry,
   serializeJsonRpcMessage,

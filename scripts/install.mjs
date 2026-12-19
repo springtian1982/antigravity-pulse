@@ -189,8 +189,8 @@ function patchInstalledManifests(targetDir, nodeExePath) {
   const mcpDest = path.join(targetDir, 'mcp_config.json');
   if (existsSync(mcpDest)) {
     const mcpData = JSON.parse(readFileSync(mcpDest, 'utf8'));
-    if (mcpData?.mcpServers?.['antigravity-pulse']) {
-      mcpData.mcpServers['antigravity-pulse'].command = nodeExePath;
+    if (mcpData?.mcpServers?.['pulse']) {
+      mcpData.mcpServers['pulse'].command = nodeExePath;
     }
     writeAtomicBuffer(mcpDest, Buffer.from(`${JSON.stringify(mcpData, null, 2)}\n`, 'utf8'), 0o644);
   }

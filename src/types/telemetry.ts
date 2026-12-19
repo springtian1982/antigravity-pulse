@@ -1,6 +1,7 @@
 /**
  * Frozen cross-module telemetry domain, state machine, snapshot, config, and budget contracts.
- * Canonical source: docs/plans/00_MASTER_IMPLEMENTATION_BLUEPRINT.md §3.1.
+ * Canonical source: docs/plans/00_MASTER_IMPLEMENTATION_BLUEPRINT.md §3.1 &
+ * docs/plans/01_V2_MASTER_UPGRADE_BLUEPRINT.md §3.1 (D-012).
  * Any modification requires an approved [CONTRACT_CHANGE_REQUEST] in DECISION_LOG.md.
  */
 
@@ -27,9 +28,18 @@ export type EffortTier =
   | 'high'
   | 'medium'
   | 'low'
+  | 'minimal'
   | 'flash'
   | 'auto'
   | 'unknown';
+
+/** Sunset / redirect notice for deprecated models (e.g. gemini-4-argon). */
+export interface ModelDeprecationInfo {
+  deprecated: true;
+  sunsetDate: string;
+  redirectTo: string;
+  note: string;
+}
 
 /** Resolved model catalog entry from GetCascadeModelConfigData. */
 export interface ModelConfigEntry {
@@ -41,6 +51,7 @@ export interface ModelConfigEntry {
   tier: ModelTier;
   tagTitle?: string;
   isOrchestrator: boolean;
+  deprecationInfo?: ModelDeprecationInfo;
   quotaInfo?: {
     remainingFraction: number;
     resetTime: string | null;
@@ -316,10 +327,20 @@ export interface HookRingEvent {
   hookDurationUs?: number;
 }
 
-/** Output contract for MCP tool `pulse_get_compute_budget`. */
+/** Lowest remaining bucket across all 4 monitored quota buckets. */
+export interface QuotaBottleneckRef {
+  bucketId: string;
+  window: '5h' | 'weekly' | string;
+  remainingPct: number;
+  resetInLabel: string;
+}
+
+/** Output contract for MCP tool `pulse_get_compute_budget` (v2, D-012). */
 export interface ComputeBudgetAdvice {
   generatedAt: string;
   conversationId: string | null;
+  /** Optional in Wave 1; narrowed to required BillingRegimeId in Wave 3 (D-014). */
+  billingRegime?: string;
   activeModel: {
     displayName: string;
     responseModel: string;
@@ -330,9 +351,17 @@ export interface ComputeBudgetAdvice {
     gemini5hRemainingPct: number | null;
     geminiWeeklyRemainingPct: number | null;
     thirdParty5hRemainingPct: number | null;
+    thirdPartyWeeklyRemainingPct: number | null;
     resetInLabel: string | null;
   };
-  recommendedSubagentModel: 'inherit' | 'argon' | 'flash';
+  /** Lowest remainingPct across gemini-5h, gemini-weekly, 3p-5h, 3p-weekly. */
+  bottleneckBucket: QuotaBottleneckRef | null;
+  /** true when active model is Claude/3P, 3p bucket is low, and Gemini 5h >= 40%. */
+  crossFamilyFallbackSuggested: boolean;
+  /** Strictly matches host invoke_subagent / run_workflow enum. */
+  recommendedSubagentModel: 'inherit' | 'pro' | 'flash' | 'flash_lite';
+  /** Human-readable / explicit subagent display model (e.g. 'Gemini Helium (High)'). */
+  recommendedDisplayModel: string | null;
   reason: string;
   warnings: string[];
 }

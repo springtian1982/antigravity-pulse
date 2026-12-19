@@ -690,7 +690,10 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
     assert.equal(argonTurn.routingChangedFromPrevTurn, true);
     assert.equal(argonTurn.cacheHitPct, 80); // 16000 / (4000 + 16000)
     const carbonTurn = tlTree.turns.find(
-      (t) => t.cascadeId === CID_ALPHA_ROOT && t.tier === 'apex'
+      (t) =>
+        t.cascadeId === CID_ALPHA_ROOT &&
+        t.tier === 'apex' &&
+        t.servedModelDisplayName.includes('Carbon')
     );
     assert.ok(carbonTurn && isOverthinkingTurn(carbonTurn), 'Expected Overthinking detection');
 

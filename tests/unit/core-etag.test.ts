@@ -7,7 +7,7 @@ import {
   makeUnchangedResponse,
 } from '../../src/core/etag';
 import { DEFAULT_PULSE_USER_CONFIG } from '../../src/state/config-store';
-import type { CascadeNodeView } from '../../src/types/telemetry';
+import type { CascadeNodeView, QuotaBucketView } from '../../src/types/telemetry';
 
 function makeSampleNode(phaseElapsedMs: number, stepCount = 3): CascadeNodeView {
   return {
@@ -131,5 +131,101 @@ describe('core/etag — deterministic canonical hashing, volatile clock exclusio
       treeNodes: [makeSampleNode(18_400, 4)],
     });
     assert.notEqual(etag1, etagAfterStep);
+  });
+
+  it('excludes volatile quota.fetchedAt and resetInSeconds while invalidating on remainingFraction or resetInLabel changes', () => {
+    const makeBucket = (
+      bucketId: string,
+      window: string,
+      remainingFraction: number,
+      resetInSeconds: number,
+      resetInLabel: string
+    ): QuotaBucketView => ({
+      bucketId,
+      groupId: bucketId.startsWith('3p') ? '3p' : 'gemini',
+      displayName: bucketId,
+      window,
+      remainingFraction,
+      remainingPct: remainingFraction * 100,
+      resetTime: '2026-12-19T08:00:00.000Z',
+      resetInSeconds,
+      resetInLabel,
+      isLowAlert: remainingFraction < 0.2,
+    });
+
+    const g5hA = makeBucket('gemini-5h', '5h', 0.84, 7200, '2h 0m');
+    const p3WkA = makeBucket('3p-weekly', 'weekly', 0.125, 86400, '1d 0h');
+    const baseSnapshot = {
+      hostConnected: true,
+      activeConversationId: '11111111-1111-4111-8111-111111111111',
+      rootCascadeId: '11111111-1111-4111-8111-111111111111',
+      breadcrumb: [{ cascadeId: '11111111-1111-4111-8111-111111111111', title: 'Sample Cascade', role: null }],
+      activeNode: makeSampleNode(1000, 3),
+      treeNodes: [makeSampleNode(1000, 3)],
+      smartGovernanceBanner: {
+        active: false,
+        heavyConcurrentCount: 1,
+        gemini5hRemainingPct: 84,
+        estimatedBurnPctPerMin: null,
+        message: null,
+      },
+      quota: {
+        fetchedAt: '2026-12-19T06:00:00.000Z',
+        buckets: [g5hA, p3WkA],
+        gemini5h: g5hA,
+        geminiWeekly: null,
+        thirdParty5h: null,
+        thirdPartyWeekly: p3WkA,
+        treeNetDelta5hPct: 0.5,
+        burnRate5hPctPerMin: 0.02,
+      },
+      config: DEFAULT_PULSE_USER_CONFIG,
+      warnings: [],
+    };
+
+    const etagBase = computeHudSemanticEtag(baseSnapshot);
+    assert.equal(etagBase.length, 6);
+
+    // Volatile fetchedAt + resetInSeconds ticks must keep the exact same ETag
+    const g5hTicked = makeBucket('gemini-5h', '5h', 0.84, 7183, '2h 0m');
+    const p3WkTicked = makeBucket('3p-weekly', 'weekly', 0.125, 86383, '1d 0h');
+    const etagAfterVolatileTick = computeHudSemanticEtag({
+      ...baseSnapshot,
+      quota: {
+        ...baseSnapshot.quota,
+        fetchedAt: '2026-12-19T06:00:17.250Z',
+        buckets: [g5hTicked, p3WkTicked],
+        gemini5h: g5hTicked,
+        thirdPartyWeekly: p3WkTicked,
+      },
+    });
+    assert.equal(etagAfterVolatileTick, etagBase);
+
+    // Real remainingFraction change must invalidate the ETag
+    const g5hDropped = makeBucket('gemini-5h', '5h', 0.835, 7183, '2h 0m');
+    const etagAfterFractionChange = computeHudSemanticEtag({
+      ...baseSnapshot,
+      quota: {
+        ...baseSnapshot.quota,
+        fetchedAt: '2026-12-19T06:00:17.250Z',
+        buckets: [g5hDropped, p3WkTicked],
+        gemini5h: g5hDropped,
+        thirdPartyWeekly: p3WkTicked,
+      },
+    });
+    assert.notEqual(etagAfterFractionChange, etagBase);
+
+    // Real resetInLabel change must invalidate the ETag
+    const g5hLabelChanged = makeBucket('gemini-5h', '5h', 0.84, 7140, '1h 59m');
+    const etagAfterLabelChange = computeHudSemanticEtag({
+      ...baseSnapshot,
+      quota: {
+        ...baseSnapshot.quota,
+        buckets: [g5hLabelChanged, p3WkTicked],
+        gemini5h: g5hLabelChanged,
+        thirdPartyWeekly: p3WkTicked,
+      },
+    });
+    assert.notEqual(etagAfterLabelChange, etagBase);
   });
 });

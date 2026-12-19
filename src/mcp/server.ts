@@ -1,7 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { CANONICAL_HUD_URI, formatDurationCompact, formatPct } from '../core/formatters';
-import { buildModelCatalog, type ModelCatalog } from '../core/model-catalog';
+import { buildModelCatalog, type ModelCatalog, resolveModelDeprecationInfo } from '../core/model-catalog';
 import { normalizeQuotaSummary } from '../core/quota-calculator';
 import { buildTopologyGraph } from '../core/topology-builder';
 import { ReadOnlyLsClient } from '../rpc/ls-client';
@@ -28,13 +28,14 @@ import type {
   CascadeNodeView,
   ComputeBudgetAdvice,
   PulseUserConfig,
+  QuotaBottleneckRef,
   QuotaSummaryView,
   SmartGovernanceBanner,
 } from '../types/telemetry';
 import { type CardThemeMode, writeStatusCardFile } from './embed-card';
 
 export const MCP_SERVER_NAME = 'antigravity-pulse';
-export const MCP_SERVER_VERSION = '0.1.0';
+export const MCP_SERVER_VERSION = '0.1.1';
 export const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 export const SIDECAR_PILL_MARKDOWN = `[Model Pulse](${CANONICAL_HUD_URI})`;
 
@@ -125,7 +126,7 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: 'pulse_get_compute_budget',
     description:
-      'Query live active model routing, context window saturation (%), and 5h/weekly quota headroom before spawning parallel subagents or swarms; recommends inherit, argon, or flash.',
+      'Query live active model routing, context window saturation (%), and 5h/weekly quota headroom before spawning parallel subagents or swarms; recommends inherit, pro, flash, or flash_lite with recommendedDisplayModel, 4-bucket bottleneckBucket, and crossFamilyFallbackSuggested.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -732,6 +733,48 @@ export async function loadMcpTelemetry(
   };
 }
 
+export function findBottleneckBucket(quota: QuotaSummaryView | null): QuotaBottleneckRef | null {
+  if (!quota) {
+    return null;
+  }
+  const candidates = [
+    quota.gemini5h,
+    quota.geminiWeekly,
+    quota.thirdParty5h,
+    quota.thirdPartyWeekly,
+  ];
+  let best: QuotaBottleneckRef | null = null;
+  let bestWindowRank = Number.POSITIVE_INFINITY;
+  let bestFamilyRank = Number.POSITIVE_INFINITY;
+
+  for (const bucket of candidates) {
+    if (!bucket || typeof bucket.remainingPct !== 'number' || !Number.isFinite(bucket.remainingPct)) {
+      continue;
+    }
+    const windowRank = bucket.window === '5h' ? 0 : bucket.window === 'weekly' ? 1 : 2;
+    const familyRank = /gemini/i.test(bucket.bucketId) ? 0 : 1;
+
+    if (
+      best === null ||
+      bucket.remainingPct < best.remainingPct ||
+      (bucket.remainingPct === best.remainingPct &&
+        (windowRank < bestWindowRank ||
+          (windowRank === bestWindowRank && familyRank < bestFamilyRank)))
+    ) {
+      best = {
+        bucketId: bucket.bucketId,
+        window: bucket.window,
+        remainingPct: bucket.remainingPct,
+        resetInLabel: bucket.resetInLabel,
+      };
+      bestWindowRank = windowRank;
+      bestFamilyRank = familyRank;
+    }
+  }
+
+  return best;
+}
+
 export function evaluateComputeBudget(params: {
   telemetry: LoadedMcpTelemetry;
   plannedSubagentCount?: number;
@@ -740,8 +783,11 @@ export function evaluateComputeBudget(params: {
   const { telemetry, plannedSubagentCount, taskKind } = params;
   const g5h = telemetry.quota?.gemini5h?.remainingPct ?? null;
   const gWk = telemetry.quota?.geminiWeekly?.remainingPct ?? null;
-  const p3 = telemetry.quota?.thirdParty5h?.remainingPct ?? null;
+  const p3_5h = telemetry.quota?.thirdParty5h?.remainingPct ?? null;
+  const p3_wk = telemetry.quota?.thirdPartyWeekly?.remainingPct ?? null;
   const resetInLabel = telemetry.quota?.gemini5h?.resetInLabel ?? null;
+  const bottleneckBucket = findBottleneckBucket(telemetry.quota);
+  const activeIsClaude = telemetry.activeNode?.servedModel.family === 'claude';
 
   const scopeNodes = telemetry.treeNodes.length > 0 ? telemetry.treeNodes : telemetry.allNodes;
   const runningApexNodes = scopeNodes.filter(
@@ -755,31 +801,72 @@ export function evaluateComputeBudget(params: {
   const projectedHeavyCount = runningApexNodes + planned;
 
   let recommendedSubagentModel: ComputeBudgetAdvice['recommendedSubagentModel'] = 'inherit';
+  let recommendedDisplayModel: string | null = telemetry.activeNode?.servedModel.displayName ?? null;
+  let crossFamilyFallbackSuggested = false;
   let reason = '';
 
-  if (g5h !== null && g5h < 25) {
+  if ((g5h !== null && g5h < 15) || (gWk !== null && gWk < 10)) {
+    recommendedSubagentModel = 'flash_lite';
+    recommendedDisplayModel = 'Gemini Helium (Low)';
+    if (g5h !== null && g5h < 15 && gWk !== null && gWk < 10) {
+      reason = `CRITICAL: Gemini 5h quota is ${g5h.toFixed(1)}% (< 15%) and weekly quota is ${gWk.toFixed(1)}% (< 10%); downgrade subagents to flash_lite (Gemini Helium (Low)).`;
+    } else if (g5h !== null && g5h < 15) {
+      reason = `CRITICAL: Gemini 5h quota is ${g5h.toFixed(1)}% (< 15%); downgrade subagents to flash_lite (Gemini Helium (Low)).`;
+    } else {
+      reason = `CRITICAL: Gemini weekly quota is ${(gWk ?? 0).toFixed(1)}% (< 10%); downgrade subagents to flash_lite (Gemini Helium (Low)).`;
+    }
+  } else if (
+    (g5h !== null && g5h < 25) ||
+    (gWk !== null && gWk < 20) ||
+    (runningApexNodes >= 3 && (g5h ?? 100) < 40)
+  ) {
     recommendedSubagentModel = 'flash';
-    reason = `Gemini 5h quota is ${g5h.toFixed(1)}% (< 25%); downgrade non-critical subagents to flash.`;
-  } else if (runningApexNodes >= 3 && (g5h ?? 100) < 40) {
+    recommendedDisplayModel = 'Gemini Helium (Medium)';
+    if (g5h !== null && g5h < 25) {
+      reason = `Gemini 5h quota is ${g5h.toFixed(1)}% (< 25%); downgrade non-critical subagents to flash (Gemini Helium (Medium)).`;
+    } else if (gWk !== null && gWk < 20) {
+      reason = `Gemini weekly quota is ${gWk.toFixed(1)}% (< 20%); downgrade non-critical subagents to flash (Gemini Helium (Medium)).`;
+    } else {
+      reason = `Smart Governance: ${runningApexNodes} concurrent apex nodes running with Gemini 5h quota at ${(g5h ?? 0).toFixed(1)}% (< 40%); use flash (Gemini Helium (Medium)) for subagents.`;
+    }
+  } else if (taskKind === 'exploration' && ((g5h !== null && g5h < 50) || planned >= 3)) {
     recommendedSubagentModel = 'flash';
-    reason = `Smart Governance: ${runningApexNodes} concurrent apex nodes running with Gemini 5h quota at ${(g5h ?? 0).toFixed(1)}% (< 40%); use flash for subagents.`;
-  } else if (taskKind === 'exploration' && g5h !== null && g5h < 45) {
-    recommendedSubagentModel = 'flash';
-    reason = `Exploration task under moderate Gemini 5h quota (${g5h.toFixed(1)}% < 45%); use flash for fast low-cost retrieval.`;
+    recommendedDisplayModel = 'Gemini Helium (Medium)';
+    reason =
+      g5h !== null && g5h < 50
+        ? `Exploration task under moderate Gemini 5h quota (${g5h.toFixed(1)}% < 50%); use flash (Gemini Helium (Medium)) for fast low-cost retrieval.`
+        : `Exploration fan-out (${planned} planned >= 3); use flash (Gemini Helium (Medium)) for fast low-cost retrieval.`;
   } else if (
     (planned >= 4 && (g5h ?? 100) < 55) ||
     (projectedHeavyCount >= 5 && (g5h ?? 100) < 50)
   ) {
     recommendedSubagentModel = 'flash';
-    reason = `Heavy subagent fan-out (${planned} planned, ${runningApexNodes} active apex) with Gemini 5h quota at ${g5h !== null ? g5h.toFixed(1) : 'unknown'}%; use flash.`;
-  } else if (g5h !== null && g5h < 45) {
-    recommendedSubagentModel = 'argon';
-    reason = `Gemini 5h quota is ${g5h.toFixed(1)}% (25%..45%); use argon for balanced cost and capability.`;
+    recommendedDisplayModel = 'Gemini Helium (Medium)';
+    reason = `Heavy subagent fan-out (${planned} planned, ${runningApexNodes} active apex) with Gemini 5h quota at ${g5h !== null ? g5h.toFixed(1) : 'unknown'}%; use flash (Gemini Helium (Medium)).`;
+  } else if (
+    activeIsClaude &&
+    ((p3_5h !== null && p3_5h < 20) || (p3_wk !== null && p3_wk < 15)) &&
+    (g5h ?? 0) >= 40
+  ) {
+    recommendedSubagentModel = 'flash';
+    recommendedDisplayModel = 'Gemini Helium (High)';
+    crossFamilyFallbackSuggested = true;
+    const low3pDetail =
+      p3_5h !== null && p3_5h < 20
+        ? `${telemetry.quota?.thirdParty5h?.bucketId || '3p-5h'} ${p3_5h.toFixed(1)}% (< 20%)`
+        : `${telemetry.quota?.thirdPartyWeekly?.bucketId || '3p-weekly'} ${(p3_wk ?? 0).toFixed(1)}% (< 15%)`;
+    reason = `Active Claude model with low third-party quota (${low3pDetail}) while Gemini 5h is ${(g5h ?? 0).toFixed(1)}% (>= 40%); suggest cross-family fallback to Gemini Helium (High).`;
+  } else if (g5h !== null && g5h >= 25 && g5h < 45) {
+    recommendedSubagentModel = 'pro';
+    recommendedDisplayModel = 'Gemini Helium (High)';
+    reason = `Gemini 5h quota is ${g5h.toFixed(1)}% (25%..45%); use pro (Gemini Helium (High)) for balanced cost and capability.`;
   } else if (g5h === null) {
     recommendedSubagentModel = 'inherit';
+    recommendedDisplayModel = telemetry.activeNode?.servedModel.displayName ?? null;
     reason = 'Live quota telemetry unavailable; defaulting to inherit.';
   } else {
     recommendedSubagentModel = 'inherit';
+    recommendedDisplayModel = telemetry.activeNode?.servedModel.displayName ?? null;
     reason = `Gemini 5h quota is healthy (${g5h.toFixed(1)}% >= 45%); safe to inherit active model.`;
   }
 
@@ -790,10 +877,43 @@ export function evaluateComputeBudget(params: {
   const warnings: string[] = [];
   if (g5h === null) {
     warnings.push('Live quota telemetry unavailable; defaulting to inherit');
+  } else if (g5h < 15) {
+    warnings.push(
+      `CRITICAL: Gemini 5h quota critically low (${g5h.toFixed(1)}% < 15%); downgrade subagents to flash_lite.`
+    );
   } else if (g5h < 20) {
     warnings.push(`CRITICAL: Gemini 5h quota critically low (${g5h.toFixed(1)}% < 20%).`);
   } else if (g5h < 25) {
     warnings.push(`Low Gemini 5h quota (${g5h.toFixed(1)}% < 25%); preserve budget with flash.`);
+  }
+
+  if (gWk !== null) {
+    if (gWk < 10) {
+      warnings.push(
+        `CRITICAL: Gemini weekly quota critically low (${gWk.toFixed(1)}% < 10%); downgrade subagents to flash_lite.`
+      );
+    } else if (gWk < 20) {
+      warnings.push(
+        `Low Gemini weekly quota (${gWk.toFixed(1)}% < 20%); preserve budget with flash.`
+      );
+    }
+  }
+
+  if (p3_5h !== null && p3_5h < 20) {
+    const bucketId = telemetry.quota?.thirdParty5h?.bucketId || '3p-5h';
+    warnings.push(`Low third-party quota (${bucketId}: ${p3_5h.toFixed(1)}% < 20%).`);
+  }
+  if (p3_wk !== null && p3_wk < 15) {
+    const bucketId = telemetry.quota?.thirdPartyWeekly?.bucketId || '3p-weekly';
+    warnings.push(`Low third-party quota (${bucketId}: ${p3_wk.toFixed(1)}% < 15%).`);
+  }
+
+  const activeRespModel = telemetry.activeNode?.servedModel.responseModel ?? '';
+  const activeDepInfo = resolveModelDeprecationInfo(activeRespModel);
+  if (activeDepInfo) {
+    warnings.push(
+      `DEPRECATED MODEL: ${activeRespModel} sunset ${activeDepInfo.sunsetDate}; redirects to ${activeDepInfo.redirectTo} billing.`
+    );
   }
 
   if (contextWindowPct !== null) {
@@ -828,10 +948,14 @@ export function evaluateComputeBudget(params: {
     quota: {
       gemini5hRemainingPct: g5h,
       geminiWeeklyRemainingPct: gWk,
-      thirdParty5hRemainingPct: p3,
+      thirdParty5hRemainingPct: p3_5h,
+      thirdPartyWeeklyRemainingPct: p3_wk,
       resetInLabel,
     },
+    bottleneckBucket,
+    crossFamilyFallbackSuggested,
     recommendedSubagentModel,
+    recommendedDisplayModel,
     reason,
     warnings,
   };

@@ -167,3 +167,32 @@
 - **Verification Evidence**:
   - [`src/state/state-dir.ts`](../../src/state/state-dir.ts) lines 102–116; [`src/sidecar/telemetry-engine.ts`](../../src/sidecar/telemetry-engine.ts) lines 228–232; [`src/sidecar/server.ts`](../../src/sidecar/server.ts) lines 262–353.
   - [`tests/unit/state-dir.test.ts`](../../tests/unit/state-dir.test.ts) lines 49–96 & [`tests/e2e/hud-loop.test.ts`](../../tests/e2e/hud-loop.test.ts) lines 377–380, 669–723 (`109/109` functional tests + `2/2` calibrated `hook-latency` benchmarks pass; [`dist/hook-probe.cjs`](../../dist/hook-probe.cjs) preserves zero `node:crypto`).
+
+---
+
+## `D-012`: `[CONTRACT_CHANGE_REQUEST]` — Model Catalog v2, `ComputeBudgetAdvice` v2 & `mcp_config.json` `"pulse"` Server Key (Wave 1, `v0.1.1`)
+
+- **Date**: 2026-12-19
+- **Stage**: MISSION II — Wave 1 (`v0.1.1`, `W1-A` kickoff; `RTM-29`–`RTM-33`)
+- **Supersedes / Refines**: Extends [`00_MASTER_IMPLEMENTATION_BLUEPRINT.md`](./00_MASTER_IMPLEMENTATION_BLUEPRINT.md) §3.1 frozen contracts (`EffortTier`, `ModelConfigEntry`, `ComputeBudgetAdvice`) and `mcp_config.json` server key per [`01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) §3.1 & [`WAVE_1_MODEL_QUOTA_PLAN.md`](./WAVE_1_MODEL_QUOTA_PLAN.md) §4.1–§4.2.
+- **Context**:
+  1. **Defect A (`RTM-29`)**: Live `M559` (`gemini-helium-xhigh`) requests served as `responseModel: "gemini-4-helium"` triggered false `mismatch_or_fallback` because `canonicalBaseModel()` did not normalize the optional `-4-` generation infix; Gemini Helium also introduced the `minimal` thinking tier and `Extra` (`xhigh`) alias.
+  2. **Defect B (`RTM-30`)**: `classifyModelTier()` omitted `neon` and misclassified `M532` (`Gemini Neon (High)`) as `'workhorse'` while classifying `M525` (`Gemini Hydrogen (High)`) as `'apex'`; `gemini-4-argon` was sunset on `2026-12-15` (redirecting legacy API calls to `gemini-4-carbon` at `$4.00/$20.00` per 1M tokens) without deprecation metadata.
+  3. **Defect C (`RTM-31`)**: `ComputeBudgetAdvice.recommendedSubagentModel` permitted `'argon'` (`'inherit' | 'argon' | 'flash'`), which is invalid for host `invoke_subagent` / `run_workflow` (`'inherit' | 'pro' | 'flash' | 'flash_lite'`).
+  4. **Defect D (`RTM-32`)**: `evaluateComputeBudget()` inspected only `gemini-5h`, ignoring `gemini-weekly`, `3p-5h`, and `3p-weekly` (e.g., live `3p-weekly: 12.5%` low alert missed when `gemini-5h: 86.0%`).
+  5. **`L-023` (`RTM-33`)**: `mcp_config.json` server key `"antigravity-pulse"` produced a 40-char prefix (`mcp_antigravity-pulse_antigravity-pulse_`), leaving only 24 chars under Antigravity's 64-char MCP tool name cap and failing `agy plugin validate --strict --json`.
+- **Options Considered**:
+  1. Patch `model-catalog.ts` heuristically without updating frozen types, keeping `'argon'` and the `"antigravity-pulse"` MCP key.
+  2. Execute a coordinated Wave 1 contract change (`D-012`): add `'minimal'` to `EffortTier`, add `ModelDeprecationInfo` + `ModelConfigEntry.deprecationInfo?`, add `QuotaBottleneckRef`, upgrade `ComputeBudgetAdvice` to v2 (`billingRegime?: string` forward-compat placeholder for Wave 3 `D-014`, `quota.thirdPartyWeeklyRemainingPct`, `bottleneckBucket`, `crossFamilyFallbackSuggested`, `recommendedSubagentModel: 'inherit' | 'pro' | 'flash' | 'flash_lite'`, `recommendedDisplayModel`), normalize `-4-` infix in `canonicalBaseModel()`, upgrade `classifyModelTier()` v2 + `BUILTIN_ALIASES` + Argon deprecation metadata, and shorten `mcp_config.json` server key from `"antigravity-pulse"` to `"pulse"` (`28`ch Track A / `22`ch Track B prefix).
+- **Chosen Decision & Rationale**: Adopt **Option 2**. Resolves all four empirical 2026-12 model/quota drifts cleanly while preserving `L-021` unmapped `MODEL_PLACEHOLDER_*` routing trust, additive v1 snapshot compatibility, and 36–42 chars of MCP tool prefix headroom for Wave 4 (`D-015`).
+- **Verification Evidence**: [`01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) §3.1; [`WAVE_1_MODEL_QUOTA_PLAN.md`](./WAVE_1_MODEL_QUOTA_PLAN.md) §4.1–§4.2; [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md) `L-021`, `L-023`; Wave 1 unit, contract, E2E, and `--strict` gates (`docs/plans/V2_WAVE_1_AUDIT.md`, pending Wave 1 closeout).
+
+### Benchmark Calibration Addendum (Refines `D-010`)
+
+- **Empirical Evidence (Wave 1 `W1-BUILD`)**: During host thermal/power CPU frequency throttling, `/proc/cpuinfo` dropped to `492.889–548.046 MHz` (`load average: 6.40–8.21` across 8 cores; top processes: `gnome-remote-de` `53.7%`, `language_server` `32.1%`, `antigravity-app` `~48%`, `gnome-shell` `11.5%`).
+- **Zero-Regression Code Confirmation**: `dist/hook-probe.cjs`, `src/hook/`, `src/state/`, and `tests/benchmarks/` had zero code changes vs `HEAD` (`34K`, `NO_CRYPTO_OK`, `Metric 1` `1.465ms <= 8.0ms`).
+- **Multiplicative Scaling vs `D-010` Baseline**: `bare` `33.759ms -> 157.188ms` (`4.7×`), `probe` `45.891ms -> 211.315ms` (`4.6×`), `paired_delta` `11.137ms -> 63.310ms` (`5.7×`), while the relative ratio stayed invariant (`probe/bare = 1.344×` vs `1.359×` at baseline).
+- **Two-Regime Guard (`tests/benchmarks/hook-latency.test.ts`)**:
+  - **Nominal** (`bareMedianMs <= 60.0`): retains exact `D-010` thresholds (`pairedDelta <= 20.0ms`, `medianMs <= max(50.0, bareMedianMs + 20.0)`, `medianMs <= 100.0ms`).
+  - **Throttled** (`bareMedianMs > 60.0`, `clockScale = bareMedianMs / 35.0`): enforces `normalizedDeltaMs <= 20.0`, `overheadRatio <= 1.65`, and `medianMs <= 400.0`.
+- **Governance Note**: `D-001`–`D-011` remain unaltered; `D-013`, `D-014`, and `D-015` numbering remain reserved and untouched.

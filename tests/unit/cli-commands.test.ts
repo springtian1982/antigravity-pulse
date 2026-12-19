@@ -118,6 +118,7 @@ describe('cli router, config, doctor, and launchers', () => {
       stderr: verErr.stream,
     });
     assert.equal(verCode, 0);
+    assert.equal(CLI_VERSION, '0.1.1');
     assert.equal(verOut.readText(), `antigravity-pulse v${CLI_VERSION}\n`);
     assert.equal(verErr.readText(), '');
 

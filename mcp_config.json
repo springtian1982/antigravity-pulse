@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "antigravity-pulse": {
+    "pulse": {
       "command": "node",
       "args": ["dist/mcp.cjs"]
     }

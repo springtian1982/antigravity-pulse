@@ -8,6 +8,7 @@ import type {
   CascadeNodeView,
   EffortTier,
   ModelConfigEntry,
+  ModelDeprecationInfo,
   ModelFamily,
   ModelTier,
 } from '../types/telemetry';
@@ -19,7 +20,140 @@ export interface ModelCatalog {
   modelsById: Record<string, ModelConfigEntry>;
 }
 
+const ARGON_DEPRECATION_INFO: ModelDeprecationInfo = {
+  deprecated: true,
+  sunsetDate: '2026-12-15',
+  redirectTo: 'gemini-4-carbon',
+  note: 'Deprecated 2026-12-15; legacy API calls redirect to gemini-4-carbon and bill at Carbon ($4.00/$20.00 per 1M tokens).',
+};
+
+export function resolveModelDeprecationInfo(
+  combinedRaw: string
+): ModelDeprecationInfo | undefined {
+  if (/\bargon\b/i.test(combinedRaw)) {
+    return { ...ARGON_DEPRECATION_INFO };
+  }
+  return undefined;
+}
+
 const BUILTIN_ALIASES: Record<string, ModelConfigEntry> = {
+  MODEL_PLACEHOLDER_M532: {
+    modelEnum: 'MODEL_PLACEHOLDER_M532',
+    modelId: 'gemini-4-neon-high',
+    label: 'Gemini Neon (High)',
+    family: 'gemini',
+    effortTier: 'high',
+    tier: 'apex',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M533: {
+    modelEnum: 'MODEL_PLACEHOLDER_M533',
+    modelId: 'gemini-4-neon-medium',
+    label: 'Gemini Neon (Medium)',
+    family: 'gemini',
+    effortTier: 'medium',
+    tier: 'workhorse',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M534: {
+    modelEnum: 'MODEL_PLACEHOLDER_M534',
+    modelId: 'gemini-4-neon-low',
+    label: 'Gemini Neon (Low)',
+    family: 'gemini',
+    effortTier: 'low',
+    tier: 'workhorse',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M535: {
+    modelEnum: 'MODEL_PLACEHOLDER_M535',
+    modelId: 'gemini-4-neon-xhigh',
+    label: 'Gemini Neon (XHigh)',
+    family: 'gemini',
+    effortTier: 'xhigh',
+    tier: 'apex',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M537: {
+    modelEnum: 'MODEL_PLACEHOLDER_M537',
+    modelId: 'gemini-pro-orchestrator-neon',
+    label: 'Orchestrator (Neon)',
+    family: 'auto',
+    effortTier: 'auto',
+    tier: 'orchestrator',
+    isOrchestrator: true,
+  },
+  MODEL_PLACEHOLDER_M556: {
+    modelEnum: 'MODEL_PLACEHOLDER_M556',
+    modelId: 'gemini-helium-high',
+    label: 'Gemini Helium (High)',
+    family: 'gemini',
+    effortTier: 'high',
+    tier: 'workhorse',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M557: {
+    modelEnum: 'MODEL_PLACEHOLDER_M557',
+    modelId: 'gemini-helium-medium',
+    label: 'Gemini Helium (Medium)',
+    family: 'gemini',
+    effortTier: 'medium',
+    tier: 'workhorse',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M558: {
+    modelEnum: 'MODEL_PLACEHOLDER_M558',
+    modelId: 'gemini-helium-low',
+    label: 'Gemini Helium (Low)',
+    family: 'gemini',
+    effortTier: 'low',
+    tier: 'fast',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M559: {
+    modelEnum: 'MODEL_PLACEHOLDER_M559',
+    modelId: 'gemini-helium-xhigh',
+    label: 'Gemini Helium (XHigh)',
+    family: 'gemini',
+    effortTier: 'xhigh',
+    tier: 'apex',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M525: {
+    modelEnum: 'MODEL_PLACEHOLDER_M525',
+    modelId: 'gemini-4-hydrogen-high',
+    label: 'Gemini Hydrogen (High)',
+    family: 'gemini',
+    effortTier: 'high',
+    tier: 'workhorse',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M526: {
+    modelEnum: 'MODEL_PLACEHOLDER_M526',
+    modelId: 'gemini-4-hydrogen-medium',
+    label: 'Gemini Hydrogen (Medium)',
+    family: 'gemini',
+    effortTier: 'medium',
+    tier: 'workhorse',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M527: {
+    modelEnum: 'MODEL_PLACEHOLDER_M527',
+    modelId: 'gemini-4-hydrogen-low',
+    label: 'Gemini Hydrogen (Low)',
+    family: 'gemini',
+    effortTier: 'low',
+    tier: 'fast',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M528: {
+    modelEnum: 'MODEL_PLACEHOLDER_M528',
+    modelId: 'gemini-4-hydrogen-xhigh',
+    label: 'Gemini Hydrogen (XHigh)',
+    family: 'gemini',
+    effortTier: 'xhigh',
+    tier: 'apex',
+    isOrchestrator: false,
+  },
   MODEL_PLACEHOLDER_M427: {
     modelEnum: 'MODEL_PLACEHOLDER_M427',
     modelId: 'gemini-4-carbon-high',
@@ -29,14 +163,87 @@ const BUILTIN_ALIASES: Record<string, ModelConfigEntry> = {
     tier: 'apex',
     isOrchestrator: false,
   },
+  MODEL_PLACEHOLDER_M437: {
+    modelEnum: 'MODEL_PLACEHOLDER_M437',
+    modelId: 'gemini-4-carbon-medium',
+    label: 'Gemini Carbon (Medium)',
+    family: 'gemini',
+    effortTier: 'medium',
+    tier: 'workhorse',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M438: {
+    modelEnum: 'MODEL_PLACEHOLDER_M438',
+    modelId: 'gemini-4-carbon-low',
+    label: 'Gemini Carbon (Low)',
+    family: 'gemini',
+    effortTier: 'low',
+    tier: 'workhorse',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M400: {
+    modelEnum: 'MODEL_PLACEHOLDER_M400',
+    modelId: 'claude-opus-5-5-low',
+    label: 'Claude Opus 5.5 (Low)',
+    family: 'claude',
+    effortTier: 'low',
+    tier: 'workhorse',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M401: {
+    modelEnum: 'MODEL_PLACEHOLDER_M401',
+    modelId: 'claude-opus-5-5-medium',
+    label: 'Claude Opus 5.5 (Medium)',
+    family: 'claude',
+    effortTier: 'medium',
+    tier: 'workhorse',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M402: {
+    modelEnum: 'MODEL_PLACEHOLDER_M402',
+    modelId: 'claude-opus-5-5-high',
+    label: 'Claude Opus 5.5 (High)',
+    family: 'claude',
+    effortTier: 'high',
+    tier: 'apex',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M403: {
+    modelEnum: 'MODEL_PLACEHOLDER_M403',
+    modelId: 'claude-sonnet-5-5-low',
+    label: 'Claude Sonnet 5.5 (Low)',
+    family: 'claude',
+    effortTier: 'low',
+    tier: 'workhorse',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M404: {
+    modelEnum: 'MODEL_PLACEHOLDER_M404',
+    modelId: 'claude-sonnet-5-5-medium',
+    label: 'Claude Sonnet 5.5 (Medium)',
+    family: 'claude',
+    effortTier: 'medium',
+    tier: 'workhorse',
+    isOrchestrator: false,
+  },
+  MODEL_PLACEHOLDER_M405: {
+    modelEnum: 'MODEL_PLACEHOLDER_M405',
+    modelId: 'claude-sonnet-5-5-high',
+    label: 'Claude Sonnet 5.5 (High)',
+    family: 'claude',
+    effortTier: 'high',
+    tier: 'workhorse',
+    isOrchestrator: false,
+  },
   MODEL_PLACEHOLDER_M418: {
     modelEnum: 'MODEL_PLACEHOLDER_M418',
     modelId: 'gemini-4-argon-medium',
     label: 'Gemini 4 Argon (Medium)',
     family: 'gemini',
     effortTier: 'medium',
-    tier: 'workhorse',
+    tier: 'apex',
     isOrchestrator: false,
+    deprecationInfo: { ...ARGON_DEPRECATION_INFO },
   },
   MODEL_PLACEHOLDER_M667: {
     modelEnum: 'MODEL_PLACEHOLDER_M667',
@@ -64,6 +271,7 @@ const BUILTIN_ALIASES: Record<string, ModelConfigEntry> = {
     effortTier: 'auto',
     tier: 'orchestrator',
     isOrchestrator: true,
+    deprecationInfo: { ...ARGON_DEPRECATION_INFO },
   },
   MODEL_PLACEHOLDER_M322: {
     modelEnum: 'MODEL_PLACEHOLDER_M322',
@@ -138,7 +346,7 @@ export function normalizeModelFamily(raw: string): ModelFamily {
 }
 
 export function normalizeEffortTier(raw: string): EffortTier {
-  if (/\bxhigh\b|\(xhigh\)|_xhigh\b/i.test(raw)) {
+  if (/\b(?:xhigh|extra)\b|\((?:xhigh|extra)\)|_(?:xhigh|extra)\b/i.test(raw)) {
     return 'xhigh';
   }
   if (/\bhigh\b|\(high\)|_high\b/i.test(raw)) {
@@ -146,6 +354,9 @@ export function normalizeEffortTier(raw: string): EffortTier {
   }
   if (/\bmed(?:ium)?\b|\(medium\)|\(med\)|_med(?:ium)?\b/i.test(raw)) {
     return 'medium';
+  }
+  if (/\bminimal\b|\(minimal\)|_minimal\b/i.test(raw)) {
+    return 'minimal';
   }
   if (/\blow\b|\(low\)|_low\b/i.test(raw)) {
     return 'low';
@@ -172,14 +383,17 @@ export function classifyModelTier(
   const combined = `${label} ${modelId}`;
   if (
     effortTier === 'xhigh' ||
-    (effortTier === 'high' && /hydrogen|carbon|opus/i.test(combined))
+    (effortTier === 'high' && /\b(neon|carbon|opus)\b/i.test(combined)) ||
+    (/\bargon\b/i.test(combined) && effortTier !== 'low' && effortTier !== 'minimal')
   ) {
     return 'apex';
   }
   if (
+    effortTier === 'minimal' ||
     effortTier === 'flash' ||
-    /flash|haiku|flash_lite/i.test(combined) ||
-    (family === 'gemini' && /argon/i.test(combined) && effortTier === 'low')
+    /\b(flash|flash[-_]lite|haiku)\b/i.test(combined) ||
+    (/\b(helium|hydrogen)\b/i.test(combined) && effortTier === 'low') ||
+    (family === 'gemini' && /\bargon\b/i.test(combined) && effortTier === 'low')
   ) {
     return 'fast';
   }
@@ -217,6 +431,10 @@ function parseClientModelConfig(raw: ClientModelConfigRaw): ModelConfigEntry | n
     tier,
     isOrchestrator,
   };
+  const deprecationInfo = resolveModelDeprecationInfo(combined);
+  if (deprecationInfo) {
+    entry.deprecationInfo = deprecationInfo;
+  }
   if (raw.tagTitle) {
     entry.tagTitle = raw.tagTitle;
   }
@@ -309,7 +527,9 @@ export function decodeModelDescriptor(
       aliasEntry.modelId.toLowerCase() === lower ||
       aliasEntry.label.toLowerCase() === lower
     ) {
-      return aliasEntry;
+      return aliasEntry.deprecationInfo
+        ? { ...aliasEntry, deprecationInfo: { ...aliasEntry.deprecationInfo } }
+        : aliasEntry;
     }
   }
 
@@ -321,8 +541,9 @@ export function decodeModelDescriptor(
   const effortTier = normalizeEffortTier(key);
   const isOrchestrator = family === 'auto' || /orchestrator|\bauto\b/i.test(key);
   const tier = classifyModelTier(family, effortTier, isOrchestrator, key, key);
+  const deprecationInfo = resolveModelDeprecationInfo(key);
 
-  return {
+  const entry: ModelConfigEntry = {
     modelEnum: key,
     modelId: key,
     label: key,
@@ -331,6 +552,10 @@ export function decodeModelDescriptor(
     tier,
     isOrchestrator,
   };
+  if (deprecationInfo) {
+    entry.deprecationInfo = deprecationInfo;
+  }
+  return entry;
 }
 
 export function computeContextWindow(
@@ -387,6 +612,7 @@ const TIER_WEIGHT: Record<ModelTier, number> = {
 
 const EFFORT_WEIGHT: Record<EffortTier, number> = {
   flash: 0,
+  minimal: 0,
   low: 1,
   medium: 2,
   auto: 2,
@@ -395,13 +621,14 @@ const EFFORT_WEIGHT: Record<EffortTier, number> = {
   xhigh: 4,
 };
 
-function canonicalBaseModel(raw: string): string {
+export function canonicalBaseModel(raw: string): string {
   return raw
     .trim()
     .toLowerCase()
-    .replace(/\((xhigh|high|medium|med|low)\)/gi, '')
+    .replace(/\((xhigh|high|medium|med|low|minimal|extra)\)/gi, '')
     .replace(/[\s._]+/g, '-')
-    .replace(/-(xhigh|high|medium|med|low)$/i, '')
+    .replace(/^gemini-4-(neon|carbon|helium|hydrogen|argon)(?=-|$)/i, 'gemini-$1')
+    .replace(/-(xhigh|high|medium|med|low|minimal|extra)$/i, '')
     .replace(/-+/g, '-')
     .replace(/^-|-$/g, '');
 }

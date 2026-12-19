@@ -1,6 +1,6 @@
 ---
 trigger: always_on
-description: Antigravity Pulse guardrails, canonical primitives, D-001..D-011 (planned D-012..D-015), L-001..L-024, and v2 security/billing rules.
+description: Antigravity Pulse guardrails, canonical primitives, D-001..D-012 (planned D-013..D-015), L-001..L-028, and v2 security/billing rules.
 ---
 
 # Architecture Guardrails, Primitives & Pitfall Rules
@@ -30,7 +30,7 @@ description: Antigravity Pulse guardrails, canonical primitives, D-001..D-011 (p
 | `src/cli/snapshot-reader.ts`, `src/cli/status-formatter.ts`, `src/cli/top-tui.ts`, `src/cli/main.ts` | Bus/`--live` reader, `waybar`/`tmux`/`json`/`text` (`--watch`), CJK `top` TUI (`L-018`), `config`/`doctor` |
 | `src/mcp/server.ts`, `src/mcp/embed-card.ts` | Dual-framing (`NDJSON`+UTF-8 `Content-Length`) MCP & XSS-safe `<agent-embed>` card |
 
-## 3. Empirical Pitfall Rules (`L-001`–`L-024`)
+## 3. Empirical Pitfall Rules (`L-001`–`L-028`)
 
 - **`L-001`–`L-003` RPC**: Int64 `usage.*` strings->`toIntToken` (`L-001`); `cacheHitPct=cacheReadTokens/(inputTokens+cacheReadTokens)*100` (`L-002`); `retryCount=max(0,retryInfos.length-1)` (`L-003`).
 - **`L-004`–`L-005` Steps/Swarm**: `stepOffset:max(0,stepCount-4), disableRehydration:true` ONLY when `RUNNING` (`L-004`); `Object.entries(data?.members??{})` on `swarm/members.json` (`L-005`).
@@ -40,12 +40,13 @@ description: Antigravity Pulse guardrails, canonical primitives, D-001..D-011 (p
 - **`L-014`, `L-016` `360px` CSS**: Bind `[data-tier]`/`[data-level]`/`[data-phase]`, separate `-webkit`/`-moz` `<progress>` blocks, wrap ellipsis labels in `<span class="pulse-btn-label">` (`L-014`); `.pulse-fleet-drawer-item .pulse-node-kind{flex:0 0 auto;max-width:none}` + 2-row drawer wrap (`L-016`).
 - **`L-015`, `L-017` Isolation**: Run `benchmarks--*.test.cjs` sequentially (`D-009`), support `?theme=`/`?scenario=` in `scripts/preview-ui.mjs` (`L-015`); scrub `ANTIGRAVITY_*`/`PLUGIN_DATA`/`PULSE_*`/`CLAUDE_PLUGIN_DATA` and stop Sidecar before `--watch` edits (`L-017`).
 - **`L-018`–`L-022` Stage 3/Sync**: `codePointDisplayWidth` + `stdout.columns??COLUMNS??100` in `src/cli/top-tui.ts` (`L-018`); `inline-block` `.pill` ellipsis + 2-tier rows in `src/mcp/embed-card.ts` (`L-019`); ban `node:crypto` in `dist/hook-probe.cjs` (`L-020`); lock `skills/model-pulse/SKILL.md` keys in `tests/contracts/manifest-contracts.test.ts` + treat unmapped `^MODEL_PLACEHOLDER_` as `'matched'`/`'routed'` (`L-021`); default `$PULSE_STATE_DIR` to `<appDataDir>/plugin_data/antigravity-pulse` + `watchBundleForRestart` (`L-022`).
-- **`L-023` MCP 64-Char Prefix**: `agy 1.5.15`/`1.6.1` caps `mcp_<plugin>_<server>_<tool>` at `64` chars (`antigravity-pulse` x2=`40`). Shorten `mcp_config.json` server key to `"pulse"` in Wave 1 (`D-012`: `28`ch Track A / `22`ch Track B).
-- **`L-024` Mermaid 12.1 Semicolon**: `;` terminates `sequenceDiagram` statements. NEVER use HTML entities (`&amp;`, `&lt;`, `&gt;`) inside sequence messages — use plain text or Unicode (`≤`, `≥`, `→`, `⇄`, `与`).
+- **`L-023`–`L-024`**: `agy 1.5.15`/`1.6.1` caps MCP tool names at `64`ch; `mcp_config.json` uses `"pulse"` (`D-012`: `28`ch Track A / `22`ch Track B, `0` `--strict` warns) (`L-023`). Mermaid 12.1 `;` ends `sequenceDiagram` lines — never use `&amp;`/`&lt;`/`&gt;`; use Unicode `≤`/`≥`/`→`/`⇄`/`与` (`L-024`).
+- **`L-025`–`L-028` (W1)**: Use async `spawn` (not `execFileSync`) around in-process HTTP mocks & pin timestamps (`L-025`); don't select E2E turns solely by `tier==='apex'` (`L-026`); throttled `bare>60ms` scales `delta/scale<=20ms`, `ratio<=1.65`, `<=400ms` (`L-027`); strip `quota.fetchedAt`/`resetInSeconds` via `stripQuotaVolatileFields` (`src/core/etag.ts`, `L-028`; reuse W3 Fleet).
 
-## 4. Decisions (`D-001`–`D-011` Active; `D-012`–`D-015` Planned)
+## 4. Decisions (`D-001`–`D-012` Active; `D-013`–`D-015` Planned)
 
 - **`D-001`–`D-003`, `D-011`**: 4-stage pipeline, `sidecar://antigravity-pulse/pulse_cockpit/hud` (`/`->`/hud`), `$PULSE_STATE_DIR` + `watchBundleForRestart`.
-- **`D-004`, `D-009`, `D-010`**: Crypto-free hook + sequential benchmark (`JS<=8ms`, `delta<=20ms`, `<=max(50ms,bare+20ms)`, `<=100ms`).
-- **`D-005`–`D-008`**: Git-tracked SPDX `dist/` & `sidecars/pulse_cockpit/dist/`, inode-safe `scripts/install.mjs`, NO `rules/` (only `skills/model-pulse/SKILL.md`), host CSS vars + `body` `!important` + WCAG `>=4.5:1` `*-ink`.
-- **Planned `D-012`–`D-015` (v2)**: `D-012` catalog/budget v2 + `"pulse"` key (W1); `D-013` `statusline` & `Orchestrator` relay (W2); `D-014` 5-state billing & 2027 FinOps ledger (W3); `D-015` SEP-1865 `MCP Apps` & Track B Marketplace (W4).
+- **`D-004`, `D-009`, `D-010`**: Crypto-free hook + seq bench (`JS<=8ms`, `delta<=20ms`, `<=max(50ms,bare+20ms)`, `<=100ms`; throttled `D-012`).
+- **`D-005`–`D-008`**: Git-tracked SPDX `dist/` & `sidecars/pulse_cockpit/dist/`, inode-safe `scripts/install.mjs`, NO `rules/` (`skills/model-pulse/SKILL.md`), host vars + `!important` + `>=4.5:1` `*-ink`.
+- **`D-012` (W1 `v0.1.1`)**: Catalog v2 (`Neon`/`Helium`/`minimal`/Argon sunset), Budget v2 (`inherit|pro|flash|flash_lite`, 4-bucket, Claude fallback), `"pulse"` key (`L-023`).
+- **Planned `D-013`–`D-015`**: `D-013` `statusline` & `Orchestrator` (W2); `D-014` 5-state billing & FinOps (W3); `D-015` `MCP Apps` & Track B (W4).

@@ -433,6 +433,306 @@
     };
   }
 
+  // src/core/model-catalog.ts
+  var ARGON_DEPRECATION_INFO = {
+    deprecated: true,
+    sunsetDate: "2026-12-15",
+    redirectTo: "gemini-4-carbon",
+    note: "Deprecated 2026-12-15; legacy API calls redirect to gemini-4-carbon and bill at Carbon ($4.00/$20.00 per 1M tokens)."
+  };
+  var BUILTIN_ALIASES = {
+    MODEL_PLACEHOLDER_M532: {
+      modelEnum: "MODEL_PLACEHOLDER_M532",
+      modelId: "gemini-4-neon-high",
+      label: "Gemini Neon (High)",
+      family: "gemini",
+      effortTier: "high",
+      tier: "apex",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M533: {
+      modelEnum: "MODEL_PLACEHOLDER_M533",
+      modelId: "gemini-4-neon-medium",
+      label: "Gemini Neon (Medium)",
+      family: "gemini",
+      effortTier: "medium",
+      tier: "workhorse",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M534: {
+      modelEnum: "MODEL_PLACEHOLDER_M534",
+      modelId: "gemini-4-neon-low",
+      label: "Gemini Neon (Low)",
+      family: "gemini",
+      effortTier: "low",
+      tier: "workhorse",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M535: {
+      modelEnum: "MODEL_PLACEHOLDER_M535",
+      modelId: "gemini-4-neon-xhigh",
+      label: "Gemini Neon (XHigh)",
+      family: "gemini",
+      effortTier: "xhigh",
+      tier: "apex",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M537: {
+      modelEnum: "MODEL_PLACEHOLDER_M537",
+      modelId: "gemini-pro-orchestrator-neon",
+      label: "Orchestrator (Neon)",
+      family: "auto",
+      effortTier: "auto",
+      tier: "orchestrator",
+      isOrchestrator: true
+    },
+    MODEL_PLACEHOLDER_M556: {
+      modelEnum: "MODEL_PLACEHOLDER_M556",
+      modelId: "gemini-helium-high",
+      label: "Gemini Helium (High)",
+      family: "gemini",
+      effortTier: "high",
+      tier: "workhorse",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M557: {
+      modelEnum: "MODEL_PLACEHOLDER_M557",
+      modelId: "gemini-helium-medium",
+      label: "Gemini Helium (Medium)",
+      family: "gemini",
+      effortTier: "medium",
+      tier: "workhorse",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M558: {
+      modelEnum: "MODEL_PLACEHOLDER_M558",
+      modelId: "gemini-helium-low",
+      label: "Gemini Helium (Low)",
+      family: "gemini",
+      effortTier: "low",
+      tier: "fast",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M559: {
+      modelEnum: "MODEL_PLACEHOLDER_M559",
+      modelId: "gemini-helium-xhigh",
+      label: "Gemini Helium (XHigh)",
+      family: "gemini",
+      effortTier: "xhigh",
+      tier: "apex",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M525: {
+      modelEnum: "MODEL_PLACEHOLDER_M525",
+      modelId: "gemini-4-hydrogen-high",
+      label: "Gemini Hydrogen (High)",
+      family: "gemini",
+      effortTier: "high",
+      tier: "workhorse",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M526: {
+      modelEnum: "MODEL_PLACEHOLDER_M526",
+      modelId: "gemini-4-hydrogen-medium",
+      label: "Gemini Hydrogen (Medium)",
+      family: "gemini",
+      effortTier: "medium",
+      tier: "workhorse",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M527: {
+      modelEnum: "MODEL_PLACEHOLDER_M527",
+      modelId: "gemini-4-hydrogen-low",
+      label: "Gemini Hydrogen (Low)",
+      family: "gemini",
+      effortTier: "low",
+      tier: "fast",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M528: {
+      modelEnum: "MODEL_PLACEHOLDER_M528",
+      modelId: "gemini-4-hydrogen-xhigh",
+      label: "Gemini Hydrogen (XHigh)",
+      family: "gemini",
+      effortTier: "xhigh",
+      tier: "apex",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M427: {
+      modelEnum: "MODEL_PLACEHOLDER_M427",
+      modelId: "gemini-4-carbon-high",
+      label: "Gemini 4 Carbon (High)",
+      family: "gemini",
+      effortTier: "high",
+      tier: "apex",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M437: {
+      modelEnum: "MODEL_PLACEHOLDER_M437",
+      modelId: "gemini-4-carbon-medium",
+      label: "Gemini Carbon (Medium)",
+      family: "gemini",
+      effortTier: "medium",
+      tier: "workhorse",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M438: {
+      modelEnum: "MODEL_PLACEHOLDER_M438",
+      modelId: "gemini-4-carbon-low",
+      label: "Gemini Carbon (Low)",
+      family: "gemini",
+      effortTier: "low",
+      tier: "workhorse",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M400: {
+      modelEnum: "MODEL_PLACEHOLDER_M400",
+      modelId: "claude-opus-5-5-low",
+      label: "Claude Opus 5.5 (Low)",
+      family: "claude",
+      effortTier: "low",
+      tier: "workhorse",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M401: {
+      modelEnum: "MODEL_PLACEHOLDER_M401",
+      modelId: "claude-opus-5-5-medium",
+      label: "Claude Opus 5.5 (Medium)",
+      family: "claude",
+      effortTier: "medium",
+      tier: "workhorse",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M402: {
+      modelEnum: "MODEL_PLACEHOLDER_M402",
+      modelId: "claude-opus-5-5-high",
+      label: "Claude Opus 5.5 (High)",
+      family: "claude",
+      effortTier: "high",
+      tier: "apex",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M403: {
+      modelEnum: "MODEL_PLACEHOLDER_M403",
+      modelId: "claude-sonnet-5-5-low",
+      label: "Claude Sonnet 5.5 (Low)",
+      family: "claude",
+      effortTier: "low",
+      tier: "workhorse",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M404: {
+      modelEnum: "MODEL_PLACEHOLDER_M404",
+      modelId: "claude-sonnet-5-5-medium",
+      label: "Claude Sonnet 5.5 (Medium)",
+      family: "claude",
+      effortTier: "medium",
+      tier: "workhorse",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M405: {
+      modelEnum: "MODEL_PLACEHOLDER_M405",
+      modelId: "claude-sonnet-5-5-high",
+      label: "Claude Sonnet 5.5 (High)",
+      family: "claude",
+      effortTier: "high",
+      tier: "workhorse",
+      isOrchestrator: false
+    },
+    MODEL_PLACEHOLDER_M418: {
+      modelEnum: "MODEL_PLACEHOLDER_M418",
+      modelId: "gemini-4-argon-medium",
+      label: "Gemini 4 Argon (Medium)",
+      family: "gemini",
+      effortTier: "medium",
+      tier: "apex",
+      isOrchestrator: false,
+      deprecationInfo: { ...ARGON_DEPRECATION_INFO }
+    },
+    MODEL_PLACEHOLDER_M667: {
+      modelEnum: "MODEL_PLACEHOLDER_M667",
+      modelId: "gemini-pro-orchestrator",
+      label: "Orchestrator (Carbon)",
+      family: "auto",
+      effortTier: "auto",
+      tier: "orchestrator",
+      isOrchestrator: true
+    },
+    MODEL_PLACEHOLDER_M669: {
+      modelEnum: "MODEL_PLACEHOLDER_M669",
+      modelId: "gemini-plan-execute-orchestrator",
+      label: "Orchestrator (Plan-Execute)",
+      family: "auto",
+      effortTier: "auto",
+      tier: "orchestrator",
+      isOrchestrator: true
+    },
+    MODEL_PLACEHOLDER_M681: {
+      modelEnum: "MODEL_PLACEHOLDER_M681",
+      modelId: "gemini-argon-orchestrator",
+      label: "Orchestrator (Argon)",
+      family: "auto",
+      effortTier: "auto",
+      tier: "orchestrator",
+      isOrchestrator: true,
+      deprecationInfo: { ...ARGON_DEPRECATION_INFO }
+    },
+    MODEL_PLACEHOLDER_M322: {
+      modelEnum: "MODEL_PLACEHOLDER_M322",
+      modelId: "gemini-flash",
+      label: "Gemini Flash",
+      family: "gemini",
+      effortTier: "flash",
+      tier: "fast",
+      isOrchestrator: false
+    },
+    inherit: {
+      modelEnum: "inherit",
+      modelId: "inherit",
+      label: "Inherit Parent",
+      family: "auto",
+      effortTier: "auto",
+      tier: "orchestrator",
+      isOrchestrator: true
+    },
+    auto: {
+      modelEnum: "auto",
+      modelId: "auto",
+      label: "Auto",
+      family: "auto",
+      effortTier: "auto",
+      tier: "orchestrator",
+      isOrchestrator: true
+    },
+    pro: {
+      modelEnum: "pro",
+      modelId: "gemini-pro",
+      label: "Gemini Pro (Auto)",
+      family: "gemini",
+      effortTier: "auto",
+      tier: "workhorse",
+      isOrchestrator: false
+    },
+    flash: {
+      modelEnum: "flash",
+      modelId: "gemini-flash",
+      label: "Gemini Flash",
+      family: "gemini",
+      effortTier: "flash",
+      tier: "fast",
+      isOrchestrator: false
+    },
+    flash_lite: {
+      modelEnum: "flash_lite",
+      modelId: "gemini-flash-lite",
+      label: "Gemini Flash Lite",
+      family: "gemini",
+      effortTier: "flash",
+      tier: "fast",
+      isOrchestrator: false
+    }
+  };
+
   // src/core/timeline-builder.ts
   var OVERTHINKING_RATIO_THRESHOLD_PCT = 75;
   var OVERTHINKING_SHORT_RESPONSE_MAX_TOKENS = 500;

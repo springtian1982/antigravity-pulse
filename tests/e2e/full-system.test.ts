@@ -346,13 +346,49 @@ function isolatedEnv(overrides: Record<string, string>): NodeJS.ProcessEnv {
   return { ...env, ...overrides };
 }
 
-function runHookProbe(
+async function runChildAsync(
+  command: string,
+  args: string[],
+  options: { env?: NodeJS.ProcessEnv; input?: string } = {}
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      env: options.env,
+      stdio: [options.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    child.stdout?.on('data', (chunk: Buffer) => stdoutChunks.push(Buffer.from(chunk)));
+    child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(Buffer.from(chunk)));
+    child.once('error', reject);
+    child.once('exit', (code, signal) => {
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      if (code === 0) {
+        resolve(stdout);
+        return;
+      }
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      reject(
+        new Error(
+          `Command failed (${command} ${args.join(' ')}): code=${String(code)} signal=${String(signal)} stderr=${stderr}`
+        )
+      );
+    });
+    if (options.input !== undefined && child.stdin) {
+      child.stdin.on('error', () => {
+        // Ignore EPIPE if child exited early
+      });
+      child.stdin.end(options.input, 'utf8');
+    }
+  });
+}
+
+async function runHookProbe(
   stateDir: string,
   payload: Record<string, unknown>
-): Record<string, unknown> {
-  const out = execFileSync(process.execPath, [path.join(REPO_ROOT, 'dist', 'hook-probe.cjs')], {
+): Promise<Record<string, unknown>> {
+  const out = await runChildAsync(process.execPath, [path.join(REPO_ROOT, 'dist', 'hook-probe.cjs')], {
     input: JSON.stringify(payload),
-    encoding: 'utf8',
     env: isolatedEnv({
       ANTIGRAVITY_PULSE_STATE_DIR: stateDir,
     }),
@@ -486,17 +522,21 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
       }),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    let sidecarStderr = '';
+    sidecarChild.stderr?.on('data', (chunk: Buffer) => {
+      sidecarStderr += chunk.toString('utf8');
+    });
 
     try {
       // 1. Hook Probe PreInvocation & PreToolUse write ring events cleanly
-      const preInv = runHookProbe(stateDir, {
+      const preInv = await runHookProbe(stateDir, {
         hookEventName: 'PreInvocation',
         conversationId: ROOT_CID,
         invocationNum: 1,
       });
       assert.deepEqual(preInv, {});
 
-      const preTool = runHookProbe(stateDir, {
+      const preTool = await runHookProbe(stateDir, {
         hookEventName: 'PreToolUse',
         conversationId: ROOT_CID,
         toolName: 'grep_search',
@@ -509,6 +549,12 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
 
       // 2. Sidecar polls Mock LS and populates live-snapshot.json & quota-cache.json
       const baseUrl = await waitForSidecarUrl(sidecarChild);
+      const healthRes = await fetch(`${baseUrl}/api/health`);
+      assert.equal(healthRes.status, 200);
+      const health = (await healthRes.json()) as { ok: boolean; version: string; lsConnected: boolean };
+      assert.equal(health.ok, true);
+      assert.equal(health.version, '0.1.1');
+
       const hudRes = await fetch(`${baseUrl}/api/hud?conversationId=${ROOT_CID}`);
       assert.equal(hudRes.status, 200);
       const hud = (await hudRes.json()) as HudSnapshotResponse;
@@ -532,16 +578,17 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
       assert.equal(snapshotOnDisk.quota?.gemini5h?.remainingPct, 80);
 
       // PostInvocation turn 1 -> emits ⚡ zero-token stamp; turn 2 (smart unchanged) -> {}
-      const post1 = runHookProbe(stateDir, {
+      // Async child spawns keep the in-process mockLs event loop responsive while sidecarChild polls live.
+      const post1 = (await runHookProbe(stateDir, {
         hookEventName: 'PostInvocation',
         conversationId: ROOT_CID,
         invocationNum: 1,
-      }) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string; metadata?: { user_markdown?: string } } }> };
+      })) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string; metadata?: { user_markdown?: string } } }> };
       assert.ok(post1.injectSteps && post1.injectSteps.length === 1);
       assert.equal(post1.injectSteps[0].systemMessage?.systemMessage, '');
       assert.ok((post1.injectSteps[0].systemMessage?.metadata?.user_markdown ?? '').startsWith('⚡'));
 
-      const post2 = runHookProbe(stateDir, {
+      const post2 = await runHookProbe(stateDir, {
         hookEventName: 'PostInvocation',
         conversationId: ROOT_CID,
         invocationNum: 2,
@@ -554,16 +601,16 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
         ANTIGRAVITY_PULSE_STATE_DIR: stateDir,
       });
 
-      const cliVer = execFileSync(process.execPath, [cliPath, '--version'], {
-        encoding: 'utf8',
-        env: cliEnv,
-      }).trim();
-      assert.equal(cliVer, 'antigravity-pulse v0.1.0');
+      const cliVer = (
+        await runChildAsync(process.execPath, [cliPath, '--version'], { env: cliEnv })
+      ).trim();
+      assert.equal(cliVer, 'antigravity-pulse v0.1.1');
 
-      const waybarRaw = execFileSync(process.execPath, [cliPath, 'status', '--format', 'waybar'], {
-        encoding: 'utf8',
-        env: cliEnv,
-      }).trim();
+      const waybarRaw = (
+        await runChildAsync(process.execPath, [cliPath, 'status', '--format', 'waybar'], {
+          env: cliEnv,
+        })
+      ).trim();
       assert.equal(waybarRaw.includes('\n'), false, 'Waybar output must be single-line');
       const waybar = JSON.parse(waybarRaw) as {
         text: string;
@@ -575,15 +622,15 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
       assert.equal(waybar.percentage, 80);
       assert.ok(waybar.tooltip.length > 0);
 
-      const tmuxRaw = execFileSync(process.execPath, [cliPath, 'status', '--format', 'tmux'], {
-        encoding: 'utf8',
-        env: cliEnv,
-      }).trim();
+      const tmuxRaw = (
+        await runChildAsync(process.execPath, [cliPath, 'status', '--format', 'tmux'], {
+          env: cliEnv,
+        })
+      ).trim();
       assert.equal(tmuxRaw.includes('\n'), false, 'Tmux output must be single-line');
       assert.ok(tmuxRaw.length > 0);
 
-      const jsonRaw = execFileSync(process.execPath, [cliPath, 'status', '--format', 'json'], {
-        encoding: 'utf8',
+      const jsonRaw = await runChildAsync(process.execPath, [cliPath, 'status', '--format', 'json'], {
         env: cliEnv,
       });
       const jsonStatus = JSON.parse(jsonRaw) as {
@@ -592,15 +639,19 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
         activeSubagentCount: number;
         treeNodes: unknown[];
         quota: { gemini5h?: { remainingPct: number } } | null;
+        warnings?: string[];
       };
       assert.equal(jsonStatus.schemaVersion, 1);
-      assert.equal(jsonStatus.hostConnected, true);
+      assert.equal(
+        jsonStatus.hostConnected,
+        true,
+        `Expected live hostConnected=true (warnings=${JSON.stringify(jsonStatus.warnings ?? [])}, sidecarStderr=${JSON.stringify(sidecarStderr)})`
+      );
       assert.equal(jsonStatus.activeSubagentCount, 1);
       assert.ok(jsonStatus.treeNodes.length >= 2);
       assert.equal(jsonStatus.quota?.gemini5h?.remainingPct, 80);
 
-      const topOut = execFileSync(process.execPath, [cliPath, 'top', '--once', '--no-color'], {
-        encoding: 'utf8',
+      const topOut = await runChildAsync(process.execPath, [cliPath, 'top', '--once', '--no-color'], {
         env: cliEnv,
       });
       assert.equal(/\x1b\[/.test(topOut), false, 'top --no-color must emit zero ANSI escapes');
@@ -682,8 +733,8 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
       // RTM-20: bin/agy-pulse normal launch + isolated PATH mock agy-node fallback
       if (process.platform !== 'win32') {
         const binLauncher = path.join(REPO_ROOT, 'bin', 'agy-pulse');
-        const directBinVer = execFileSync(binLauncher, ['--version'], { encoding: 'utf8' }).trim();
-        assert.equal(directBinVer, 'antigravity-pulse v0.1.0');
+        const directBinVer = (await runChildAsync(binLauncher, ['--version'])).trim();
+        assert.equal(directBinVer, 'antigravity-pulse v0.1.1');
 
         const isoBinDir = path.join(tmpRoot, 'iso-bin');
         mkdirSync(isoBinDir, { recursive: true });
@@ -701,18 +752,19 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
         const linkedLauncher = path.join(tmpRoot, 'agy-pulse-link');
         symlinkSync(binLauncher, linkedLauncher);
 
-        const fallbackVer = execFileSync(linkedLauncher, ['--version'], {
-          encoding: 'utf8',
-          env: {
-            PATH: isoBinDir,
-            HOME: tmpRoot,
-          },
-        }).trim();
-        assert.equal(fallbackVer, 'antigravity-pulse v0.1.0');
+        const fallbackVer = (
+          await runChildAsync(linkedLauncher, ['--version'], {
+            env: {
+              PATH: isoBinDir,
+              HOME: tmpRoot,
+            },
+          })
+        ).trim();
+        assert.equal(fallbackVer, 'antigravity-pulse v0.1.1');
         assert.equal(existsSync(markerFile), true, 'Expected isolated agy-node shim fallback to execute');
       }
 
-      // 4A. MCP over NDJSON stdio: 35% snapshot -> 'argon', set preference, generate HTML card
+      // 4A. MCP over NDJSON stdio: 35% snapshot -> 'pro', set preference, generate HTML card
       const ndjsonSession = await runMcpStdioSession({
         framing: 'ndjson',
         env: { ANTIGRAVITY_PULSE_STATE_DIR: stateDir },
@@ -755,7 +807,12 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
       const budget35 = JSON.parse(
         (ndjsonSession.responses[2].result as { content: Array<{ text: string }> }).content[0].text
       ) as ComputeBudgetAdvice;
-      assert.equal(budget35.recommendedSubagentModel, 'argon');
+      assert.equal(budget35.recommendedSubagentModel, 'pro');
+      assert.equal(budget35.recommendedDisplayModel, 'Gemini Helium (High)');
+      assert.equal(budget35.bottleneckBucket?.bucketId, 'gemini-5h');
+      assert.equal(budget35.bottleneckBucket?.remainingPct, 35);
+      assert.equal(budget35.quota.thirdPartyWeeklyRemainingPct, null);
+      assert.equal(budget35.crossFamilyFallbackSuggested, false);
 
       const prefResult = JSON.parse(
         (ndjsonSession.responses[3].result as { content: Array<{ text: string }> }).content[0].text
@@ -765,18 +822,18 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
       assert.equal(prefResult.config.hudSortMode, 'topology-tree');
 
       // Cross-surface verification: CLI config get & hook-probe PostInvocation see MCP update
-      const cliCfgMode = execFileSync(
-        process.execPath,
-        [cliPath, 'config', 'get', 'inlineStampMode'],
-        { encoding: 'utf8', env: cliEnv }
+      const cliCfgMode = (
+        await runChildAsync(process.execPath, [cliPath, 'config', 'get', 'inlineStampMode'], {
+          env: cliEnv,
+        })
       ).trim();
       assert.equal(cliCfgMode, 'every-turn');
 
-      const post3 = runHookProbe(stateDir, {
+      const post3 = (await runHookProbe(stateDir, {
         hookEventName: 'PostInvocation',
         conversationId: ROOT_CID,
         invocationNum: 3,
-      }) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string; metadata?: { user_markdown?: string } } }> };
+      })) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string; metadata?: { user_markdown?: string } } }> };
       assert.ok(post3.injectSteps && post3.injectSteps.length === 1);
       assert.ok((post3.injectSteps[0].systemMessage?.metadata?.user_markdown ?? '').includes(CANONICAL_HUD_URI));
 
@@ -843,6 +900,11 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
       ) as ComputeBudgetAdvice;
       assert.equal(budget20.quota.gemini5hRemainingPct, 20);
       assert.equal(budget20.recommendedSubagentModel, 'flash');
+      assert.equal(budget20.recommendedDisplayModel, 'Gemini Helium (Medium)');
+      assert.equal(budget20.bottleneckBucket?.bucketId, 'gemini-5h');
+      assert.equal(budget20.bottleneckBucket?.remainingPct, 20);
+      assert.equal(budget20.quota.thirdPartyWeeklyRemainingPct, null);
+      assert.equal(budget20.crossFamilyFallbackSuggested, false);
 
       const traversalRes = clSession.responses[2].result as { isError?: boolean };
       assert.equal(traversalRes.isError, true);

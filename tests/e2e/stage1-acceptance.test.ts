@@ -57,15 +57,36 @@ const SWARM_CID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const CSRF = 'accept-csrf-token';
 const UI_TOKEN = 'accept-ui-token';
 
-function runHookProbe(stateDir: string, payload: Record<string, unknown>): string {
-  return execFileSync(process.execPath, [HOOK_PROBE_BIN], {
-    input: JSON.stringify(payload),
-    encoding: 'utf8',
-    env: {
-      ...process.env,
-      ANTIGRAVITY_PULSE_STATE_DIR: stateDir,
-    },
-  }).trim();
+async function runHookProbe(stateDir: string, payload: Record<string, unknown>): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [HOOK_PROBE_BIN], {
+      env: {
+        ...process.env,
+        ANTIGRAVITY_PULSE_STATE_DIR: stateDir,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    child.stdout?.on('data', (chunk: Buffer) => stdoutChunks.push(Buffer.from(chunk)));
+    child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(Buffer.from(chunk)));
+    child.once('error', reject);
+    child.once('exit', (code, signal) => {
+      if (code === 0) {
+        resolve(Buffer.concat(stdoutChunks).toString('utf8').trim());
+        return;
+      }
+      reject(
+        new Error(
+          `hook-probe exited code=${String(code)} signal=${String(signal)} stderr=${Buffer.concat(stderrChunks).toString('utf8')}`
+        )
+      );
+    });
+    child.stdin?.on('error', () => {
+      // Ignore EPIPE if child exited early
+    });
+    child.stdin?.end(JSON.stringify(payload), 'utf8');
+  });
 }
 
 async function waitFor<T>(
@@ -134,6 +155,8 @@ describe('Stage 1 end-to-end acceptance gate', () => {
       'utf8'
     );
 
+    const baseNowMs = Date.now();
+    let lastModifiedIso = new Date(baseNowMs).toISOString();
     let rootStatus: string = 'CASCADE_RUN_STATUS_RUNNING';
     let rootStepCount = 8;
     let rootStepStatus = 'CORTEX_STEP_STATUS_GENERATING';
@@ -190,7 +213,7 @@ describe('Stage 1 end-to-end acceptance gate', () => {
                       displayName: 'Gemini 5h',
                       window: '5h',
                       remainingFraction: quotaFraction,
-                      resetTime: new Date(Date.now() + 7200_000).toISOString(),
+                      resetTime: new Date(baseNowMs + 7200_000).toISOString(),
                     },
                   ],
                 },
@@ -208,14 +231,14 @@ describe('Stage 1 end-to-end acceptance gate', () => {
                 status: rootStatus,
                 stepCount: rootStepCount,
                 summary: null, // tests .pbtxt fallback
-                lastModifiedTime: new Date().toISOString(),
+                lastModifiedTime: lastModifiedIso,
               },
               [SUB_CID]: {
                 trajectoryId: SUB_CID,
                 status: 'CASCADE_RUN_STATUS_IDLE',
                 stepCount: 4,
                 summary: 'Builder Child',
-                lastModifiedTime: new Date().toISOString(),
+                lastModifiedTime: lastModifiedIso,
               },
             },
           };
@@ -320,7 +343,7 @@ describe('Stage 1 end-to-end acceptance gate', () => {
       assert.ok(firstHud.treeNodes.some((n) => n.cascadeId === SWARM_CID && n.kind === 'swarm_member'));
 
       // 2. Fire real hook-probe.cjs PreToolUse (T=0ms TOOL_RUNNING acceleration + {"decision":"allow"})
-      const preToolStdout = runHookProbe(stateDir, {
+      const preToolStdout = await runHookProbe(stateDir, {
         hook_event_name: 'PreToolUse',
         conversation_id: ROOT_CID,
         tool_name: 'run_command',
@@ -337,7 +360,7 @@ describe('Stage 1 end-to-end acceptance gate', () => {
       assert.equal(toolHud.activeNode?.lastTool?.name, 'run_command');
 
       // 3. Fire PostToolUse ({}) + PostInvocation (zero-token user_markdown stamp) + Stop ({})
-      const postToolStdout = runHookProbe(stateDir, {
+      const postToolStdout = await runHookProbe(stateDir, {
         hook_event_name: 'PostToolUse',
         conversation_id: ROOT_CID,
         tool_name: 'run_command',
@@ -345,7 +368,7 @@ describe('Stage 1 end-to-end acceptance gate', () => {
       });
       assert.equal(postToolStdout, '{}');
 
-      const postInvStdout = runHookProbe(stateDir, {
+      const postInvStdout = await runHookProbe(stateDir, {
         hook_event_name: 'PostInvocation',
         conversation_id: ROOT_CID,
         invocation_num: 1,
@@ -369,19 +392,34 @@ describe('Stage 1 end-to-end acceptance gate', () => {
       rootStepCount = 9;
       quotaFraction = 0.845;
       viewableAt = new Date().toISOString();
+      lastModifiedIso = new Date().toISOString();
 
-      const stopStdout = runHookProbe(stateDir, {
+      const stopStdout = await runHookProbe(stateDir, {
         hook_event_name: 'Stop',
         conversation_id: ROOT_CID,
         stop_reason: 'end_turn',
       });
       assert.equal(stopStdout, '{}');
 
+      let prevIdleEtag: string | null = null;
       const idleHud = await waitFor(async () => {
         const res = await fetch(`${baseUrl}/api/hud?conversationId=${ROOT_CID}`);
         const data = (await res.json()) as HudSnapshotResponse;
-        return data.activeNode?.phase === 'IDLE' ? data : null;
+        if (
+          data.hostConnected !== true ||
+          data.activeNode?.phase !== 'IDLE' ||
+          data.quota.treeNetDelta5hPct === null
+        ) {
+          prevIdleEtag = null;
+          return null;
+        }
+        if (prevIdleEtag === data.etag) {
+          return data;
+        }
+        prevIdleEtag = data.etag;
+        return null;
       });
+      assert.equal(idleHud.hostConnected, true);
       assert.equal(idleHud.activeNode?.phase, 'IDLE');
       assert.ok(idleHud.quota.treeNetDelta5hPct !== null);
       assert.ok(Math.abs(idleHud.quota.treeNetDelta5hPct - 0.5) < 0.01);

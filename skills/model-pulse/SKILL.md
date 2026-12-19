@@ -29,21 +29,25 @@ Returned `ComputeBudgetAdvice` payload fields:
 - `generatedAt`, `conversationId`
 - `activeModel`: `{ displayName, responseModel, tier } | null`
 - `contextWindowPct`: `number | null`
-- `quota`: `{ gemini5hRemainingPct, geminiWeeklyRemainingPct, thirdParty5hRemainingPct, resetInLabel }`
-- `recommendedSubagentModel`: `"inherit" | "argon" | "flash"`
+- `quota`: `{ gemini5hRemainingPct, geminiWeeklyRemainingPct, thirdParty5hRemainingPct, thirdPartyWeeklyRemainingPct, resetInLabel }`
+- `bottleneckBucket`: `{ bucketId, window, remainingPct, resetInLabel } | null` — lowest remaining bucket across `gemini-5h`, `gemini-weekly`, `3p-5h`, and `3p-weekly`
+- `crossFamilyFallbackSuggested`: `boolean` — `true` when the active model is Claude/3P, a 3P bucket is low, and Gemini 5h is `>= 40%`
+- `recommendedSubagentModel`: `"inherit" | "pro" | "flash" | "flash_lite"`
+- `recommendedDisplayModel`: `string | null` — explicit display target (for example, `"Gemini Helium (High)"`)
 - `reason`: concise rule explanation
-- `warnings`: array of quota, context (`> 70%` elevated / `> 85%` critical), staleness, or disconnect notices
+- `warnings`: array of quota (`5h`, weekly, third-party), deprecated model (`gemini-4-argon` sunset `2026-12-15` -> `gemini-4-carbon`), context (`> 70%` elevated / `> 85%` critical), staleness, or disconnect notices
 
-Decision rules evaluated in order for `recommendedSubagentModel`:
+Decision rules evaluated in strict short-circuit order for `recommendedSubagentModel`:
 
-| Condition | `recommendedSubagentModel` | Guidance |
-| :--- | :--- | :--- |
-| 5h quota remaining `< 25%` | `flash` | Conserve quota; route non-critical exploration/summarization to Flash. |
-| Running apex nodes `>= 3` and 5h `< 40%` | `flash` | Smart Governance triggered (explained in `reason`); downgrade fan-out. |
-| `taskKind === "exploration"` and 5h `< 45%` | `flash` | Use fast low-cost Flash workers for retrieval/discovery. |
-| `(plannedSubagentCount >= 4 and 5h < 55%)` or `(runningApexNodes + plannedSubagentCount >= 5 and 5h < 50%)` | `flash` | Prevent multi-worker 5h cliff on heavy subagent fan-out. |
-| 5h quota remaining `< 45%` (`25%..45%`) | `argon` | Prefer balanced mid-tier reasoning or smaller fan-out. |
-| Healthy quota (`>= 45%`) or live telemetry unavailable (`null`) | `inherit` | Safe to inherit the primary model; inspect `warnings` for disconnected, stale, or unavailable notices. |
+| Priority | Condition | `recommendedSubagentModel` | `recommendedDisplayModel` | Guidance |
+| :--- | :--- | :--- | :--- | :--- |
+| **1** | `gemini5h < 15%` or `geminiWeekly < 10%` | `flash_lite` | `Gemini Helium (Low)` | Critical budget exhaustion; downgrade subagents immediately. |
+| **2** | `gemini5h < 25%` or `geminiWeekly < 20%` or (`runningApexNodes >= 3` and `gemini5h < 40%`) | `flash` | `Gemini Helium (Medium)` | Conserve quota / Smart Governance active; downgrade fan-out. |
+| **3** | `taskKind === "exploration"` and (`gemini5h < 50%` or `plannedSubagentCount >= 3`) | `flash` | `Gemini Helium (Medium)` | Use fast low-cost workers for retrieval/discovery. |
+| **4** | (`plannedSubagentCount >= 4` and `gemini5h < 55%`) or (`runningApexNodes + plannedSubagentCount >= 5` and `gemini5h < 50%`) | `flash` | `Gemini Helium (Medium)` | Prevent multi-worker 5h cliff on heavy subagent fan-out. |
+| **5** | Active model is Claude and (`3p-5h < 20%` or `3p-weekly < 15%`) and `gemini5h >= 40%` | `flash` | `Gemini Helium (High)` | Sets `crossFamilyFallbackSuggested: true`; route subagents to Gemini. |
+| **6** | `gemini5h` in `25%..45%` | `pro` | `Gemini Helium (High)` | Balanced cost and capability without hitting an apex cliff. |
+| **7** | Healthy (`gemini5h >= 45%`) or live telemetry unavailable (`null`) | `inherit` | Active model display name (or `null`) | Safe to inherit primary model; inspect `bottleneckBucket` and `warnings`. |
 
 Also inspect `contextWindowPct` and `warnings`: above `85%`, compact conversation context before spawning child runs.
 

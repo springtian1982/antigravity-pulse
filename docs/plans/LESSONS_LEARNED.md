@@ -293,3 +293,50 @@
   3. In `flowchart` / `graph` diagrams, wrap every node label containing `()`, `[]`, `/`, `:`, `$`, `%`, or `<br/>` in double quotes `"..."`.
   4. Gate every Markdown doc change containing diagrams with `agy-pele check <paths> --strict-mermaid` (`0` errors, `0` warnings).
 - **Verified By**: Mermaid 12.1 strict validation gate (`agy-pele check`) on [`docs/plans/01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) and [`docs/roadmap/architecture-v2-upgrade-design.md`](../roadmap/architecture-v2-upgrade-design.md) line 281 (`≤1ms` Unicode convention).
+
+---
+
+## `L-025`: Synchronous `execFileSync` Starving In-Process `mockLs` HTTP Server & Non-Pinned Mock Timestamps
+
+- **Symptom**: During parallel `npm test` load, `tests/e2e/full-system.test.ts` intermittently failed at line 597 with `assert.equal(jsonStatus.hostConnected, true)` (`hostConnected === false`), and `tests/e2e/stage1-acceptance.test.ts` lost `34B` ETag cache hits across consecutive polls.
+- **Root Cause**:
+  1. Calling synchronous `execFileSync` in the test process froze the Node.js event loop for `~4.4s` across sequential CLI/hook invocations while the in-process `mockLs` HTTP server lived on the same event loop. Sidecar loopback RPCs timed out at `AbortSignal.timeout(2500)` and flipped `hostConnected` to `false`.
+  2. Mock fixtures returning unpinned wall-clock `resetTime` / `lastModifiedTime` values shifted snapshot payloads across polls, busting ETag equality.
+- **Actionable Prevention Rule**:
+  1. In E2E tests hosting an in-process HTTP mock (`mockLs`), spawn child CLI/hook processes asynchronously (`runChildAsync` / `runHookProbe` via `child_process.spawn`), never `execFileSync` on the event loop serving `mockLs`.
+  2. Pin mock `resetTime` and `lastModifiedTime` to fixed ISO constants in E2E fixtures, and attach `sidecarStderr` capture for transparent failure diagnostics.
+- **Verified By**: [`tests/e2e/full-system.test.ts`](../../tests/e2e/full-system.test.ts) (`runChildAsync`, `runHookProbe`); [`tests/e2e/stage1-acceptance.test.ts`](../../tests/e2e/stage1-acceptance.test.ts) (`runHookProbe`, pinned `lastModifiedIso`); [`V2_WAVE_1_AUDIT.md`](./V2_WAVE_1_AUDIT.md) (`5/5` consecutive parallel `npm test` runs, `112/112` pass, `0` flake).
+
+---
+
+## `L-026`: Model Tier Reclassification Breaking Sibling E2E Selectors (`t.tier === 'apex'`)
+
+- **Symptom**: After Wave 1 (`D-012`) reclassified `gemini-4-argon` (`M418` redirect to Carbon) from `'workhorse'` to `'apex'`, `tests/e2e/fleet-timeline.test.ts` failed its Overthinking assertion even though the Carbon turn remained intact.
+- **Root Cause**: The test selected the target turn in a reverse-chronological list solely via `.find((t) => t.cascadeId === CID_ALPHA_ROOT && t.tier === 'apex')`. Once the newer Argon turn also became `'apex'`, `.find()` returned the Argon turn instead of the intended Carbon turn.
+- **Actionable Prevention Rule**:
+  1. When querying turns or nodes in multi-model fixtures, narrow selectors by explicit model identity (e.g., `t.servedModelDisplayName.includes('Carbon')`) or turn index rather than mutable semantic tier alone.
+  2. Whenever `classifyModelTier()` rules change (`D-012`), grep sibling E2E/unit fixtures for bare `.tier === 'apex'` / `'workhorse'` / `'fast'` selectors and tighten them cleanly.
+- **Verified By**: [`tests/e2e/fleet-timeline.test.ts`](../../tests/e2e/fleet-timeline.test.ts) lines 692–698; [`V2_WAVE_1_AUDIT.md`](./V2_WAVE_1_AUDIT.md) (`112/112` pass).
+
+---
+
+## `L-027`: Multiplicative Host CPU Frequency Throttling Scaling Paired Spawn Benchmarks (`~5×`)
+
+- **Symptom**: Under severe thermal/power CPU throttling (`/proc/cpuinfo` `492.889–548.046 MHz`, `load average: 6.40–8.21`), `tests/benchmarks/hook-latency.test.ts` Metric 2 failed `D-010`'s additive `paired_delta <= 20.0ms` gate (`bare=157.188ms`, `probe=211.315ms`, `delta=63.310ms`) despite **zero** code changes to `dist/hook-probe.cjs`, `src/hook/`, or `src/state/`.
+- **Root Cause**: CPU clock scaling multiplies *both* V8 startup (`bare`) and hook execution (`probe - bare`) roughly proportionally (`~4.6–5.7×`, keeping `probe/bare = 1.344×` invariant vs baseline `1.359×`). An unscaled additive millisecond cap (`probe - bare <= 20.0ms`) falsely rejects unchanged code whenever base clock speed drops sharply.
+- **Actionable Prevention Rule**:
+  1. Preserve exact `D-010` thresholds in the nominal regime (`bareMedianMs <= 60.0`: `pairedDelta <= 20.0ms`, `medianMs <= max(50.0, bare + 20.0)`, `<= 100.0ms`).
+  2. In the throttled regime (`bareMedianMs > 60.0`, `clockScale = bareMedianMs / 35.0`), enforce multiplicative calibration (`normalizedDeltaMs <= 20.0`, `overheadRatio <= 1.65`, `medianMs <= 400.0`) as recorded in the `D-012` Benchmark Calibration Addendum.
+  3. Always verify `git diff -- dist/hook-probe.cjs` is empty (or justified) and `node:crypto` stays absent before attributing benchmark variance to host load. *(Note from `V2_WAVE_1_AUDIT.md` §5: `normalizedDeltaMs <= 20.0` mathematically implies `ratio <= 1.5714`; tighten `overheadRatio <= 1.50` only if revised in a future wave.)*
+- **Verified By**: [`tests/benchmarks/hook-latency.test.ts`](../../tests/benchmarks/hook-latency.test.ts) lines 317–349; [`DECISION_LOG.md`](./DECISION_LOG.md) `D-012` Benchmark Calibration Addendum; [`V2_WAVE_1_AUDIT.md`](./V2_WAVE_1_AUDIT.md) §2.4 (`5/5` runs pass at `725–1043 MHz`).
+
+---
+
+## `L-028`: Volatile `quota.fetchedAt` / `resetInSeconds` Busting `34B` ETag Cache Hits Every Second
+
+- **Symptom**: Consecutive `/api/hud` requests for unchanged live state returned full payloads (`6584 B !== 34 B`) instead of `34B` `{"unchanged":true,"etag":"..."}` cache hits.
+- **Root Cause**: `stripVolatileHudFields()` in `src/core/etag.ts` stripped `phaseElapsedMs` from nodes, `etag`, and `generatedAt`, but omitted `quota.fetchedAt` and per-bucket `resetInSeconds`, causing the computed ETag hash to change every second as wall-clock countdowns ticked.
+- **Actionable Prevention Rule**:
+  1. Hash HUD quota snapshots strictly through `stripQuotaVolatileFields()` / `stripBucketVolatileFields()` in [`src/core/etag.ts`](../../src/core/etag.ts) (stripping ONLY `fetchedAt` and `resetInSeconds` while preserving `remainingFraction`, `resetTime`, `resetInLabel`, `isLowAlert`, `treeNetDelta5hPct`, and `burnRate5hPctPerMin`).
+  2. **Wave 3 Follow-Up**: Reuse `stripQuotaVolatileFields()` inside `stripVolatileFleetFields()` at [`src/sidecar/telemetry-engine.ts`](../../src/sidecar/telemetry-engine.ts) line 121 (currently strips only `fetchedAt`, leaving `resetInSeconds` exposed on `/api/fleet`).
+- **Verified By**: [`src/core/etag.ts`](../../src/core/etag.ts) lines 80–120; [`tests/unit/core-etag.test.ts`](../../tests/unit/core-etag.test.ts) lines 136–231; [`V2_WAVE_1_AUDIT.md`](./V2_WAVE_1_AUDIT.md) §3 (`stripQuotaVolatileFields`).

@@ -13,6 +13,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
+import { MCP_TOOL_DEFINITIONS } from '../../src/mcp/server';
 
 const REPO_ROOT = existsSync(path.resolve(__dirname, '..', 'package.json'))
   ? path.resolve(__dirname, '..')
@@ -111,8 +112,33 @@ describe('package.json & plugin manifest contracts', () => {
     const mcp = readRepoJson<{
       mcpServers: Record<string, { command: string; args: string[] }>;
     }>('mcp_config.json');
-    assert.equal(mcp.mcpServers['antigravity-pulse'].command, 'node');
-    assert.deepEqual(mcp.mcpServers['antigravity-pulse'].args, ['dist/mcp.cjs']);
+    assert.equal(Object.hasOwn(mcp.mcpServers, 'antigravity-pulse'), false, 'L-023: legacy long MCP server key must be removed');
+    assert.equal(mcp.mcpServers['pulse'].command, 'node');
+    assert.deepEqual(mcp.mcpServers['pulse'].args, ['dist/mcp.cjs']);
+
+    // Permanent L-023 64-character MCP tool prefix ceiling across Track A (28ch) & Track B (22ch)
+    const serverKeys = Object.keys(mcp.mcpServers);
+    assert.deepEqual(serverKeys, ['pulse']);
+    const toolNamesToVerify = [
+      ...MCP_TOOL_DEFINITIONS.map((t) => t.name),
+      'pulse_app_poll_snapshot',
+    ];
+    for (const serverKey of serverKeys) {
+      const trackAPrefix: string = `mcp_${plugin.name}_${serverKey}_`;
+      const trackBPrefix: string = `mcp_model-pulse_${serverKey}_`;
+      assert.equal(trackAPrefix.length, 28);
+      assert.equal(trackBPrefix.length, 22);
+      for (const toolName of toolNamesToVerify) {
+        assert.ok(
+          (trackAPrefix + toolName).length <= 64,
+          `Track A MCP tool name exceeds 64 chars: ${trackAPrefix + toolName}`
+        );
+        assert.ok(
+          (trackBPrefix + toolName).length <= 64,
+          `Track B MCP tool name exceeds 64 chars: ${trackBPrefix + toolName}`
+        );
+      }
+    }
 
     const sidecar = readRepoJson<{
       command: string;
@@ -137,10 +163,30 @@ describe('package.json & plugin manifest contracts', () => {
     assert.ok(skillText.includes('sidecar://antigravity-pulse/pulse_cockpit/hud'));
     assert.ok(Buffer.byteLength(skillText, 'utf8') < 18000);
     assert.ok(skillText.includes('recommendedSubagentModel'));
+    assert.ok(skillText.includes('recommendedDisplayModel'));
+    assert.ok(skillText.includes('thirdPartyWeeklyRemainingPct'));
+    assert.ok(skillText.includes('bottleneckBucket'));
+    assert.ok(skillText.includes('crossFamilyFallbackSuggested'));
+    assert.ok(skillText.includes('flash_lite'));
     assert.ok(skillText.includes('reason'));
     assert.ok(skillText.includes('warnings'));
     assert.ok(skillText.includes('embedTag'));
     assert.ok(skillText.includes('sidecarPill'));
+    assert.equal(
+      skillText.includes('"inherit" | "argon" | "flash"'),
+      false,
+      'Deprecated argon enum must not appear in SKILL.md'
+    );
+    assert.equal(
+      /\|\s*`argon`\s*\|/i.test(skillText),
+      false,
+      'SKILL.md decision table must not recommend argon'
+    );
+    assert.equal(
+      /recommendedSubagentModel[^\n]*argon/i.test(skillText),
+      false,
+      'SKILL.md recommendedSubagentModel must not list argon'
+    );
     assert.equal(
       skillText.includes('recommendedTier'),
       false,
@@ -249,7 +295,7 @@ describe('runtime smoke tests: hook-probe, cli, mcp & inode-preserving installer
       encoding: 'utf8',
       env,
     }).trim();
-    assert.equal(ver, 'antigravity-pulse v0.1.0');
+    assert.equal(ver, 'antigravity-pulse v0.1.1');
 
     const statusRaw = execFileSync(
       process.execPath,
@@ -390,8 +436,9 @@ describe('runtime smoke tests: hook-probe, cli, mcp & inode-preserving installer
 
     const installedMcp = JSON.parse(
       readFileSync(path.join(targetDir, 'mcp_config.json'), 'utf8')
-    ) as { mcpServers: { 'antigravity-pulse': { command: string } } };
-    assert.equal(installedMcp.mcpServers['antigravity-pulse'].command, '/custom/agy-node');
+    ) as { mcpServers: Record<string, { command: string }> };
+    assert.equal(Object.hasOwn(installedMcp.mcpServers, 'antigravity-pulse'), false);
+    assert.equal(installedMcp.mcpServers['pulse'].command, '/custom/agy-node');
 
     const installedSidecar = JSON.parse(
       readFileSync(path.join(targetDir, 'sidecars/pulse_cockpit/sidecar.json'), 'utf8')

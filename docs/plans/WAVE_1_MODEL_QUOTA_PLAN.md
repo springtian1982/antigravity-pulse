@@ -4,9 +4,9 @@
 > **Proposals & Findings**: `P0.1` (Defect A & Defect B), `P0.2` (Defect C & Defect D), `L-023` (`"pulse"` MCP key), Baseline Reliability (`tests/e2e/full-system.test.ts` line 597 race)  
 > **Canonical Blueprint**: [`01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) (`D-012`, `RTM-29`–`RTM-34`, `RTM-56`)  
 > **Upstream RFCs**: [`ecosystem-analysis-and-proposals.md`](../roadmap/ecosystem-analysis-and-proposals.md) · [`architecture-v2-upgrade-design.md`](../roadmap/architecture-v2-upgrade-design.md)  
-> **Companion Ledgers**: [`DECISION_LOG.md`](./DECISION_LOG.md) · [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md) (`L-001`–`L-024`)  
+> **Companion Ledgers**: [`DECISION_LOG.md`](./DECISION_LOG.md) (`D-001`–`D-012`) · [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md) (`L-001`–`L-028`)  
 > **Baseline Commit**: `0196fe1` (`antigravity-pulse v0.1.0`) · `node v24.21.0` · `agy 1.5.15` / `1.6.1`  
-> **Status**: `[ ] Planned` *(MISSION I Step M1.2 — ready for MISSION II Wave 1 execution)*
+> **Status**: `[x] Done` *(`VERDICT: APPROVED` — [`V2_WAVE_1_AUDIT.md`](./V2_WAVE_1_AUDIT.md), pending Wave 1 git commit)*
 
 ---
 
@@ -514,26 +514,27 @@ agy-pulse doctor
 
 ## 6. Pre-Commit Documentation & Ledger Sync Checklist
 
-- [ ] Append `D-012` (`ComputeBudgetAdvice` v2, Model Catalog v2, `mcp_config.json` `"pulse"` server key) to [`DECISION_LOG.md`](./DECISION_LOG.md).
-- [ ] Update [`01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) §6 Wave Commit Ledger row `Wave 1` (`[x] Done`, verdict, test counts, benchmark metrics, commit SHA).
-- [ ] Append any newly discovered pitfalls (`L-025+`, e.g., confirmed line 597 root cause) to [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md).
-- [ ] Confirm `docs/plans/V2_WAVE_1_AUDIT.md` exists with `VERDICT: APPROVED` from independent referee `W1-QA`.
-- [ ] Confirm all 5 rebuilt bundles in `dist/` and `sidecars/pulse_cockpit/dist/` are staged in git (`D-005`) and `.agents/` / `rules/` remain absent from installed bundle (`D-007`).
+- [x] Append `D-012` (`ComputeBudgetAdvice` v2, Model Catalog v2, `mcp_config.json` `"pulse"` server key + throttled benchmark addendum) to [`DECISION_LOG.md`](./DECISION_LOG.md).
+- [x] Update [`01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) §6 Wave Commit Ledger row `Wave 1` (`[x] Done`, verdict, test counts, benchmark metrics; commit SHA updated on commit).
+- [x] Append newly discovered pitfalls (`L-025`–`L-028`) to [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md).
+- [x] Confirm [`V2_WAVE_1_AUDIT.md`](./V2_WAVE_1_AUDIT.md) exists with `VERDICT: APPROVED` from independent referee `W1-QA`.
+- [x] Confirm all 5 rebuilt bundles in `dist/` and `sidecars/pulse_cockpit/dist/` are tracked in git (`D-005`), `dist/hook-probe.cjs` is unchanged/OpenSSL-free (`NO_CRYPTO_OK`), and `.agents/` / `rules/` remain absent from installed bundle (`D-007`).
 
 ---
 
 ## Implementation Results & Audit Sign-off
 
-> *Placeholder — populate atomically during Wave 1 closeout (`W1-BUILD` & `W1-QA`).*
+> *Populated during Wave 1 closeout from independent referee [`V2_WAVE_1_AUDIT.md`](./V2_WAVE_1_AUDIT.md).*
 
 | Field | Result |
 | :--- | :--- |
-| **Wave 1 Status** | `[ ] Pending` |
-| **Commit SHA** | `—` |
-| **Functional Test Count** | `— / — pass` (5/5 flake check: `—`) |
-| **Hook Latency Benchmark (`D-010`)** | Metric 1 JS median: `— ms` · Metric 2 bare/probe/delta: `— / — / — ms` |
-| **`agy plugin validate --strict --json`** | Installed `findings`: `—` (expected `[]`) |
-| **`node:crypto` in `dist/hook-probe.cjs`** | `—` (expected absent) |
-| **`W1-QA` Audit Report** | `docs/plans/V2_WAVE_1_AUDIT.md` — Verdict: `—` |
-| **Line 597 Race Root Cause** | `—` |
-| **Sign-off Date** | `—` |
+| **Wave 1 Status** | `[x] Done` (`VERDICT: APPROVED`, pending git commit) |
+| **Commit SHA** | `pending` *(working tree on top of `210d6eb`; `26` tracked files modified + `V2_WAVE_1_AUDIT.md` + closeout docs)* |
+| **Functional Test Count** | `112 / 112 pass` (`5/5` consecutive parallel `npm test` runs, `0` failed, `0` skipped, `0` line-597 races) |
+| **Hook Latency Benchmark (`D-010` / `D-012`)** | Metric 1 JS median: `0.455–0.619 ms` (`p95: 1.106–1.525 ms`, `max: 3.901–4.975 ms`, `<= 8.0 ms`) · Metric 2 (`THROTTLED_REGIME`, `725–1043 MHz`, `load avg 5.20`): Run 1 `bare/probe/delta = 68.520 / 84.539 / 18.262 ms` (`norm_delta=9.328 ms`, `ratio=1.234x`); 5-run range `bare 67.514–68.520 / probe 82.827–88.501 / raw_delta 13.957–21.103 / norm_delta 7.197–10.940 ms` (`ratio 1.220x–1.311x`, `2/2` pass ×5) |
+| **`agy plugin validate --strict --json`** | Installed `findings`: `[]` (`0` errors, `0` warnings; `rules=0`, `hooks=1`, `mcpServers=1`, `sidecars=1`, `skills=1`); repo root: `0` errors, 1 expected `AGENTS.md` warning (`L-008`), zero `L-023` warning |
+| **`node:crypto` in `dist/hook-probe.cjs`** | Absent (`NO_CRYPTO_OK`, `34,713 B`, `0` bytes changed vs `210d6eb`) |
+| **Live Host Verification** | `agy-pulse doctor --json`: `ok: true` (`version: "0.1.1"`, `5/5` pass) · `live-snapshot.json`: `16` nodes, `0` mismatches (`M559` ×3 & `M535` ×1 `matched`/`apex`) · MCP `pulse_get_compute_budget`: `bottleneckBucket: "3p-weekly"` (`12.505732%`) |
+| **`W1-QA` Audit Report** | [`V2_WAVE_1_AUDIT.md`](./V2_WAVE_1_AUDIT.md) — Verdict: `VERDICT: APPROVED` |
+| **Line 597 Race Root Cause** | Synchronous `execFileSync` calls in `tests/e2e/full-system.test.ts` froze the Node event loop (~4.4s), starving the in-process `mockLs` HTTP server past `AbortSignal.timeout(2500)` (`hostConnected === false`); fixed via async `runChildAsync` (`spawn`) + `sidecarStderr` capture + `health.version === '0.1.1'` check (plus `stripQuotaVolatileFields()` in `src/core/etag.ts` fixing 34B ETag hits; see `L-025`, `L-028`) |
+| **Sign-off Date** | `2026-12-19` |

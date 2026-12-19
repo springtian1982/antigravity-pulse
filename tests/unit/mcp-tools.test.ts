@@ -6,6 +6,7 @@ import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import {
   dispatchToolCall,
+  findBottleneckBucket,
   SIDECAR_PILL_MARKDOWN,
 } from '../../src/mcp/server';
 import { loadConfig } from '../../src/state/config-store';
@@ -96,36 +97,86 @@ function makeNode(
   };
 }
 
-function makeQuota(gemini5hRemainingPct: number): QuotaSummaryView {
-  const g5h = {
-    bucketId: 'gemini-5h',
-    displayName: 'Gemini 5h',
-    window: '5h',
-    remainingFraction: gemini5hRemainingPct / 100,
-    remainingPct: gemini5hRemainingPct,
-    resetTime: '2026-11-14T12:00:00.000Z',
-    resetInSeconds: 7200,
-    resetInLabel: '2h 0m',
-    isLowAlert: gemini5hRemainingPct < 15,
-  };
-  const gWk = {
-    bucketId: 'gemini-weekly',
-    displayName: 'Gemini Weekly',
-    window: 'weekly',
-    remainingFraction: 0.9,
-    remainingPct: 90.0,
-    resetTime: '2026-11-20T00:00:00.000Z',
-    resetInSeconds: 480000,
-    resetInLabel: '5d 13h',
-    isLowAlert: false,
-  };
+function makeQuota(
+  gemini5hRemainingPct: number | null,
+  overrides: {
+    geminiWeeklyRemainingPct?: number | null;
+    thirdParty5hRemainingPct?: number | null;
+    thirdPartyWeeklyRemainingPct?: number | null;
+  } = {}
+): QuotaSummaryView {
+  const g5h =
+    gemini5hRemainingPct === null
+      ? null
+      : {
+          bucketId: 'gemini-5h',
+          displayName: 'Gemini 5h',
+          window: '5h',
+          remainingFraction: gemini5hRemainingPct / 100,
+          remainingPct: gemini5hRemainingPct,
+          resetTime: '2026-11-14T12:00:00.000Z',
+          resetInSeconds: 7200,
+          resetInLabel: '2h 0m',
+          isLowAlert: gemini5hRemainingPct < 15,
+        };
+  const gWkPct =
+    overrides.geminiWeeklyRemainingPct === undefined ? 90.0 : overrides.geminiWeeklyRemainingPct;
+  const gWk =
+    gWkPct === null
+      ? null
+      : {
+          bucketId: 'gemini-weekly',
+          displayName: 'Gemini Weekly',
+          window: 'weekly',
+          remainingFraction: gWkPct / 100,
+          remainingPct: gWkPct,
+          resetTime: '2026-11-20T00:00:00.000Z',
+          resetInSeconds: 480000,
+          resetInLabel: '5d 13h',
+          isLowAlert: gWkPct < 15,
+        };
+  const p3_5hPct =
+    overrides.thirdParty5hRemainingPct === undefined ? null : overrides.thirdParty5hRemainingPct;
+  const p3_5h =
+    p3_5hPct === null
+      ? null
+      : {
+          bucketId: '3p-5h',
+          displayName: '3P 5h',
+          window: '5h',
+          remainingFraction: p3_5hPct / 100,
+          remainingPct: p3_5hPct,
+          resetTime: '2026-11-14T12:30:00.000Z',
+          resetInSeconds: 9000,
+          resetInLabel: '2h 30m',
+          isLowAlert: p3_5hPct < 20,
+        };
+  const p3_wkPct =
+    overrides.thirdPartyWeeklyRemainingPct === undefined
+      ? null
+      : overrides.thirdPartyWeeklyRemainingPct;
+  const p3_wk =
+    p3_wkPct === null
+      ? null
+      : {
+          bucketId: '3p-weekly',
+          displayName: '3P Weekly',
+          window: 'weekly',
+          remainingFraction: p3_wkPct / 100,
+          remainingPct: p3_wkPct,
+          resetTime: '2026-11-20T06:00:00.000Z',
+          resetInSeconds: 500000,
+          resetInLabel: '5d 19h',
+          isLowAlert: p3_wkPct < 15,
+        };
+  const buckets = [g5h, gWk, p3_5h, p3_wk].filter((b): b is NonNullable<typeof b> => b !== null);
   return {
     fetchedAt: '2026-11-14T10:00:10.000Z',
-    buckets: [g5h, gWk],
+    buckets,
     gemini5h: g5h,
     geminiWeekly: gWk,
-    thirdParty5h: null,
-    thirdPartyWeekly: null,
+    thirdParty5h: p3_5h,
+    thirdPartyWeekly: p3_wk,
     treeNetDelta5hPct: 0.05,
     burnRate5hPctPerMin: 0.1,
   };
@@ -137,7 +188,12 @@ function writeSnapshot(
     nowMs: number;
     activeCid?: string | null;
     nodes?: CascadeNodeView[];
-    quotaPct?: number;
+    quotaPct?: number | null;
+    quotaOverrides?: {
+      geminiWeeklyRemainingPct?: number | null;
+      thirdParty5hRemainingPct?: number | null;
+      thirdPartyWeeklyRemainingPct?: number | null;
+    };
     hostConnected?: boolean;
   }
 ): void {
@@ -146,7 +202,10 @@ function writeSnapshot(
   for (const node of options.nodes ?? []) {
     nodesByCascadeId[node.cascadeId] = node;
   }
-  const quota = makeQuota(options.quotaPct ?? 80);
+  const quota = makeQuota(
+    options.quotaPct === undefined ? 80 : options.quotaPct,
+    options.quotaOverrides
+  );
   const generatedAt = new Date(options.nowMs).toISOString();
   const hostConnected = options.hostConnected ?? true;
   const snapshot: LiveSnapshotFile = {
@@ -189,6 +248,10 @@ describe('mcp/server tools — compute budget, preferences, status cards & optio
     assert.notEqual(disconnectedRes.isError, true);
     const disconnectedAdvice = parseToolPayload<ComputeBudgetAdvice>(disconnectedRes);
     assert.equal(disconnectedAdvice.recommendedSubagentModel, 'inherit');
+    assert.equal(disconnectedAdvice.recommendedDisplayModel, null);
+    assert.equal(disconnectedAdvice.bottleneckBucket, null);
+    assert.equal(disconnectedAdvice.crossFamilyFallbackSuggested, false);
+    assert.equal(disconnectedAdvice.quota.thirdPartyWeeklyRemainingPct, null);
     assert.ok(
       disconnectedAdvice.warnings.some((w) => w.includes('Live quota telemetry unavailable'))
     );
@@ -202,20 +265,26 @@ describe('mcp/server tools — compute budget, preferences, status cards & optio
       await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
     );
     assert.equal(p249.recommendedSubagentModel, 'flash');
+    assert.equal(p249.recommendedDisplayModel, 'Gemini Helium (Medium)');
+    assert.equal(p249.crossFamilyFallbackSuggested, false);
+    assert.equal(p249.bottleneckBucket?.bucketId, 'gemini-5h');
 
-    // 3. 25.0% -> argon
+    // 3. 25.0% -> pro (replaces illegal 'argon', D-012)
     writeSnapshot(stateDir, { nowMs, activeCid: CID_1, nodes: [makeNode(CID_1)], quotaPct: 25.0 });
     const p250 = parseToolPayload<ComputeBudgetAdvice>(
       await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
     );
-    assert.equal(p250.recommendedSubagentModel, 'argon');
+    assert.equal(p250.recommendedSubagentModel, 'pro');
+    assert.equal(p250.recommendedDisplayModel, 'Gemini Helium (High)');
+    assert.equal(p250.crossFamilyFallbackSuggested, false);
 
-    // 4. 44.9% -> argon
+    // 4. 44.9% -> pro
     writeSnapshot(stateDir, { nowMs, activeCid: CID_1, nodes: [makeNode(CID_1)], quotaPct: 44.9 });
     const p449 = parseToolPayload<ComputeBudgetAdvice>(
       await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
     );
-    assert.equal(p449.recommendedSubagentModel, 'argon');
+    assert.equal(p449.recommendedSubagentModel, 'pro');
+    assert.equal(p449.recommendedDisplayModel, 'Gemini Helium (High)');
 
     // 5. 45.0% -> inherit
     writeSnapshot(stateDir, { nowMs, activeCid: CID_1, nodes: [makeNode(CID_1)], quotaPct: 45.0 });
@@ -223,6 +292,7 @@ describe('mcp/server tools — compute budget, preferences, status cards & optio
       await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
     );
     assert.equal(p450.recommendedSubagentModel, 'inherit');
+    assert.equal(p450.recommendedDisplayModel, 'Gemini 4 Carbon (High)');
 
     // 6. 3 running apex nodes & 39.0% (< 40%) -> flash
     const threeApex = [
@@ -235,15 +305,17 @@ describe('mcp/server tools — compute budget, preferences, status cards & optio
       await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
     );
     assert.equal(sg39.recommendedSubagentModel, 'flash');
+    assert.equal(sg39.recommendedDisplayModel, 'Gemini Helium (Medium)');
 
-    // 7. 3 running apex nodes & 40.0% -> argon
+    // 7. 3 running apex nodes & 40.0% -> pro
     writeSnapshot(stateDir, { nowMs, activeCid: CID_1, nodes: threeApex, quotaPct: 40.0 });
     const sg40 = parseToolPayload<ComputeBudgetAdvice>(
       await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
     );
-    assert.equal(sg40.recommendedSubagentModel, 'argon');
+    assert.equal(sg40.recommendedSubagentModel, 'pro');
+    assert.equal(sg40.recommendedDisplayModel, 'Gemini Helium (High)');
 
-    // 8. taskKind='exploration' & 44.0% (< 45%) -> flash
+    // 8. taskKind='exploration' & 44.0% (< 50%) -> flash
     writeSnapshot(stateDir, { nowMs, activeCid: CID_1, nodes: [makeNode(CID_1)], quotaPct: 44.0 });
     const explore44 = parseToolPayload<ComputeBudgetAdvice>(
       await dispatchToolCall(
@@ -254,6 +326,7 @@ describe('mcp/server tools — compute budget, preferences, status cards & optio
       )
     );
     assert.equal(explore44.recommendedSubagentModel, 'flash');
+    assert.equal(explore44.recommendedDisplayModel, 'Gemini Helium (Medium)');
 
     // 9. plannedSubagentCount=4 & 54.0% (< 55%) -> flash; >= 55% -> inherit
     writeSnapshot(stateDir, { nowMs, activeCid: CID_1, nodes: [makeNode(CID_1)], quotaPct: 54.0 });
@@ -324,6 +397,308 @@ describe('mcp/server tools — compute budget, preferences, status cards & optio
       ctx
     );
     assert.equal(badTask.isError, true);
+  });
+
+  it('RTM-31 & RTM-32: pulse_get_compute_budget v2 enforces 7-priority arbiter, 4-bucket bottleneck, Claude cross-family fallback, and Argon deprecation warnings', async () => {
+    const nowMs = Date.parse('2026-12-19T10:00:10.000Z');
+    const stateDir = makeTempDir();
+    const ctx = { stateDir, env: {}, nowMs: () => nowMs };
+
+    // findBottleneckBucket tie-breaking: 5h before weekly, then gemini before 3p
+    assert.equal(findBottleneckBucket(null), null);
+    assert.deepEqual(
+      findBottleneckBucket(
+        makeQuota(20, {
+          geminiWeeklyRemainingPct: 20,
+          thirdParty5hRemainingPct: 20,
+          thirdPartyWeeklyRemainingPct: 20,
+        })
+      ),
+      {
+        bucketId: 'gemini-5h',
+        window: '5h',
+        remainingPct: 20,
+        resetInLabel: '2h 0m',
+      }
+    );
+    assert.deepEqual(
+      findBottleneckBucket(
+        makeQuota(50, {
+          geminiWeeklyRemainingPct: 20,
+          thirdParty5hRemainingPct: 20,
+          thirdPartyWeeklyRemainingPct: 20,
+        })
+      ),
+      {
+        bucketId: '3p-5h',
+        window: '5h',
+        remainingPct: 20,
+        resetInLabel: '2h 30m',
+      }
+    );
+    assert.deepEqual(
+      findBottleneckBucket(
+        makeQuota(50, {
+          geminiWeeklyRemainingPct: 20,
+          thirdParty5hRemainingPct: 50,
+          thirdPartyWeeklyRemainingPct: 20,
+        })
+      ),
+      {
+        bucketId: 'gemini-weekly',
+        window: 'weekly',
+        remainingPct: 20,
+        resetInLabel: '5d 13h',
+      }
+    );
+
+    // Priority 1a: gemini5h = 14.9% (< 15%) -> flash_lite
+    writeSnapshot(stateDir, { nowMs, activeCid: CID_1, nodes: [makeNode(CID_1)], quotaPct: 14.9 });
+    const g5hCrit = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
+    );
+    assert.equal(g5hCrit.recommendedSubagentModel, 'flash_lite');
+    assert.equal(g5hCrit.recommendedDisplayModel, 'Gemini Helium (Low)');
+    assert.equal(g5hCrit.crossFamilyFallbackSuggested, false);
+    assert.ok(g5hCrit.warnings.some((w) => w.includes('CRITICAL:') && w.includes('14.9%')));
+
+    // Priority 1b: geminiWeekly = 9.9% (< 10%) with healthy gemini5h -> flash_lite
+    writeSnapshot(stateDir, {
+      nowMs,
+      activeCid: CID_1,
+      nodes: [makeNode(CID_1)],
+      quotaPct: 80.0,
+      quotaOverrides: { geminiWeeklyRemainingPct: 9.9 },
+    });
+    const gWkCrit = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
+    );
+    assert.equal(gWkCrit.recommendedSubagentModel, 'flash_lite');
+    assert.equal(gWkCrit.recommendedDisplayModel, 'Gemini Helium (Low)');
+    assert.equal(gWkCrit.bottleneckBucket?.bucketId, 'gemini-weekly');
+    assert.ok(gWkCrit.warnings.some((w) => w.includes('CRITICAL:') && w.includes('weekly')));
+
+    // Priority 2a: gemini5h = 15.0% -> flash + CRITICAL (< 20%) warning
+    writeSnapshot(stateDir, { nowMs, activeCid: CID_1, nodes: [makeNode(CID_1)], quotaPct: 15.0 });
+    const g5h15 = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
+    );
+    assert.equal(g5h15.recommendedSubagentModel, 'flash');
+    assert.equal(g5h15.recommendedDisplayModel, 'Gemini Helium (Medium)');
+    assert.ok(g5h15.warnings.some((w) => w.includes('CRITICAL:') && w.includes('< 20%')));
+
+    // Priority 2b: geminiWeekly = 19.9% (< 20%) with healthy gemini5h -> flash
+    writeSnapshot(stateDir, {
+      nowMs,
+      activeCid: CID_1,
+      nodes: [makeNode(CID_1)],
+      quotaPct: 80.0,
+      quotaOverrides: { geminiWeeklyRemainingPct: 19.9 },
+    });
+    const gWkLow = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
+    );
+    assert.equal(gWkLow.recommendedSubagentModel, 'flash');
+    assert.equal(gWkLow.recommendedDisplayModel, 'Gemini Helium (Medium)');
+    assert.equal(gWkLow.bottleneckBucket?.bucketId, 'gemini-weekly');
+    assert.ok(gWkLow.warnings.some((w) => w.includes('Gemini weekly quota') && w.includes('19.9%')));
+
+    // Priority 3: exploration at 49.9% -> flash; at 50.0% w/ planned=2 -> inherit; at 80.0% w/ planned=3 -> flash
+    writeSnapshot(stateDir, { nowMs, activeCid: CID_1, nodes: [makeNode(CID_1)], quotaPct: 49.9 });
+    const exp499 = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', { taskKind: 'exploration' }, undefined, ctx)
+    );
+    assert.equal(exp499.recommendedSubagentModel, 'flash');
+    assert.equal(exp499.recommendedDisplayModel, 'Gemini Helium (Medium)');
+
+    writeSnapshot(stateDir, { nowMs, activeCid: CID_1, nodes: [makeNode(CID_1)], quotaPct: 50.0 });
+    const exp500 = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall(
+        'pulse_get_compute_budget',
+        { taskKind: 'exploration', plannedSubagentCount: 2 },
+        undefined,
+        ctx
+      )
+    );
+    assert.equal(exp500.recommendedSubagentModel, 'inherit');
+
+    writeSnapshot(stateDir, { nowMs, activeCid: CID_1, nodes: [makeNode(CID_1)], quotaPct: 80.0 });
+    const expFan3 = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall(
+        'pulse_get_compute_budget',
+        { taskKind: 'exploration', plannedSubagentCount: 3 },
+        undefined,
+        ctx
+      )
+    );
+    assert.equal(expFan3.recommendedSubagentModel, 'flash');
+    assert.equal(expFan3.recommendedDisplayModel, 'Gemini Helium (Medium)');
+
+    // Priority 4: projectedHeavyCount >= 5 and g5h < 50% -> flash
+    const twoApex = [
+      makeNode(CID_1, { childrenIds: [CID_2] }),
+      makeNode(CID_2, { rootCascadeId: CID_1, parentCascadeId: CID_1 }),
+    ];
+    writeSnapshot(stateDir, { nowMs, activeCid: CID_1, nodes: twoApex, quotaPct: 49.0 });
+    const projHeavy = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall(
+        'pulse_get_compute_budget',
+        { plannedSubagentCount: 3, taskKind: 'coding' },
+        undefined,
+        ctx
+      )
+    );
+    assert.equal(projHeavy.recommendedSubagentModel, 'flash');
+    assert.equal(projHeavy.recommendedDisplayModel, 'Gemini Helium (Medium)');
+
+    // Priority 5 (live Defect D): Claude Opus 5.5, gemini5h=86.0%, 3p-weekly=12.5% -> cross-family fallback
+    const claudeNode = makeNode(CID_1, {
+      servedModel: {
+        responseModel: 'claude-opus-5-5-high',
+        displayName: 'Claude Opus 5.5 (High)',
+        modelEnum: 'MODEL_PLACEHOLDER_M402',
+        family: 'claude',
+        effortTier: 'high',
+        tier: 'apex',
+      },
+    });
+    writeSnapshot(stateDir, {
+      nowMs,
+      activeCid: CID_1,
+      nodes: [claudeNode],
+      quotaPct: 86.0,
+      quotaOverrides: {
+        geminiWeeklyRemainingPct: 90.0,
+        thirdParty5hRemainingPct: 65.0,
+        thirdPartyWeeklyRemainingPct: 12.5,
+      },
+    });
+    const defectD = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
+    );
+    assert.equal(defectD.quota.thirdPartyWeeklyRemainingPct, 12.5);
+    assert.deepEqual(defectD.bottleneckBucket, {
+      bucketId: '3p-weekly',
+      window: 'weekly',
+      remainingPct: 12.5,
+      resetInLabel: '5d 19h',
+    });
+    assert.equal(defectD.crossFamilyFallbackSuggested, true);
+    assert.equal(defectD.recommendedSubagentModel, 'flash');
+    assert.equal(defectD.recommendedDisplayModel, 'Gemini Helium (High)');
+    assert.ok(defectD.warnings.some((w) => w.includes('3p-weekly') && w.includes('12.5%')));
+
+    // Priority 5 beats Priority 6 when Claude 3p-weekly=12.5% and gemini5h=42.0%
+    writeSnapshot(stateDir, {
+      nowMs,
+      activeCid: CID_1,
+      nodes: [claudeNode],
+      quotaPct: 42.0,
+      quotaOverrides: {
+        thirdPartyWeeklyRemainingPct: 12.5,
+      },
+    });
+    const claude42 = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
+    );
+    assert.equal(claude42.crossFamilyFallbackSuggested, true);
+    assert.equal(claude42.recommendedSubagentModel, 'flash');
+    assert.equal(claude42.recommendedDisplayModel, 'Gemini Helium (High)');
+
+    // Priority 5 requires gemini5h >= 40% (at 35% -> Priority 6 'pro', warning still emitted)
+    writeSnapshot(stateDir, {
+      nowMs,
+      activeCid: CID_1,
+      nodes: [claudeNode],
+      quotaPct: 35.0,
+      quotaOverrides: {
+        thirdPartyWeeklyRemainingPct: 12.5,
+      },
+    });
+    const claude35 = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
+    );
+    assert.equal(claude35.crossFamilyFallbackSuggested, false);
+    assert.equal(claude35.recommendedSubagentModel, 'pro');
+    assert.ok(claude35.warnings.some((w) => w.includes('3p-weekly') && w.includes('12.5%')));
+
+    // Priority 5 via thirdParty5h < 20%
+    writeSnapshot(stateDir, {
+      nowMs,
+      activeCid: CID_1,
+      nodes: [claudeNode],
+      quotaPct: 80.0,
+      quotaOverrides: {
+        thirdParty5hRemainingPct: 18.0,
+        thirdPartyWeeklyRemainingPct: 50.0,
+      },
+    });
+    const claude3p5h = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
+    );
+    assert.equal(claude3p5h.crossFamilyFallbackSuggested, true);
+    assert.equal(claude3p5h.recommendedSubagentModel, 'flash');
+    assert.equal(claude3p5h.recommendedDisplayModel, 'Gemini Helium (High)');
+    assert.ok(claude3p5h.warnings.some((w) => w.includes('3p-5h') && w.includes('18.0%')));
+
+    // Non-Claude active model sees bottleneckBucket & warning without cross-family flag
+    writeSnapshot(stateDir, {
+      nowMs,
+      activeCid: CID_1,
+      nodes: [makeNode(CID_1)],
+      quotaPct: 86.0,
+      quotaOverrides: {
+        thirdPartyWeeklyRemainingPct: 12.5,
+      },
+    });
+    const geminiWithLow3p = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
+    );
+    assert.equal(geminiWithLow3p.bottleneckBucket?.bucketId, '3p-weekly');
+    assert.equal(geminiWithLow3p.crossFamilyFallbackSuggested, false);
+    assert.equal(geminiWithLow3p.recommendedSubagentModel, 'inherit');
+    assert.ok(geminiWithLow3p.warnings.some((w) => w.includes('3p-weekly') && w.includes('12.5%')));
+
+    // Deprecated active model (gemini-4-argon) appends sunset warning
+    const argonNode = makeNode(CID_1, {
+      servedModel: {
+        responseModel: 'gemini-4-argon',
+        displayName: 'Gemini 4 Argon (Medium)',
+        modelEnum: 'MODEL_PLACEHOLDER_M418',
+        family: 'gemini',
+        effortTier: 'medium',
+        tier: 'apex',
+      },
+    });
+    writeSnapshot(stateDir, {
+      nowMs,
+      activeCid: CID_1,
+      nodes: [argonNode],
+      quotaPct: 80.0,
+    });
+    const argonAdvice = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
+    );
+    assert.ok(
+      argonAdvice.warnings.some(
+        (w) =>
+          w.includes('DEPRECATED MODEL') &&
+          w.includes('gemini-4-argon') &&
+          w.includes('2026-12-15') &&
+          w.includes('gemini-4-carbon')
+      )
+    );
+    assert.notEqual(String(argonAdvice.recommendedSubagentModel), 'argon');
+
+    // Non-deprecated model emits zero deprecation warning
+    writeSnapshot(stateDir, { nowMs, activeCid: CID_1, nodes: [makeNode(CID_1)], quotaPct: 80.0 });
+    const carbonAdvice = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', {}, undefined, ctx)
+    );
+    assert.equal(
+      carbonAdvice.warnings.some((w) => w.includes('DEPRECATED MODEL')),
+      false
+    );
   });
 
   it('pulse_set_preference atomically persists valid updates and rejects invalid fields without corruption', async () => {

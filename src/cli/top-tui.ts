@@ -463,7 +463,7 @@ export function renderTopFrame(
     const bannerMsg =
       `⚡ SMART GOVERNANCE: ${view.smartGovernanceBanner.heavyConcurrentCount} Apex active @ ` +
       `${formatPct(view.smartGovernanceBanner.gemini5hRemainingPct, 1)} 5h — ` +
-      'consider Argon/Flash for exploration subagents';
+      'consider Helium/Flash for exploration subagents';
     chromeTop.push(
       paint(truncatePlain(bannerMsg, columns), `${ANSI.bold}${ANSI.yellow}`, noColor)
     );

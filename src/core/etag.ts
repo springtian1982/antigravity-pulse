@@ -1,5 +1,11 @@
 import { createHash } from 'node:crypto';
-import type { CascadeNodeView, HudSnapshotResponse, UnchangedEtagResponse } from '../types/telemetry';
+import type {
+  CascadeNodeView,
+  HudSnapshotResponse,
+  QuotaBucketView,
+  QuotaSummaryView,
+  UnchangedEtagResponse,
+} from '../types/telemetry';
 
 function canonicalize(value: unknown, seen = new WeakSet<object>()): unknown {
   if (value === null || value === undefined) {
@@ -71,6 +77,36 @@ function stripNodeVolatileFields(node: CascadeNodeView): Omit<CascadeNodeView, '
 
 export type HudSemanticInput = Omit<HudSnapshotResponse, 'etag' | 'generatedAt' | 'unchanged'>;
 
+export function stripBucketVolatileFields(
+  bucket: QuotaBucketView | null
+): Omit<QuotaBucketView, 'resetInSeconds'> | null {
+  if (!bucket) {
+    return null;
+  }
+  const { resetInSeconds: _ignored, ...rest } = bucket;
+  return rest;
+}
+
+export function stripQuotaVolatileFields(quota: QuotaSummaryView) {
+  const {
+    fetchedAt: _ignoredFetchedAt,
+    buckets,
+    gemini5h,
+    geminiWeekly,
+    thirdParty5h,
+    thirdPartyWeekly,
+    ...rest
+  } = quota;
+  return {
+    ...rest,
+    buckets: buckets.map((bucket) => stripBucketVolatileFields(bucket)),
+    gemini5h: stripBucketVolatileFields(gemini5h),
+    geminiWeekly: stripBucketVolatileFields(geminiWeekly),
+    thirdParty5h: stripBucketVolatileFields(thirdParty5h),
+    thirdPartyWeekly: stripBucketVolatileFields(thirdPartyWeekly),
+  };
+}
+
 export function stripVolatileHudFields(snapshot: HudSemanticInput) {
   return {
     hostConnected: snapshot.hostConnected,
@@ -80,7 +116,7 @@ export function stripVolatileHudFields(snapshot: HudSemanticInput) {
     activeNode: snapshot.activeNode ? stripNodeVolatileFields(snapshot.activeNode) : null,
     treeNodes: snapshot.treeNodes.map(stripNodeVolatileFields),
     smartGovernanceBanner: snapshot.smartGovernanceBanner,
-    quota: snapshot.quota,
+    quota: stripQuotaVolatileFields(snapshot.quota),
     config: snapshot.config,
     warnings: snapshot.warnings,
   };
