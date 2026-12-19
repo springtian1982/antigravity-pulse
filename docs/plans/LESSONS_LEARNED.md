@@ -397,3 +397,79 @@
   2. Style inactive relay slots with `--pulse-subtle-ink` (`var(--pulse-ink-subtle)`, measured `5.75:1` light / `5.70:1` dark WCAG AA) instead of low-contrast `--pulse-muted` tints; track `.pulse-node-kind` (`4.01:1` light) for Wave 3 polish.
   3. Grep repository terminology (`微章` vs `徽章`) before introducing new CJK UI copy.
 - **Verified By**: [`sidecars/pulse_cockpit/styles.css`](../../sidecars/pulse_cockpit/styles.css) lines 52, 162, 203, 1947, 1955, 2128; [`V2_WAVE_2_AUDIT.md`](./V2_WAVE_2_AUDIT.md) §6.2–§6.3 (`w2-vis-v3` `PASS`, `w2-vis-v2` WCAG matrix `5.47–7.75:1`).
+
+---
+
+## `L-034`: `mock.method` Fails on `esbuild` `import * as fs` Namespaces — Spy `require('node:fs')`
+
+- **Symptom**: Calling `mock.method(fs, 'readFileSync', ...)` against an `import * as fs from 'node:fs'` namespace in an `esbuild`-bundled `.cjs` test throws `TypeError [ERR_INVALID_ARG_VALUE]: Received undefined` or silently fails to intercept calls inside `src/core/billing-regime.ts`.
+- **Root Cause**: `esbuild` wraps ESM namespace imports in getter-only synthetic module objects (`__toESM(require('node:fs'))`) that are not writable/patchable via `node:test`'s `mock.method()`, whereas `require('node:fs')` returns the live CommonJS builtin object shared across the bundle.
+- **Actionable Prevention Rule**:
+  1. Spy CommonJS `require('node:fs')` directly in `node:test` runtime security guards (`mock.method(require('node:fs'), 'readFileSync', ...)`).
+  2. Always assert non-vacuity (`existsSyncSpy.mock.callCount() >= 1`, `statSyncSpy.mock.callCount() >= 1`) alongside zero forbidden reads (`readFileSync === 0`, `openSync === 0`, `createReadStream === 0`, `readFile === 0`) and sentinel absence.
+- **Verified By**: [`tests/contracts/readonly-guard.test.ts`](../../tests/contracts/readonly-guard.test.ts) lines 529–620; [`V2_WAVE_3_AUDIT.md`](./V2_WAVE_3_AUDIT.md) §4.
+
+---
+
+## `L-035`: Async `apiProviders` Ordering in `loadMcpTelemetry()`
+
+- **Symptom**: Calling `detectBillingRegime()` before `GetCascadeTrajectoryGeneratorMetadata` resolves in `loadMcpTelemetry()` misses `apiProvider` hints (e.g., direct Gemini API / BYOK / Vertex signals) and misclassifies the billing regime.
+- **Root Cause**: `GetCascadeTrajectoryGeneratorMetadata` runs asynchronously after the initial quota/trajectory fetch; evaluating `billingRegime` prior to awaiting metadata leaves `apiProviders` empty.
+- **Actionable Prevention Rule**:
+  1. Always compute or re-evaluate `detectBillingRegime()` **after** `GetCascadeTrajectoryGeneratorMetadata` resolves and `apiProviders` are collected inside `loadMcpTelemetry()`.
+- **Verified By**: [`src/mcp/server.ts`](../../src/mcp/server.ts) (`loadMcpTelemetry`); `tests/unit/mcp-tools.test.ts`.
+
+---
+
+## `L-036`: Scope 2048-LRU `appendUnseenFinopsLedgerEntries()` to `updatedMetaCids`
+
+- **Symptom**: Iterating all cached cascades into the 2048-key LRU dedup set on every Sidecar poll cycle causes older evicted `turnKey`s to be re-appended repeatedly to `$PULSE_STATE_DIR/finops-ledger.jsonl` during idle cycles, inflating totals and triggering unnecessary `1 MiB` rotations.
+- **Root Cause**: Once total historical turns exceed `2048`, scanning untouched cached cascades re-encounters keys evicted from the bounded LRU set.
+- **Actionable Prevention Rule**:
+  1. Pass `updatedMetaCids` (only cascades whose metadata actually refreshed on `stepCount` growth) into `appendUnseenFinopsLedgerEntries(nowMs, updatedMetaCids)`.
+  2. Never pass the entire cached cascade map on idle polls.
+- **Verified By**: [`src/sidecar/telemetry-engine.ts`](../../src/sidecar/telemetry-engine.ts) lines 448, 1107; `tests/unit/state-dir.test.ts`.
+
+---
+
+## `L-037`: Re-Pricing `FinOpsLedgerEntry` Effort Tier & Future-Timestamp Report Window Bounds
+
+- **Symptom**: (1) Re-pricing historical `finops-ledger.jsonl` entries under `--cache-policy 2027-01-12` vs `legacy` in `agy-pulse report` loses apex overthinking status because `FinOpsLedgerEntry` omits `tier`; (2) adding an upper `ts <= nowMs` cutoff drops valid `2027-01-12` boundary fixture entries tested before `2027-01-12`.
+- **Root Cause**: `FinOpsLedgerEntry` intentionally omits full model descriptor fields to keep lines compact, storing `isStrictApexOverthinking` directly instead of `tier`.
+- **Actionable Prevention Rule**:
+  1. When re-pricing ledger entries inside [`src/cli/report.ts`](../../src/cli/report.ts), derive `tier: entry.isStrictApexOverthinking ? 'apex' : 'workhorse'` (line 420) so strict apex overthinking classification stays lossless.
+  2. Filter report windows using the lower bound (`entryMs >= windowStartMs`) without imposing an upper `<= nowMs` cap that drops forward-dated `2027-01-12` boundary fixtures.
+- **Verified By**: [`src/cli/report.ts`](../../src/cli/report.ts) lines 420, 448, 530; `tests/unit/cli-report.test.ts`; [`V2_WAVE_3_AUDIT.md`](./V2_WAVE_3_AUDIT.md) §5.3.
+
+---
+
+## `L-038`: Explanatory Copy Tripping Negative Compliance Regexes & `<style>` Tag Scope
+
+- **Symptom**: (1) Honest explanatory UI copy such as `"无消费级 5h/Weekly"` or `"不折算为 0.0%"` triggers negative regex compliance tests scanning rendered text for forbidden `5h/Weekly` or `0.0%` strings; (2) full-HTML regex assertions in `embed-card.ts` tests match CSS selectors like `.fuel-cell[data-fuel-level="alert"]` inside `<style>`.
+- **Root Cause**: Negative substring assertions cannot distinguish prohibitory disclaimers from forbidden consumer countdowns, nor CSS selector names inside `<style>` from rendered body content.
+- **Actionable Prevention Rule**:
+  1. Phrase non-consumer billing copy cleanly without echoing forbidden tokens (e.g., avoid `5h/Weekly`, `/credits`, or `0.0%` inside explanatory disclaimers).
+  2. Slice out `<body>...</body>` (stripping `<style>`) before running negative content/compliance regex checks on self-contained HTML cards (`src/mcp/embed-card.ts`).
+- **Verified By**: [`src/mcp/embed-card.ts`](../../src/mcp/embed-card.ts); `tests/unit/mcp-embed-card.test.ts`; `tests/e2e/fleet-timeline.test.ts`.
+
+---
+
+## `L-039`: `data-root-cid` Fleet Query Scoping & `clearTimelineTimerAndAbort()` Loading Reset
+
+- **Symptom**: (1) Querying `[data-root-cid]` across the entire `/fleet` DOM hits `.pulse-fleet-tree-card` project nodes before `.pulse-burner-row` Top 5 items, masking reorder assertions; (2) aborting an in-flight Timeline fetch leaves `uiState.timelineLoading = true` stuck.
+- **Root Cause**: Both project tree cards and Top 5 burner rows share the `data-root-cid` attribute; meanwhile `clearTimelineTimerAndAbort()` cleared timers/controllers without resetting the loading flag.
+- **Actionable Prevention Rule**:
+  1. Always scope Top 5 burner reorder assertions inside `[data-testid="fleet-burner-list"]` (or `.pulse-burner-row`), never unscoped document-level `[data-root-cid]`.
+  2. Always reset `uiState.timelineLoading = false` inside `clearTimelineTimerAndAbort()` at [`src/ui/state.ts`](../../src/ui/state.ts) line 367.
+- **Verified By**: [`src/ui/state.ts`](../../src/ui/state.ts) lines 367, 753, 762, 842; `tests/e2e/fleet-timeline.test.ts`.
+
+---
+
+## `L-040`: Flex Shorthand Basis Axis Mismatch on Shared `.pulse-billing-clause-list`
+
+- **Symptom**: Reusing `.pulse-billing-clause-list { flex: 1 1 200px; }` inside column-oriented `.pulse-billing-status-card` stretched the clause chip list vertically to `200px`, creating a large empty gap on `360×820` BYOK/Teams views.
+- **Root Cause**: In CSS Flexbox, the `flex-basis` component of `flex: 1 1 200px` applies along the **main axis** — horizontal width inside a `row` container, but **vertical height** inside a `column` container.
+- **Actionable Prevention Rule**:
+  1. Default shared flex children to `flex: 0 0 auto; align-content: flex-start;` (`styles.css` line 2225).
+  2. Scope `flex: 1 1 200px;` strictly to row-oriented parents (`.pulse-billing-overview-banner .pulse-billing-clause-list`, line 2237).
+- **Verified By**: [`sidecars/pulse_cockpit/styles.css`](../../sidecars/pulse_cockpit/styles.css) lines 2198–2240; [`V2_WAVE_3_AUDIT.md`](./V2_WAVE_3_AUDIT.md) §7.1–§7.2 (`w3-vis-v3` `ulRect.h = 40.7`, `overflowOk: true`).

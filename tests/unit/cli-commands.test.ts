@@ -118,7 +118,7 @@ describe('cli router, config, doctor, and launchers', () => {
       stderr: verErr.stream,
     });
     assert.equal(verCode, 0);
-    assert.equal(CLI_VERSION, '0.2.0');
+    assert.equal(CLI_VERSION, '0.3.0');
     assert.equal(verOut.readText(), `antigravity-pulse v${CLI_VERSION}\n`);
     assert.equal(verErr.readText(), '');
 
@@ -133,6 +133,18 @@ describe('cli router, config, doctor, and launchers', () => {
     assert.match(helpOut.readText(), /Usage:/);
     assert.match(helpOut.readText(), /agy-pulse status/);
     assert.match(helpOut.readText(), /agy-pulse statusline/);
+    assert.match(helpOut.readText(), /agy-pulse report/);
+
+    const reportHelpOut = collectStream();
+    assert.equal(
+      await runCli(['node', 'agy-pulse', 'report', '--help'], {
+        stdout: reportHelpOut.stream,
+        stderr: collectStream().stream,
+      }),
+      0
+    );
+    assert.match(reportHelpOut.readText(), /Usage: agy-pulse report/);
+    assert.match(reportHelpOut.readText(), /--cache-policy <auto\|legacy\|2027-01-12>/);
 
     const statuslineHelpOut = collectStream();
     assert.equal(
@@ -247,6 +259,29 @@ describe('cli router, config, doctor, and launchers', () => {
     assert.equal(setBoolFalseOut.readText().trim(), 'stampOnOrchestratorHandoff=false');
     assert.equal(JSON.parse(readFileSync(expectedConfigPath, 'utf8')).stampOnOrchestratorHandoff, false);
 
+    // Boolean coercion for preview2027CachePricing (D-014)
+    const setPreviewTrueOut = collectStream();
+    assert.equal(
+      await runConfigCommand(
+        ['set', 'preview2027CachePricing', 'true', '--state-dir', dir],
+        { stdout: setPreviewTrueOut.stream, stderr: collectStream().stream }
+      ),
+      0
+    );
+    assert.equal(setPreviewTrueOut.readText().trim(), 'preview2027CachePricing=true');
+    assert.equal(JSON.parse(readFileSync(expectedConfigPath, 'utf8')).preview2027CachePricing, true);
+
+    const setPreviewFalseOut = collectStream();
+    assert.equal(
+      await runConfigCommand(
+        ['set', 'preview2027CachePricing', 'false', '--state-dir', dir],
+        { stdout: setPreviewFalseOut.stream, stderr: collectStream().stream }
+      ),
+      0
+    );
+    assert.equal(setPreviewFalseOut.readText().trim(), 'preview2027CachePricing=false');
+    assert.equal(JSON.parse(readFileSync(expectedConfigPath, 'utf8')).preview2027CachePricing, false);
+
     const snapshotBeforeInvalid = readFileSync(expectedConfigPath, 'utf8');
 
     // Reject unknown, prototype, readonly, non-numeric, non-boolean, invalid enum, out-of-range
@@ -256,6 +291,7 @@ describe('cli router, config, doctor, and launchers', () => {
       ['set', 'version', '9'],
       ['set', 'smartThresholds.contextWarnPct', 'not-a-number'],
       ['set', 'stampOnOrchestratorHandoff', 'maybe'],
+      ['set', 'preview2027CachePricing', 'maybe'],
       ['set', 'inlineStampMode', 'sometimes'],
       ['set', 'pollIntervalsMs.active', '10'],
       ['get', 'nonexistentKey'],

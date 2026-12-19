@@ -1,7 +1,7 @@
 /**
  * Frozen cross-module telemetry domain, state machine, snapshot, config, and budget contracts.
  * Canonical source: docs/plans/00_MASTER_IMPLEMENTATION_BLUEPRINT.md §3.1 &
- * docs/plans/01_V2_MASTER_UPGRADE_BLUEPRINT.md §3.1–§3.2 (D-012, D-013).
+ * docs/plans/01_V2_MASTER_UPGRADE_BLUEPRINT.md §3.1–§3.3 (D-012, D-013, D-014).
  * Any modification requires an approved [CONTRACT_CHANGE_REQUEST] in DECISION_LOG.md.
  */
 
@@ -93,6 +93,95 @@ export interface ModelConfigEntry {
   };
 }
 
+/** 5-state account billing regime identifier (D-014). */
+export type BillingRegimeId =
+  | 'consumer_metered'
+  | 'byok_gemini_api'
+  | 'workspace_shared_team'
+  | 'workspace_or_gcp_payg'
+  | 'count_metered_or_trial';
+
+/** Normalized account billing regime metadata & honesty guardrails (D-014). */
+export interface BillingRegimeView {
+  regime: BillingRegimeId;
+  label: string;                   // e.g. 'Gemini Teams Quota（共享配额）'
+  showConsumerCountdowns: boolean; // MUST be false for team/payg/byok/trial
+  showCreditsUpsell: boolean;      // MUST be false for workspace/payg/byok/trial
+  thirdPartyAvailable: boolean;    // false for byok_gemini_api
+  noQuotaFallbackWarning: boolean; // true for byok_gemini_api
+  reason: string;
+}
+
+/** Versioned per-model token pricing entry (USD / 1M tokens, D-014). */
+export interface ModelPricingEntry {
+  modelKey: string;
+  inputUsdPer1M: number;
+  outputUsdPer1M: number;          // includes thinkingOutputTokens
+  cacheReadMultiplier: number;     // 0.05 for Gemini 4 (95% discount); 0.10 for Claude
+  cacheWriteMultiplier: number;    // 1.0 pre-2027-01-12; 1.25 from 2027-01-12 UTC
+  minCacheTtlMs: number;           // 300_000 (5 min guaranteed TTL)
+  pricingEstimated?: boolean;      // true for 3P public list / fallback estimates
+}
+
+/** Prompt cache invalidation diagnostic classification (D-014). */
+export type CacheBustKind = 'none' | 'ttl_cold_rewrite' | 'prefix_mutation_bust';
+
+/** Per-turn shadow USD FinOps metrics (D-014). */
+export interface TurnFinOpsMetrics {
+  modelKey: string;
+  cachePolicyApplied: 'legacy' | '2027-01-12';
+  writeCostUsd: number;
+  readCostUsd: number;
+  outputCostUsd: number;
+  shadowCostUsd: number;
+  cacheSavedUsd: number;           // may be negative under 1.25x cold-write premium
+  interTurnGapMs: number | null;
+  cacheBustKind: CacheBustKind;
+  isStrictApexOverthinking: boolean; // tier==='apex' && thinkingRatioPct>=80 && responseOutputTokens<=500
+  estimatedHeliumSavingsUsd: number;
+  pricingEstimated: boolean;
+}
+
+/** Aggregated FinOps metrics for a rolling window or CLI report (D-014). */
+export interface FinOpsSummary {
+  windowLabel: string;
+  cachePolicy: 'auto' | 'legacy' | '2027-01-12';
+  totalShadowCostUsd: number;
+  totalCacheSavedUsd: number;
+  avgCacheHitPct: number;
+  ttlColdRewriteCount: number;
+  prefixMutationBustCount: number;
+  overthinkingTurnCount: number;
+  estimatedHeliumSavingsUsd: number;
+  plannerShadowCostUsd: number;
+  executorShadowCostUsd: number;
+  hasEstimatedPricing: boolean;
+}
+
+/** Metadata-only row persisted to $PULSE_STATE_DIR/finops-ledger.jsonl (zero prompt body, D-014). */
+export interface FinOpsLedgerEntry {
+  turnKey: string;                 // '<cascadeId>:<firstStepIndex>' dedup key
+  ts: string;
+  cascadeId: string;
+  projectKey: string;
+  projectName: string;
+  modelKey: string;
+  orchestratorRole: OrchestratorRole;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  thinkingOutputTokens: number;
+  responseOutputTokens: number;
+  interTurnGapMs: number | null;
+  cacheBustKind: CacheBustKind;
+  shadowCostUsd: number;
+  cacheSavedUsd: number;
+  isStrictApexOverthinking: boolean;
+  estimatedHeliumSavingsUsd: number;
+  cachePolicyApplied: 'legacy' | '2027-01-12';
+  pricingEstimated: boolean;
+}
+
 /** Single quota bucket from RetrieveUserQuotaSummary. */
 export interface QuotaBucketView {
   bucketId: string;
@@ -100,6 +189,7 @@ export interface QuotaBucketView {
   displayName: string;
   window: '5h' | 'weekly' | string;
   remainingFraction: number;
+  remainingAmount?: number | null;
   remainingPct: number;
   resetTime: string | null;
   resetInSeconds: number | null;
@@ -117,6 +207,7 @@ export interface QuotaSummaryView {
   thirdPartyWeekly: QuotaBucketView | null;
   treeNetDelta5hPct: number | null;
   burnRate5hPctPerMin: number | null;
+  billingRegime?: BillingRegimeView;
 }
 
 /** Unified node in a multi-agent cascade tree (Root, Subagent, Workflow, Swarm). */
@@ -204,6 +295,10 @@ export interface PulseUserConfig {
   timelineScope: 'conversation' | 'tree';
   /** Default false: suppress normal PLAN⇄EXEC relay noise in smart inline stamp mode (D-013). */
   stampOnOrchestratorHandoff: boolean;
+  /** Default false: opt-in simulation of 2027-01-12 1.25x cold cache-write pricing (D-014). */
+  preview2027CachePricing: boolean;
+  /** Optional per-model USD/1M token pricing overrides (D-014). */
+  pricingOverrides: Record<string, Partial<ModelPricingEntry>>;
   smartThresholds: {
     contextWarnPct: number;
     contextCriticalPct: number;
@@ -281,6 +376,7 @@ export interface TimelineTurnItem {
   transitionKind?: TurnTransitionKind;
   plannerModelLabel?: string | null;
   executorModelLabel?: string | null;
+  turnFinOps?: TurnFinOpsMetrics;
 }
 
 /** GET /api/timeline full payload (reverse-chronological turns). */
@@ -304,6 +400,8 @@ export interface FleetTreeSummary {
   modelMix: Record<string, number>;
   nodes: CascadeNodeView[];
   treeDeltaQuota5hPct: number | null;
+  shadowCostUsd?: number;
+  cacheSavedUsd?: number;
 }
 
 export interface FleetProjectGroup {
@@ -312,6 +410,8 @@ export interface FleetProjectGroup {
   workspaceUris: string[];
   runningCount: number;
   trees: FleetTreeSummary[];
+  shadowCostUsd?: number;
+  cacheSavedUsd?: number;
 }
 
 export interface QuotaBurnerEntry {
@@ -326,6 +426,8 @@ export interface QuotaBurnerEntry {
   totalTokens: number;
   lastActiveAt: string;
   isRunning: boolean;
+  shadowCostUsd?: number;
+  cacheSavedUsd?: number;
 }
 
 /** GET /api/fleet full payload. */
@@ -346,6 +448,8 @@ export interface FleetSnapshotResponse {
   };
   projects: FleetProjectGroup[];
   topQuotaBurners: QuotaBurnerEntry[];
+  topCostBurners?: QuotaBurnerEntry[];
+  finOpsSummary?: FinOpsSummary;
   quota: QuotaSummaryView;
 }
 
@@ -378,12 +482,12 @@ export interface QuotaBottleneckRef {
   resetInLabel: string;
 }
 
-/** Output contract for MCP tool `pulse_get_compute_budget` (v2, D-012). */
+/** Output contract for MCP tool `pulse_get_compute_budget` (v3, D-012/D-014). */
 export interface ComputeBudgetAdvice {
   generatedAt: string;
   conversationId: string | null;
-  /** Optional in Wave 1; narrowed to required BillingRegimeId in Wave 3 (D-014). */
-  billingRegime?: string;
+  /** Required 5-state billing regime identifier (D-014). */
+  billingRegime: BillingRegimeId;
   activeModel: {
     displayName: string;
     responseModel: string;

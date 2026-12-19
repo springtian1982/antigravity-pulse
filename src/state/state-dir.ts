@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type {
   CascadeNodeView,
+  FinOpsLedgerEntry,
   FleetSnapshotResponse,
   HookRingEvent,
   ModelConfigEntry,
@@ -21,17 +22,20 @@ import type {
 
 export const UUID_REGEX = /^[0-9a-f-]{36}$/i;
 export const RING_MAX_BYTES = 512 * 1024;
+export const FINOPS_LEDGER_MAX_BYTES = 1024 * 1024;
 let atomicTmpSeq = 0;
 
 export interface StateDirPaths {
   stateDir: string;
-  eventsRing: string;      // <stateDir>/events.ring.jsonl
-  eventsRingPrev: string;  // <stateDir>/events.ring.prev.jsonl
-  liveSnapshot: string;    // <stateDir>/live-snapshot.json
-  modelMap: string;        // <stateDir>/model-map.json
-  quotaCache: string;      // <stateDir>/quota-cache.json
-  configPath: string;      // <stateDir>/config.json
-  stampDedup: string;      // <stateDir>/stamp-dedup.json
+  eventsRing: string;       // <stateDir>/events.ring.jsonl
+  eventsRingPrev: string;   // <stateDir>/events.ring.prev.jsonl
+  finopsLedger: string;     // <stateDir>/finops-ledger.jsonl
+  finopsLedgerPrev: string; // <stateDir>/finops-ledger.prev.jsonl
+  liveSnapshot: string;     // <stateDir>/live-snapshot.json
+  modelMap: string;         // <stateDir>/model-map.json
+  quotaCache: string;       // <stateDir>/quota-cache.json
+  configPath: string;       // <stateDir>/config.json
+  stampDedup: string;       // <stateDir>/stamp-dedup.json
 }
 
 export interface LiveSnapshotFile {
@@ -121,6 +125,8 @@ export function getStatePaths(overrideDir?: string): StateDirPaths {
     stateDir,
     eventsRing: path.join(stateDir, 'events.ring.jsonl'),
     eventsRingPrev: path.join(stateDir, 'events.ring.prev.jsonl'),
+    finopsLedger: path.join(stateDir, 'finops-ledger.jsonl'),
+    finopsLedgerPrev: path.join(stateDir, 'finops-ledger.prev.jsonl'),
     liveSnapshot: path.join(stateDir, 'live-snapshot.json'),
     modelMap: path.join(stateDir, 'model-map.json'),
     quotaCache: path.join(stateDir, 'quota-cache.json'),
@@ -203,4 +209,77 @@ export function rotateRingIfNeeded(
     prevPath: paths.eventsRingPrev,
     sizeBytes,
   };
+}
+
+export function appendFinopsLedgerLine(entry: FinOpsLedgerEntry, overrideDir?: string): string {
+  ensureStateDir(overrideDir);
+  const { finopsLedger } = getStatePaths(overrideDir);
+  const line = `${JSON.stringify(entry)}\n`;
+  appendFileSync(finopsLedger, line, { encoding: 'utf8', mode: 0o600 });
+  tryChmod(finopsLedger, 0o600);
+  return finopsLedger;
+}
+
+export function rotateFinopsLedgerIfNeeded(
+  overrideDir?: string,
+  maxBytes = FINOPS_LEDGER_MAX_BYTES
+): { rotated: boolean; prevPath?: string; sizeBytes: number } {
+  const paths = getStatePaths(overrideDir);
+  if (!existsSync(paths.finopsLedger)) {
+    return { rotated: false, sizeBytes: 0 };
+  }
+  const sizeBytes = statSync(paths.finopsLedger).size;
+  if (sizeBytes <= maxBytes) {
+    return { rotated: false, sizeBytes };
+  }
+  renameSync(paths.finopsLedger, paths.finopsLedgerPrev);
+  return {
+    rotated: true,
+    prevPath: paths.finopsLedgerPrev,
+    sizeBytes,
+  };
+}
+
+function parseFinopsLedgerFile(filePath: string): FinOpsLedgerEntry[] {
+  if (!existsSync(filePath)) {
+    return [];
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, 'utf8');
+  } catch {
+    return [];
+  }
+  const out: FinOpsLedgerEntry[] = [];
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        typeof (parsed as FinOpsLedgerEntry).turnKey === 'string' &&
+        typeof (parsed as FinOpsLedgerEntry).ts === 'string' &&
+        typeof (parsed as FinOpsLedgerEntry).cascadeId === 'string' &&
+        typeof (parsed as FinOpsLedgerEntry).shadowCostUsd === 'number' &&
+        Number.isFinite((parsed as FinOpsLedgerEntry).shadowCostUsd)
+      ) {
+        out.push(parsed as FinOpsLedgerEntry);
+      }
+    } catch {
+      // Skip malformed or partial JSONL lines gracefully
+    }
+  }
+  return out;
+}
+
+export function readFinopsLedgerEntries(overrideDir?: string): FinOpsLedgerEntry[] {
+  const paths = getStatePaths(overrideDir);
+  const prevEntries = parseFinopsLedgerFile(paths.finopsLedgerPrev);
+  const currEntries = parseFinopsLedgerFile(paths.finopsLedger);
+  return [...prevEntries, ...currEntries];
 }

@@ -1,4 +1,5 @@
 import {
+  computeCacheHitPct,
   escapeHtml,
   formatDeltaQuotaPct,
   formatDurationCompact,
@@ -6,6 +7,8 @@ import {
   formatTokensCompact,
 } from '../core/formatters';
 import type {
+  BillingRegimeId,
+  BillingRegimeView,
   CascadeNodeView,
   FleetProjectGroup,
   FleetSnapshotResponse,
@@ -21,11 +24,13 @@ export interface FleetUiLocalState {
   activeWorkspaceUris: string[];
   statusMessage: string | null;
   isLoading: boolean;
+  burnerSortMode?: 'quota' | 'usd';
 }
 
 export interface FleetRenderBindings {
   onToggleTree(rootCascadeId: string): void;
   onJumpConversation(cid: string): void;
+  onSetBurnerSortMode?: (mode: 'quota' | 'usd') => void;
 }
 
 export interface FleetViewController {
@@ -43,8 +48,97 @@ export interface FleetViewController {
 const UUID_RE = /^[0-9a-f-]{36}$/i;
 const VALID_TIERS = new Set<ModelTier>(['apex', 'workhorse', 'fast', 'orchestrator', 'alert']);
 
+const BILLING_BADGE_LABELS: Record<BillingRegimeId, string> = {
+  consumer_metered: 'Consumer',
+  byok_gemini_api: 'BYOK',
+  workspace_shared_team: 'Teams',
+  workspace_or_gcp_payg: 'PAYG',
+  count_metered_or_trial: 'Trial',
+};
+
+const BILLING_NOTICE_TEXT: Record<Exclude<BillingRegimeId, 'consumer_metered'>, string> = {
+  byok_gemini_api:
+    '直接按 API Key 计费 · 不扣减计划配额 · 无自动回退至计划配额 · 第三方 Claude 不可用',
+  workspace_shared_team: 'Google Workspace 共享配额池（无滚动重置倒计时）',
+  workspace_or_gcp_payg: 'PAYG / Vertex 按 Token 实耗计费（估算 Shadow USD，非账单）',
+  count_metered_or_trial: '计数型/试用配额 — 按剩余次数独立追踪，不视作配额耗尽',
+};
+
 function sanitizeTier(tier: string | undefined): ModelTier {
   return tier && VALID_TIERS.has(tier as ModelTier) ? (tier as ModelTier) : 'workhorse';
+}
+
+function formatUsdPlain(value: number): string {
+  const safe = Number.isFinite(value) ? Math.abs(value) : 0;
+  return `$${safe.toFixed(2)}`;
+}
+
+function renderBillingBadgeHtml(regime: BillingRegimeId): string {
+  const shortLabel = BILLING_BADGE_LABELS[regime] ?? 'Plan';
+  return `<span class="pulse-billing-badge" data-regime="${escapeHtml(regime)}">${escapeHtml(shortLabel)}</span>`;
+}
+
+function shouldShowConsumerCountdowns(snapshot: FleetSnapshotResponse): boolean {
+  return snapshot.quota.billingRegime ? snapshot.quota.billingRegime.showConsumerCountdowns : true;
+}
+
+function computeFleetTotals(snapshot: FleetSnapshotResponse): {
+  totalTokens: number;
+  cacheHitPct: number;
+  totalShadowCostUsd: number;
+  hasShadowCost: boolean;
+} {
+  let inputTokens = 0;
+  let cacheReadTokens = 0;
+  let outputTokens = 0;
+  let projectShadowSum = 0;
+  let hasProjectShadow = false;
+
+  for (const project of snapshot.projects) {
+    if (typeof project.shadowCostUsd === 'number' && Number.isFinite(project.shadowCostUsd)) {
+      projectShadowSum += project.shadowCostUsd;
+      hasProjectShadow = true;
+    }
+    for (const tree of project.trees) {
+      for (const node of tree.nodes) {
+        inputTokens += Number.isFinite(node.tokens.inputTokens) ? node.tokens.inputTokens : 0;
+        cacheReadTokens += Number.isFinite(node.tokens.cacheReadTokens)
+          ? node.tokens.cacheReadTokens
+          : 0;
+        outputTokens += Number.isFinite(node.tokens.outputTokens) ? node.tokens.outputTokens : 0;
+      }
+    }
+  }
+
+  const summary = snapshot.finOpsSummary;
+  const totalShadowCostUsd =
+    summary && Number.isFinite(summary.totalShadowCostUsd)
+      ? summary.totalShadowCostUsd
+      : projectShadowSum;
+  const cacheHitPct =
+    summary && Number.isFinite(summary.avgCacheHitPct)
+      ? summary.avgCacheHitPct
+      : computeCacheHitPct(inputTokens, cacheReadTokens);
+
+  return {
+    totalTokens: inputTokens + cacheReadTokens + outputTokens,
+    cacheHitPct,
+    totalShadowCostUsd,
+    hasShadowCost: Boolean(summary) || hasProjectShadow,
+  };
+}
+
+function findFirstRemainingAmountLabel(snapshot: FleetSnapshotResponse): string {
+  for (const bucket of snapshot.quota.buckets) {
+    if (typeof bucket.remainingAmount === 'number' && Number.isFinite(bucket.remainingAmount)) {
+      return `${bucket.remainingAmount} remaining`;
+    }
+  }
+  const regimeLabel = snapshot.quota.billingRegime?.label?.trim();
+  if (regimeLabel && /remaining|unavailable/i.test(regimeLabel)) {
+    return regimeLabel;
+  }
+  return 'Quota info unavailable';
 }
 
 function mapPhaseToDotAttr(
@@ -129,6 +223,11 @@ function renderHeadlineHtml(snapshot: FleetSnapshotResponse): string {
     ? `🔥 活跃算力: ${runningRoots} 主会话 + ${runningSubagents} 子代理`
     : '💤 当前无运行中会话';
   const countPillTier: ModelTier = isBusy ? 'fast' : 'workhorse';
+  const billingRegime = snapshot.quota.billingRegime;
+  const billingBadgeHtml =
+    billingRegime && billingRegime.regime !== 'consumer_metered'
+      ? renderBillingBadgeHtml(billingRegime.regime)
+      : '';
 
   const histogramHtml =
     modelHistogram.length > 0
@@ -145,6 +244,7 @@ function renderHeadlineHtml(snapshot: FleetSnapshotResponse): string {
       <div class="pulse-fleet-headline-top">
         <div class="pulse-fleet-headline-left">
           <h1 class="pulse-fleet-h1">Pulse Fleet</h1>
+          ${billingBadgeHtml}
           <span class="pulse-phase-dot" data-phase="${isBusy ? 'streaming' : 'idle'}" aria-hidden="true"></span>
           <strong class="pulse-fleet-headline-text" data-testid="fleet-headline-summary">${escapeHtml(headlineText)}</strong>
         </div>
@@ -202,7 +302,8 @@ function renderTreeCardHtml(
   tree: FleetTreeSummary,
   isExpanded: boolean,
   nowMs: number,
-  snapshotReceivedAtMs: number
+  snapshotReceivedAtMs: number,
+  showConsumerCountdowns: boolean
 ): string {
   const isRunning = tree.activeNodeCount > 0;
   const rootTier = sanitizeTier(tree.nodes[0]?.servedModel.tier);
@@ -247,8 +348,15 @@ function renderTreeCardHtml(
           <span>${tree.activeNodeCount}/${tree.totalNodeCount} nodes</span>
           ${elapsedHtml}
           ${
-            tree.treeDeltaQuota5hPct !== null
+            showConsumerCountdowns && tree.treeDeltaQuota5hPct !== null
               ? `<span>Δ5h ${escapeHtml(formatDeltaQuotaPct(tree.treeDeltaQuota5hPct))}</span>`
+              : ''
+          }
+          ${
+            typeof tree.shadowCostUsd === 'number' &&
+            Number.isFinite(tree.shadowCostUsd) &&
+            tree.shadowCostUsd > 0
+              ? `<span>${escapeHtml(formatUsdPlain(tree.shadowCostUsd))}</span>`
               : ''
           }
         </div>
@@ -272,13 +380,20 @@ function renderProjectGroupHtml(
   project: FleetProjectGroup,
   uiState: FleetUiLocalState,
   nowMs: number,
-  snapshotReceivedAtMs: number
+  snapshotReceivedAtMs: number,
+  showConsumerCountdowns: boolean
 ): string {
   const displayProjectName = project.projectName?.trim() || 'Workspace Unavailable';
   const isActiveWs = isProjectActiveWorkspace(
     project.workspaceUris,
     uiState.activeWorkspaceUris
   );
+  const projectCostHtml =
+    typeof project.shadowCostUsd === 'number' &&
+    Number.isFinite(project.shadowCostUsd) &&
+    project.shadowCostUsd > 0
+      ? `<span class="pulse-pill pulse-cost-badge tabular-nums" data-slot="project-shadow-cost">${escapeHtml(formatUsdPlain(project.shadowCostUsd))}</span>`
+      : '';
   const treesHtml =
     project.trees.length > 0
       ? `<ul class="pulse-fleet-tree-list" role="list">${project.trees
@@ -287,7 +402,8 @@ function renderProjectGroupHtml(
               tree,
               uiState.expandedTreeIds.has(tree.rootCascadeId),
               nowMs,
-              snapshotReceivedAtMs
+              snapshotReceivedAtMs,
+              showConsumerCountdowns
             )
           )
           .join('')}</ul>`
@@ -304,14 +420,22 @@ function renderProjectGroupHtml(
               : ''
           }
         </div>
-        <span class="pulse-pill ${project.runningCount > 0 ? 'pulse-tier-workhorse' : ''} tabular-nums" ${project.runningCount > 0 ? 'data-tier="workhorse"' : ''}>${project.runningCount} running</span>
+        <div class="pulse-fleet-project-right">
+          ${projectCostHtml}
+          <span class="pulse-pill ${project.runningCount > 0 ? 'pulse-tier-workhorse' : ''} tabular-nums" ${project.runningCount > 0 ? 'data-tier="workhorse"' : ''}>${project.runningCount} running</span>
+        </div>
       </div>
       ${treesHtml}
     </article>
   `;
 }
 
-function renderBurnerRowHtml(entry: QuotaBurnerEntry): string {
+function renderBurnerRowHtml(
+  entry: QuotaBurnerEntry,
+  displayRank: number,
+  showConsumerCountdowns: boolean,
+  hasEstimatedPricing: boolean
+): string {
   const burnerTier = sanitizeTier(entry.dominantTier);
   const consumedPct = Math.max(
     0,
@@ -319,12 +443,17 @@ function renderBurnerRowHtml(entry: QuotaBurnerEntry): string {
   );
   const canJump = UUID_RE.test(entry.rootCascadeId);
   const projectLabel = entry.projectName?.trim() || 'Workspace Unavailable';
+  const quotaText = showConsumerCountdowns ? formatDeltaQuotaPct(consumedPct) : 'N/A';
+  const shadowCostHtml =
+    typeof entry.shadowCostUsd === 'number' && Number.isFinite(entry.shadowCostUsd)
+      ? `<span class="pulse-burner-cost">~${escapeHtml(formatUsdPlain(entry.shadowCostUsd))}${hasEstimatedPricing ? ' est.' : ''}</span>`
+      : '';
 
   return `
-    <li class="pulse-burner-row pulse-tier-${burnerTier}" data-tier="${burnerTier}" data-testid="fleet-burner-row" data-rank="${entry.rank}">
+    <li class="pulse-burner-row pulse-tier-${burnerTier}" data-tier="${burnerTier}" data-testid="fleet-burner-row" data-rank="${displayRank}" data-root-cid="${escapeHtml(entry.rootCascadeId)}">
       <div class="pulse-burner-top">
         <div class="pulse-burner-ident">
-          <span class="pulse-burner-rank tabular-nums">#${entry.rank}</span>
+          <span class="pulse-burner-rank tabular-nums">#${displayRank}</span>
           <span class="pulse-phase-dot" data-phase="${entry.isRunning ? 'streaming' : 'idle'}" aria-hidden="true"></span>
           <span class="pulse-burner-title" title="${escapeHtml(entry.title)}">${escapeHtml(entry.title || entry.rootCascadeId)}</span>
         </div>
@@ -337,7 +466,8 @@ function renderBurnerRowHtml(entry: QuotaBurnerEntry): string {
       <div class="pulse-burner-meta tabular-nums">
         <span class="pulse-node-kind"><span class="pulse-btn-label">${escapeHtml(projectLabel)}</span></span>
         <span class="pulse-pill pulse-tier-${burnerTier}" data-tier="${burnerTier}" title="${escapeHtml(entry.dominantModel)}"><span class="pulse-btn-label">${escapeHtml(entry.dominantModel)}</span></span>
-        <span class="pulse-burner-delta">${escapeHtml(formatDeltaQuotaPct(consumedPct))}</span>
+        <span class="pulse-burner-delta">${escapeHtml(quotaText)}</span>
+        ${shadowCostHtml}
         <span class="pulse-burner-tokens">${escapeHtml(formatTokensCompact(entry.totalTokens))} tok</span>
       </div>
     </li>
@@ -379,8 +509,95 @@ function renderFleetQuotaBucketHtml(label: string, bucket: QuotaBucketView | nul
   `;
 }
 
+function renderFleetBillingStatusCardHtml(
+  regime: BillingRegimeView,
+  snapshot: FleetSnapshotResponse
+): string {
+  const noticeText =
+    regime.regime !== 'consumer_metered' ? BILLING_NOTICE_TEXT[regime.regime] : regime.reason;
+  const totals = computeFleetTotals(snapshot);
+  const countBuckets = snapshot.quota.buckets.filter(
+    (b) => typeof b.remainingAmount === 'number' && Number.isFinite(b.remainingAmount)
+  );
+  const countRowsHtml =
+    regime.regime === 'count_metered_or_trial'
+      ? countBuckets.length > 0
+        ? countBuckets
+            .map(
+              (b) =>
+                `<div class="pulse-health-meta tabular-nums"><span>${escapeHtml(b.displayName || b.bucketId)}</span><span>${escapeHtml(`${b.remainingAmount} remaining`)}</span></div>`
+            )
+            .join('')
+        : `<div class="pulse-health-meta tabular-nums"><span>配额状态</span><span>Quota info unavailable</span></div>`
+      : '';
+
+  return `
+    <div class="pulse-quota-card pulse-billing-status-card" data-testid="billing-notice-banner" data-regime="${escapeHtml(regime.regime)}">
+      <div class="pulse-billing-status-head">
+        ${renderBillingBadgeHtml(regime.regime)}
+        <strong>${escapeHtml(regime.label)}</strong>
+      </div>
+      <p class="pulse-billing-status-note">${escapeHtml(noticeText)}</p>
+      ${countRowsHtml}
+      <div class="pulse-health-meta tabular-nums">
+        <span>集群 Token 总量</span>
+        <span>${escapeHtml(formatTokensCompact(totals.totalTokens))} tok</span>
+      </div>
+      ${
+        totals.hasShadowCost
+          ? `<div class="pulse-health-meta tabular-nums">
+              <span>Shadow USD 估算</span>
+              <span>${escapeHtml(formatUsdPlain(totals.totalShadowCostUsd))}${snapshot.finOpsSummary?.hasEstimatedPricing ? ' est.' : ''}</span>
+            </div>`
+          : ''
+      }
+    </div>
+  `;
+}
+
 function renderFleetFuelFooterHtml(snapshot: FleetSnapshotResponse): string {
   const q = snapshot.quota;
+  const billingRegime = q.billingRegime;
+
+  if (billingRegime && !billingRegime.showConsumerCountdowns) {
+    const totals = computeFleetTotals(snapshot);
+    const badgeHtml = renderBillingBadgeHtml(billingRegime.regime);
+    const is2027Active = snapshot.finOpsSummary?.cachePolicy === '2027-01-12';
+    let line1Html = '';
+    let line2Html = '';
+
+    switch (billingRegime.regime) {
+      case 'byok_gemini_api':
+        line1Html = `${badgeHtml}<span>API Key · 总计 ${escapeHtml(formatUsdPlain(totals.totalShadowCostUsd))}</span>`;
+        line2Html = `<span>Cache ${escapeHtml(formatPct(totals.cacheHitPct, 1))}</span><span>· ⚠ 无计划回退</span>`;
+        break;
+      case 'workspace_shared_team':
+        line1Html = `${badgeHtml}<span>Gemini Teams Quota（共享配额）</span>`;
+        line2Html = `<span>总计 ${escapeHtml(formatUsdPlain(totals.totalShadowCostUsd))} / ${escapeHtml(formatTokensCompact(totals.totalTokens))} tok</span>`;
+        break;
+      case 'workspace_or_gcp_payg':
+        line1Html = `${badgeHtml}<span>按量计费 · 预估 ${escapeHtml(formatUsdPlain(totals.totalShadowCostUsd))}</span>`;
+        line2Html = `<span>Cache ${escapeHtml(formatPct(totals.cacheHitPct, 1))}${is2027Active ? ' · 2027 1.25x' : ''} · Projects: ${snapshot.projects.length}</span>`;
+        break;
+      case 'count_metered_or_trial':
+      default: {
+        const trialLabel = findFirstRemainingAmountLabel(snapshot);
+        line1Html = `${badgeHtml}<span>${escapeHtml(trialLabel)}</span>`;
+        line2Html = `<span>按 Token 追踪 · ${escapeHtml(formatTokensCompact(totals.totalTokens))} tok</span>`;
+        break;
+      }
+    }
+
+    return `
+      <footer class="pulse-fuel-bar" data-testid="fleet-fuel-bar" data-regime="${escapeHtml(billingRegime.regime)}">
+        <div class="pulse-fuel-lines tabular-nums">
+          <div class="pulse-fuel-line">${line1Html}</div>
+          <div class="pulse-fuel-line">${line2Html}</div>
+        </div>
+      </footer>
+    `;
+  }
+
   const g5Text = q.gemini5h
     ? `${formatPct(q.gemini5h.remainingPct, 1)} (${q.gemini5h.resetInLabel})`
     : '—';
@@ -441,6 +658,13 @@ export function createFleetView(
       if (cid) {
         bindings.onJumpConversation(cid);
       }
+      return;
+    }
+    if (action === 'set-fleet-burner-sort') {
+      const sort = actionEl.getAttribute('data-sort');
+      if (sort === 'quota' || sort === 'usd') {
+        bindings.onSetBurnerSortMode?.(sort);
+      }
     }
   };
 
@@ -461,7 +685,16 @@ export function createFleetView(
 
       const prevScrollTop = scrollEl.scrollTop ?? 0;
       const nowMs = Date.now();
-      const topBurners = snapshot.topQuotaBurners.slice(0, 5);
+      const billingRegime = snapshot.quota.billingRegime;
+      const showConsumerCountdowns = shouldShowConsumerCountdowns(snapshot);
+      const effectiveBurnerSort: 'quota' | 'usd' =
+        uiState.burnerSortMode ?? (showConsumerCountdowns ? 'quota' : 'usd');
+      const hasEstimatedPricing = Boolean(snapshot.finOpsSummary?.hasEstimatedPricing);
+      const burnerSource =
+        effectiveBurnerSort === 'usd'
+          ? (snapshot.topCostBurners ?? snapshot.topQuotaBurners)
+          : snapshot.topQuotaBurners;
+      const topBurners = burnerSource.slice(0, 5);
 
       const statusToastHtml = uiState.statusMessage
         ? `<p class="pulse-empty-note" role="status">${escapeHtml(uiState.statusMessage)}</p>`
@@ -470,16 +703,44 @@ export function createFleetView(
       const projectsHtml =
         snapshot.projects.length > 0
           ? snapshot.projects
-              .map((proj) => renderProjectGroupHtml(proj, uiState, nowMs, snapshotReceivedAtMs))
+              .map((proj) =>
+                renderProjectGroupHtml(
+                  proj,
+                  uiState,
+                  nowMs,
+                  snapshotReceivedAtMs,
+                  showConsumerCountdowns
+                )
+              )
               .join('')
           : '<div class="pulse-quota-card" data-testid="fleet-empty"><p class="pulse-empty-note">当前暂无活跃或近期 Cascade 会话树。</p></div>';
 
+      const burnersEmptyText = showConsumerCountdowns
+        ? '5 小时窗口内暂无显著配额消耗记录'
+        : '当前窗口暂无显著消耗记录';
       const burnersHtml =
         topBurners.length > 0
           ? `<ol class="pulse-burner-list" data-testid="fleet-burner-list">${topBurners
-              .map((entry) => renderBurnerRowHtml(entry))
-              .join('')}</ol>`
-          : '<div class="pulse-quota-card" data-testid="fleet-burners-empty"><p class="pulse-empty-note">5 小时窗口内暂无显著配额消耗记录</p></div>';
+              .map((entry, idx) =>
+                renderBurnerRowHtml(entry, idx + 1, showConsumerCountdowns, hasEstimatedPricing)
+              )
+              .join('')}</ol>${
+              hasEstimatedPricing
+                ? '<p class="pulse-empty-note pulse-finops-footnote">* Claude / 3P 按公开列表价估算，非实际账单</p>'
+                : ''
+            }`
+          : `<div class="pulse-quota-card" data-testid="fleet-burners-empty"><p class="pulse-empty-note">${escapeHtml(burnersEmptyText)}</p></div>`;
+
+      const globalQuotaBodyHtml = showConsumerCountdowns
+        ? `
+          <div class="pulse-fleet-quota-grid">
+            ${renderFleetQuotaBucketHtml('Gemini 5h', snapshot.quota.gemini5h)}
+            ${renderFleetQuotaBucketHtml('Gemini Weekly', snapshot.quota.geminiWeekly)}
+            ${renderFleetQuotaBucketHtml('Claude / 3P 5h', snapshot.quota.thirdParty5h)}
+            ${renderFleetQuotaBucketHtml('Claude / 3P Weekly', snapshot.quota.thirdPartyWeekly)}
+          </div>
+        `
+        : renderFleetBillingStatusCardHtml(billingRegime!, snapshot);
 
       gridEl.innerHTML = `
         ${renderHeadlineHtml(snapshot)}
@@ -492,9 +753,12 @@ export function createFleetView(
         </section>
         <div class="pulse-fleet-col-sidebar">
           <section class="pulse-fleet-burners" data-testid="fleet-burners">
-            <div class="pulse-section-head">
-              <h2 class="pulse-section-title">Top 5 Quota Burners</h2>
-              <span class="pulse-empty-note">5h Window</span>
+            <div class="pulse-section-head pulse-fleet-burners-head">
+              <h2 class="pulse-section-title">Top 5 Burners</h2>
+              <div class="pulse-fleet-sort-group" role="group" aria-label="Burner sort mode" data-testid="fleet-burners-sort">
+                <button type="button" class="pulse-btn-compact" data-action="set-fleet-burner-sort" data-sort="quota" aria-pressed="${effectiveBurnerSort === 'quota' ? 'true' : 'false'}"><span class="pulse-btn-label">ΔQuota%</span></button>
+                <button type="button" class="pulse-btn-compact" data-action="set-fleet-burner-sort" data-sort="usd" aria-pressed="${effectiveBurnerSort === 'usd' ? 'true' : 'false'}"><span class="pulse-btn-label">Shadow USD</span></button>
+              </div>
             </div>
             ${burnersHtml}
           </section>
@@ -502,12 +766,7 @@ export function createFleetView(
             <div class="pulse-section-head">
               <h2 class="pulse-section-title">Global Quota</h2>
             </div>
-            <div class="pulse-fleet-quota-grid">
-              ${renderFleetQuotaBucketHtml('Gemini 5h', snapshot.quota.gemini5h)}
-              ${renderFleetQuotaBucketHtml('Gemini Weekly', snapshot.quota.geminiWeekly)}
-              ${renderFleetQuotaBucketHtml('Claude / 3P 5h', snapshot.quota.thirdParty5h)}
-              ${renderFleetQuotaBucketHtml('Claude / 3P Weekly', snapshot.quota.thirdPartyWeekly)}
-            </div>
+            ${globalQuotaBodyHtml}
           </section>
         </div>
       `;

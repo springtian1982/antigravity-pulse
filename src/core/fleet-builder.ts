@@ -1,14 +1,31 @@
 import type { CascadeQuotaBaseline } from '../state/state-dir';
-import type { TrajectorySummaryRaw, TrajectoryWorkspaceRaw } from '../types/rpc';
+import type {
+  GeneratorMetadataEntryRaw,
+  TrajectorySummaryRaw,
+  TrajectoryWorkspaceRaw,
+} from '../types/rpc';
 import type {
   CascadeNodeView,
+  FinOpsLedgerEntry,
   FleetProjectGroup,
   FleetSnapshotResponse,
   FleetTreeSummary,
+  ModelPricingEntry,
   ModelTier,
   QuotaBurnerEntry,
   QuotaSummaryView,
 } from '../types/telemetry';
+import { aggregateFinOpsSummary, computeTurnFinOpsMetrics } from './finops-calculator';
+import { parseDurationMs, toIntToken } from './formatters';
+import {
+  buildModelCatalog,
+  type ModelCatalog,
+  reconcileRequestedVsServed,
+} from './model-catalog';
+import {
+  detectOrchestratorSessionTurns,
+  type TurnBoundarySignalInput,
+} from './orchestrator-detector';
 import { extractWorkspaceBasename } from './topology-builder';
 
 export const ROLLING_5H_WINDOW_MS = 5 * 60 * 60 * 1000;
@@ -24,6 +41,11 @@ export interface BuildFleetInput {
   cascadeBaselines: Record<string, CascadeQuotaBaseline>;
   recentIdleWindowMs?: number;
   maxIdleTreesPerProject?: number;
+  generatorMetadataByCascade?: Record<string, GeneratorMetadataEntryRaw[]>;
+  modelCatalog?: ModelCatalog;
+  preview2027CachePricing?: boolean;
+  pricingOverrides?: Record<string, Partial<ModelPricingEntry>>;
+  cachePolicy?: 'auto' | 'legacy' | '2027-01-12';
 }
 
 const TIER_WEIGHT: Record<ModelTier, number> = {
@@ -40,6 +62,7 @@ const EFFORT_SHORT_MAP: Record<string, string> = {
   medium: '(M)',
   med: '(M)',
   low: '(L)',
+  minimal: '(Min)',
 };
 
 function compareStringAsc(a: string, b: string): number {
@@ -89,7 +112,7 @@ export function compactModelLabel(servedModel: CascadeNodeView['servedModel']): 
   }
 
   let effortSuffix = '';
-  const effortMatch = /\s*\((xhigh|high|medium|med|low)\)\s*$/i.exec(label);
+  const effortMatch = /\s*\((xhigh|high|medium|med|low|minimal)\)\s*$/i.exec(label);
   if (effortMatch?.[1]) {
     effortSuffix = EFFORT_SHORT_MAP[effortMatch[1].toLowerCase()] ?? '';
     label = label.slice(0, effortMatch.index).trim();
@@ -98,7 +121,10 @@ export function compactModelLabel(servedModel: CascadeNodeView['servedModel']): 
   label = label
     .replace(/^(?:Gemini|Claude)\s+(?:\d+(?:\.\d+)*\s+)?/i, '')
     .replace(/^OpenAI\s+/i, '')
-    .replace(/^(Opus|Sonnet|Haiku|Carbon|Argon|Hydrogen|Flash(?:\s+Lite)?)\s+\d+(?:\.\d+)*$/i, '$1')
+    .replace(
+      /^(Opus|Sonnet|Haiku|Carbon|Neon|Helium|Argon|Hydrogen|Flash(?:\s+Lite)?)\s+\d+(?:\.\d+)*$/i,
+      '$1'
+    )
     .trim();
 
   if (!label) {
@@ -270,6 +296,176 @@ interface InternalTreeRecord {
   totalTokens: number;
   dominantModel: string;
   dominantTier: ModelTier;
+  shadowCostUsd: number;
+  cacheSavedUsd: number;
+  finOpsEntries: Array<
+    Pick<
+      FinOpsLedgerEntry,
+      | 'inputTokens'
+      | 'cacheReadTokens'
+      | 'cacheBustKind'
+      | 'shadowCostUsd'
+      | 'cacheSavedUsd'
+      | 'isStrictApexOverthinking'
+      | 'estimatedHeliumSavingsUsd'
+      | 'orchestratorRole'
+      | 'pricingEstimated'
+    >
+  >;
+}
+
+type FinOpsEntryLike = InternalTreeRecord['finOpsEntries'][number];
+
+function computeCascadeFinOpsEntries(
+  cascadeId: string,
+  node: CascadeNodeView | undefined,
+  entries: GeneratorMetadataEntryRaw[],
+  modelCatalog: ModelCatalog,
+  policyMode: 'auto' | 'legacy' | '2027-01-12',
+  preview2027CachePricing: boolean | undefined,
+  pricingOverrides: Record<string, Partial<ModelPricingEntry>> | undefined
+): {
+  items: FinOpsEntryLike[];
+  shadowCostUsd: number;
+  cacheSavedUsd: number;
+} {
+  const ordered = entries
+    .map((entry, entryIndex) => ({ entry, entryIndex }))
+    .filter((x) => Boolean(x.entry?.chatModel))
+    .sort((a, b) => {
+      const ac = a.entry.chatModel!;
+      const bc = b.entry.chatModel!;
+      const am =
+        Date.parse(ac.chatStartMetadata?.createdAt ?? ac.createdAt ?? ac.timestamp ?? '') || 0;
+      const bm =
+        Date.parse(bc.chatStartMetadata?.createdAt ?? bc.createdAt ?? bc.timestamp ?? '') || 0;
+      if (am !== bm) return am - bm;
+      const af =
+        Array.isArray(a.entry.stepIndices) && typeof a.entry.stepIndices[0] === 'number'
+          ? Math.trunc(a.entry.stepIndices[0])
+          : Number.MAX_SAFE_INTEGER;
+      const bf =
+        Array.isArray(b.entry.stepIndices) && typeof b.entry.stepIndices[0] === 'number'
+          ? Math.trunc(b.entry.stepIndices[0])
+          : Number.MAX_SAFE_INTEGER;
+      if (af !== bf) return af - bf;
+      return a.entryIndex - b.entryIndex;
+    });
+
+  if (ordered.length === 0) {
+    return { items: [], shadowCostUsd: 0, cacheSavedUsd: 0 };
+  }
+
+  const parsedRecords = ordered.map(({ entry }) => {
+    const cm = entry.chatModel!;
+    const reqRaw =
+      cm.customMetadata?.model_enum?.trim() ||
+      (node?.requestedModel?.raw && node.requestedModel.raw !== 'unknown'
+        ? node.requestedModel.raw
+        : null);
+    const routing = reconcileRequestedVsServed({
+      catalog: modelCatalog,
+      requestedModelRaw: reqRaw,
+      requestedSource: node?.requestedModel?.source,
+      latestGenMeta: entry,
+    });
+    const usage = cm.usage;
+    const inputTokens = toIntToken(usage?.inputTokens);
+    const cacheReadTokens = toIntToken(usage?.cacheReadTokens);
+    const outputTokens = toIntToken(usage?.outputTokens);
+    const thinkingOutputTokens = toIntToken(usage?.thinkingOutputTokens);
+    const responseOutputTokens =
+      toIntToken(usage?.responseOutputTokens) ||
+      Math.max(0, outputTokens - thinkingOutputTokens);
+    const thinkingRatioPct =
+      outputTokens > 0 ? Math.min(100, (thinkingOutputTokens / outputTokens) * 100) : 0;
+    const rawTs = cm.chatStartMetadata?.createdAt ?? cm.createdAt ?? cm.timestamp ?? null;
+    const parsedMs = rawTs ? Date.parse(rawTs) : Number.NaN;
+    const tsMs = Number.isFinite(parsedMs) ? parsedMs : null;
+    const stepIndices = Array.isArray(entry.stepIndices)
+      ? entry.stepIndices
+          .filter((idx): idx is number => typeof idx === 'number' && Number.isFinite(idx))
+          .map((idx) => Math.trunc(idx))
+      : [];
+    const totalMs = parseDurationMs(cm.timeToFirstToken) + parseDurationMs(cm.streamingDuration);
+    return {
+      reqRaw,
+      routing,
+      inputTokens,
+      cacheReadTokens,
+      outputTokens,
+      thinkingOutputTokens,
+      responseOutputTokens,
+      thinkingRatioPct,
+      tsMs,
+      stepIndices,
+      totalMs,
+    };
+  });
+
+  const signals: TurnBoundarySignalInput[] = parsedRecords.map((rec) => ({
+    cascadeId,
+    requestedRaw: rec.reqRaw,
+    requestedDisplayName: rec.routing.requestedModel.displayName,
+    servedDisplayName: rec.routing.servedModel.displayName,
+    responseModel: rec.routing.servedModel.responseModel,
+    tier: rec.routing.servedModel.tier,
+    effortTier: rec.routing.servedModel.effortTier,
+    retryCount: rec.routing.retryCount,
+    routingStatus: rec.routing.routingStatus,
+    stepIndices: rec.stepIndices,
+    totalMs: rec.totalMs,
+    totalTokens: rec.inputTokens + rec.cacheReadTokens + rec.outputTokens,
+  }));
+  const detected = detectOrchestratorSessionTurns(signals);
+
+  const items: FinOpsEntryLike[] = [];
+  let prevTsMs: number | null = null;
+  let prevCacheRead: number | null = null;
+  let shadowCostUsd = 0;
+  let cacheSavedUsd = 0;
+
+  for (let i = 0; i < parsedRecords.length; i += 1) {
+    const rec = parsedRecords[i];
+    const metrics = computeTurnFinOpsMetrics({
+      responseModel: rec.routing.servedModel.responseModel,
+      modelDisplayName: rec.routing.servedModel.displayName,
+      tier: rec.routing.servedModel.tier,
+      inputTokens: rec.inputTokens,
+      cacheReadTokens: rec.cacheReadTokens,
+      outputTokens: rec.outputTokens,
+      thinkingOutputTokens: rec.thinkingOutputTokens,
+      responseOutputTokens: rec.responseOutputTokens,
+      thinkingRatioPct: rec.thinkingRatioPct,
+      tsMs: rec.tsMs,
+      prevTurnTsMs: prevTsMs,
+      prevTurnCacheReadTokens: prevCacheRead,
+      policyMode,
+      preview2027CachePricing,
+      pricingOverrides,
+    });
+    prevTsMs = rec.tsMs;
+    prevCacheRead = rec.cacheReadTokens;
+    shadowCostUsd += metrics.shadowCostUsd;
+    cacheSavedUsd += metrics.cacheSavedUsd;
+    items.push({
+      inputTokens: rec.inputTokens,
+      cacheReadTokens: rec.cacheReadTokens,
+      cacheBustKind: metrics.cacheBustKind,
+      shadowCostUsd: metrics.shadowCostUsd,
+      cacheSavedUsd: metrics.cacheSavedUsd,
+      isStrictApexOverthinking: metrics.isStrictApexOverthinking,
+      estimatedHeliumSavingsUsd: metrics.estimatedHeliumSavingsUsd,
+      orchestratorRole: detected.perTurn[i]?.meta.orchestratorRole ?? 'standalone',
+      pricingEstimated: metrics.pricingEstimated,
+    });
+  }
+
+  return {
+    items,
+    shadowCostUsd: round8(shadowCostUsd),
+    cacheSavedUsd: round8(cacheSavedUsd),
+  };
 }
 
 export function buildFleetSnapshot(
@@ -280,6 +476,10 @@ export function buildFleetSnapshot(
   const recentIdleWindowMs = input.recentIdleWindowMs ?? ROLLING_5H_WINDOW_MS;
   const maxIdleTreesPerProject = input.maxIdleTreesPerProject ?? 5;
   const allNodes = Object.values(input.nodesByCascadeId);
+  const hasFinOpsSource = input.generatorMetadataByCascade !== undefined;
+  const effectivePolicyMode: 'auto' | 'legacy' | '2027-01-12' =
+    input.cachePolicy ?? (input.preview2027CachePricing ? '2027-01-12' : 'auto');
+  const effectiveCatalog = input.modelCatalog ?? buildModelCatalog(null);
 
   if (allNodes.length === 0) {
     return {
@@ -293,6 +493,12 @@ export function buildFleetSnapshot(
       },
       projects: [],
       topQuotaBurners: [],
+      ...(hasFinOpsSource
+        ? {
+            topCostBurners: [],
+            finOpsSummary: aggregateFinOpsSummary([], '5h Window', effectivePolicyMode),
+          }
+        : {}),
       quota: input.quota,
     };
   }
@@ -427,6 +633,32 @@ export function buildFleetSnapshot(
       input.trajectories
     );
 
+    let treeShadowCostUsd = 0;
+    let treeCacheSavedUsd = 0;
+    const treeFinOpsEntries: FinOpsEntryLike[] = [];
+    if (hasFinOpsSource && input.generatorMetadataByCascade) {
+      for (const node of rawTreeNodes) {
+        const genEntries = input.generatorMetadataByCascade[node.cascadeId];
+        if (!Array.isArray(genEntries) || genEntries.length === 0) {
+          continue;
+        }
+        const computed = computeCascadeFinOpsEntries(
+          node.cascadeId,
+          node,
+          genEntries,
+          effectiveCatalog,
+          effectivePolicyMode,
+          input.preview2027CachePricing,
+          input.pricingOverrides
+        );
+        treeShadowCostUsd += computed.shadowCostUsd;
+        treeCacheSavedUsd += computed.cacheSavedUsd;
+        treeFinOpsEntries.push(...computed.items);
+      }
+      treeShadowCostUsd = round8(treeShadowCostUsd);
+      treeCacheSavedUsd = round8(treeCacheSavedUsd);
+    }
+
     treeRecords.push({
       summary: {
         rootCascadeId,
@@ -438,6 +670,12 @@ export function buildFleetSnapshot(
         modelMix,
         nodes: sortedNodes,
         treeDeltaQuota5hPct,
+        ...(hasFinOpsSource
+          ? {
+              shadowCostUsd: treeShadowCostUsd,
+              cacheSavedUsd: treeCacheSavedUsd,
+            }
+          : {}),
       },
       projectIdentity,
       maxLastModifiedMs,
@@ -446,6 +684,9 @@ export function buildFleetSnapshot(
       totalTokens,
       dominantModel: compactModelLabel(dominantNode.servedModel),
       dominantTier: dominantNode.servedModel.tier,
+      shadowCostUsd: treeShadowCostUsd,
+      cacheSavedUsd: treeCacheSavedUsd,
+      finOpsEntries: treeFinOpsEntries,
     });
   }
 
@@ -536,6 +777,12 @@ export function buildFleetSnapshot(
       (sum, t) => sum + t.summary.activeNodeCount,
       0
     );
+    const projectShadowCostUsd = round8(
+      combinedTrees.reduce((sum, t) => sum + t.shadowCostUsd, 0)
+    );
+    const projectCacheSavedUsd = round8(
+      combinedTrees.reduce((sum, t) => sum + t.cacheSavedUsd, 0)
+    );
     projectsWithMeta.push({
       group: {
         projectKey: bucket.projectKey,
@@ -543,6 +790,12 @@ export function buildFleetSnapshot(
         workspaceUris: Array.from(bucket.workspaceUris),
         runningCount,
         trees: combinedTrees.map((t) => t.summary),
+        ...(hasFinOpsSource
+          ? {
+              shadowCostUsd: projectShadowCostUsd,
+              cacheSavedUsd: projectCacheSavedUsd,
+            }
+          : {}),
       },
       maxLastModifiedMs: bucket.maxLastModifiedMs,
     });
@@ -606,7 +859,55 @@ export function buildFleetSnapshot(
       totalTokens: rec.totalTokens,
       lastActiveAt: rec.maxLastModifiedIso,
       isRunning: rec.summary.activeNodeCount > 0,
+      ...(hasFinOpsSource
+        ? {
+            shadowCostUsd: rec.shadowCostUsd,
+            cacheSavedUsd: rec.cacheSavedUsd,
+          }
+        : {}),
     }));
+
+  let topCostBurners: QuotaBurnerEntry[] | undefined;
+  let finOpsSummary: FleetSnapshotResponse['finOpsSummary'];
+  if (hasFinOpsSource) {
+    const windowEntries: FinOpsEntryLike[] = [];
+    for (const rec of treeRecords) {
+      const in5hWindow =
+        rec.summary.activeNodeCount > 0 || rec.maxLastModifiedMs >= rollingCutoffMs;
+      if (in5hWindow) {
+        windowEntries.push(...rec.finOpsEntries);
+      }
+    }
+    finOpsSummary = aggregateFinOpsSummary(windowEntries, '5h Window', effectivePolicyMode);
+
+    const costCandidates = [...burnerCandidates].sort((a, b) => {
+      if (b.shadowCostUsd !== a.shadowCostUsd) {
+        return b.shadowCostUsd - a.shadowCostUsd;
+      }
+      if (b.totalTokens !== a.totalTokens) {
+        return b.totalTokens - a.totalTokens;
+      }
+      if (b.maxLastModifiedMs !== a.maxLastModifiedMs) {
+        return b.maxLastModifiedMs - a.maxLastModifiedMs;
+      }
+      return compareStringAsc(a.summary.rootCascadeId, b.summary.rootCascadeId);
+    });
+    topCostBurners = costCandidates.slice(0, 5).map((rec, idx) => ({
+      rank: idx + 1,
+      rootCascadeId: rec.summary.rootCascadeId,
+      title: rec.summary.rootTitle,
+      projectName: rec.projectIdentity.projectName,
+      dominantModel: rec.dominantModel,
+      dominantTier: rec.dominantTier,
+      consumed5hPct: rec.positiveConsumed5hPct,
+      delta5hPct: rec.positiveConsumed5hPct,
+      totalTokens: rec.totalTokens,
+      lastActiveAt: rec.maxLastModifiedIso,
+      isRunning: rec.summary.activeNodeCount > 0,
+      shadowCostUsd: rec.shadowCostUsd,
+      cacheSavedUsd: rec.cacheSavedUsd,
+    }));
+  }
 
   return {
     generatedAt,
@@ -619,6 +920,8 @@ export function buildFleetSnapshot(
     },
     projects: projectsWithMeta.map((p) => p.group),
     topQuotaBurners,
+    ...(topCostBurners !== undefined ? { topCostBurners } : {}),
+    ...(finOpsSummary !== undefined ? { finOpsSummary } : {}),
     quota: input.quota,
   };
 }

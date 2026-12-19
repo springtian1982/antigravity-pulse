@@ -417,4 +417,173 @@ describe('mcp/embed-card — Flexoki CSS, XSS safety, and atomic persistence', (
       RangeError
     );
   });
+
+  it('D-014: renders Billing Regime strip without consumer countdowns/credits/0.0% alarms for non-consumer regimes and keeps consumer_metered unchanged', () => {
+    const baseNode = makeNode();
+    const baseCard = {
+      conversationId: CID_ROOT,
+      generatedAt: '2026-12-19T10:00:00.000Z',
+      hostConnected: true,
+      stale: false,
+      activeNode: baseNode,
+      treeNodes: [baseNode],
+    };
+
+    const nonConsumerCases = [
+      {
+        name: 'workspace_shared_team',
+        expectedText: 'Gemini Teams Quota（共享配额）',
+        expectedSub: 'Shared organization pool',
+        quota: {
+          ...makeQuota(),
+          billingRegime: {
+            regime: 'workspace_shared_team' as const,
+            label: 'Gemini Teams Quota（共享配额）',
+            showConsumerCountdowns: false,
+            showCreditsUpsell: false,
+            thirdPartyAvailable: true,
+            noQuotaFallbackWarning: false,
+            reason: 'Workspace shared team quota group detected',
+          },
+        },
+      },
+      {
+        name: 'workspace_or_gcp_payg',
+        expectedText: 'PAYG 按量计费',
+        expectedSub: 'Per-token billing',
+        quota: {
+          ...makeQuota(),
+          billingRegime: {
+            regime: 'workspace_or_gcp_payg' as const,
+            label: 'PAYG 按量计费',
+            showConsumerCountdowns: false,
+            showCreditsUpsell: false,
+            thirdPartyAvailable: true,
+            noQuotaFallbackWarning: false,
+            reason: 'AGY_ADC_AUTH enabled',
+          },
+        },
+      },
+      {
+        name: 'byok_gemini_api',
+        expectedText: 'BYOK Gemini API Key',
+        expectedSub: 'API Key · No plan fallback',
+        quota: {
+          ...makeQuota(),
+          billingRegime: {
+            regime: 'byok_gemini_api' as const,
+            label: 'BYOK Gemini API Key',
+            showConsumerCountdowns: false,
+            showCreditsUpsell: false,
+            thirdPartyAvailable: false,
+            noQuotaFallbackWarning: true,
+            reason: 'GEMINI_API_KEY env present',
+          },
+        },
+      },
+      {
+        name: 'count_metered_or_trial',
+        expectedText: '42 remaining',
+        expectedSub: 'Count-based balance',
+        quota: {
+          fetchedAt: '2026-12-19T10:00:00.000Z',
+          buckets: [
+            {
+              bucketId: 'trial-count',
+              displayName: 'Trial',
+              window: 'trial',
+              remainingFraction: 0,
+              remainingAmount: 42,
+              remainingPct: 0,
+              resetTime: null,
+              resetInSeconds: null,
+              resetInLabel: '—',
+              isLowAlert: false,
+            },
+          ],
+          gemini5h: null,
+          geminiWeekly: null,
+          thirdParty5h: null,
+          thirdPartyWeekly: null,
+          treeNetDelta5hPct: null,
+          burnRate5hPctPerMin: null,
+          billingRegime: {
+            regime: 'count_metered_or_trial' as const,
+            label: '42 remaining',
+            showConsumerCountdowns: false,
+            showCreditsUpsell: false,
+            thirdPartyAvailable: true,
+            noQuotaFallbackWarning: false,
+            reason: 'Count-metered remainingAmount bucket without fraction',
+          },
+        },
+      },
+    ];
+
+    for (const tc of nonConsumerCases) {
+      const html = buildStatusCardHtml({ ...baseCard, quota: tc.quota });
+      const bodyStart = html.indexOf('<body>');
+      assert.notEqual(bodyStart, -1, `Missing <body> for ${tc.name}`);
+      const bodyHtml = html.slice(bodyStart);
+      assert.ok(bodyHtml.includes('class="panel billing-strip"'), `Missing billing-strip for ${tc.name}`);
+      assert.ok(bodyHtml.includes(tc.expectedText), `Missing label for ${tc.name}`);
+      assert.ok(bodyHtml.includes(tc.expectedSub), `Missing subtitle for ${tc.name}`);
+      assert.ok(bodyHtml.includes('Tree Tokens'), `Missing Tree Tokens cell for ${tc.name}`);
+      assert.equal(bodyHtml.includes('Gemini 5h'), false, `Unexpected Gemini 5h in ${tc.name}`);
+      assert.equal(bodyHtml.includes('Gemini Wk'), false, `Unexpected Gemini Wk in ${tc.name}`);
+      assert.equal(bodyHtml.includes('3P 5h'), false, `Unexpected 3P 5h in ${tc.name}`);
+      assert.equal(bodyHtml.includes('reset '), false, `Unexpected reset countdown in ${tc.name}`);
+      assert.equal(/one\.google\.com\/ai\/credits|\/credits\b|\b0\.0%/i.test(bodyHtml), false, `Forbidden credit/0.0% copy in ${tc.name}`);
+      assert.equal(bodyHtml.includes('data-fuel-level="alert"'), false, `Unexpected alert cell in ${tc.name}`);
+    }
+
+    // count_metered_or_trial with empty buckets falls back cleanly to Quota info unavailable
+    const emptyTrialHtml = buildStatusCardHtml({
+      ...baseCard,
+      quota: {
+        fetchedAt: '2026-12-19T10:00:00.000Z',
+        buckets: [],
+        gemini5h: null,
+        geminiWeekly: null,
+        thirdParty5h: null,
+        thirdPartyWeekly: null,
+        treeNetDelta5hPct: null,
+        burnRate5hPctPerMin: null,
+        billingRegime: {
+          regime: 'count_metered_or_trial',
+          label: 'Quota info unavailable',
+          showConsumerCountdowns: false,
+          showCreditsUpsell: false,
+          thirdPartyAvailable: true,
+          noQuotaFallbackWarning: false,
+          reason: 'No quota buckets reported',
+        },
+      },
+    });
+    assert.ok(emptyTrialHtml.includes('Quota info unavailable'));
+    assert.equal(emptyTrialHtml.includes('Gemini 5h'), false);
+    assert.equal(emptyTrialHtml.includes('0.0%'), false);
+
+    // consumer_metered keeps exact 4-cell strip intact
+    const consumerHtml = buildStatusCardHtml({
+      ...baseCard,
+      quota: {
+        ...makeQuota(),
+        billingRegime: {
+          regime: 'consumer_metered',
+          label: 'Consumer Plan (5h / Weekly)',
+          showConsumerCountdowns: true,
+          showCreditsUpsell: false,
+          thirdPartyAvailable: true,
+          noQuotaFallbackWarning: false,
+          reason: 'Consumer rolling quota buckets with remainingFraction',
+        },
+      },
+    });
+    assert.ok(consumerHtml.includes('class="panel fuel-strip"'));
+    assert.ok(consumerHtml.includes('Gemini 5h'));
+    assert.ok(consumerHtml.includes('Gemini Wk'));
+    assert.ok(consumerHtml.includes('3P 5h'));
+    assert.ok(consumerHtml.includes('reset '));
+  });
 });

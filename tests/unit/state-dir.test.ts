@@ -14,19 +14,23 @@ import {
   validateConfigPatch,
 } from '../../src/state/config-store';
 import {
+  appendFinopsLedgerLine,
   appendRingLine,
   assertValidUuid,
   ensureStateDir,
+  FINOPS_LEDGER_MAX_BYTES,
   getStatePaths,
   isValidUuid,
+  readFinopsLedgerEntries,
   readJsonSafe,
   resolveStateDir,
   RING_MAX_BYTES,
+  rotateFinopsLedgerIfNeeded,
   rotateRingIfNeeded,
   UUID_REGEX,
   writeJsonAtomic,
 } from '../../src/state/state-dir';
-import type { HookRingEvent } from '../../src/types/telemetry';
+import type { FinOpsLedgerEntry, HookRingEvent } from '../../src/types/telemetry';
 
 const tempDirs: string[] = [];
 
@@ -102,6 +106,8 @@ describe('state-dir resolution, atomicity, permissions, UUIDs & ring rotation', 
       'configPath',
       'eventsRing',
       'eventsRingPrev',
+      'finopsLedger',
+      'finopsLedgerPrev',
       'liveSnapshot',
       'modelMap',
       'quotaCache',
@@ -111,6 +117,8 @@ describe('state-dir resolution, atomicity, permissions, UUIDs & ring rotation', 
     assert.equal(paths.stateDir, base);
     assert.equal(paths.eventsRing, path.join(base, 'events.ring.jsonl'));
     assert.equal(paths.eventsRingPrev, path.join(base, 'events.ring.prev.jsonl'));
+    assert.equal(paths.finopsLedger, path.join(base, 'finops-ledger.jsonl'));
+    assert.equal(paths.finopsLedgerPrev, path.join(base, 'finops-ledger.prev.jsonl'));
     assert.equal(paths.liveSnapshot, path.join(base, 'live-snapshot.json'));
     assert.equal(paths.modelMap, path.join(base, 'model-map.json'));
     assert.equal(paths.quotaCache, path.join(base, 'quota-cache.json'));
@@ -208,6 +216,72 @@ describe('state-dir resolution, atomicity, permissions, UUIDs & ring rotation', 
     assert.equal(existsSync(paths.eventsRing), false);
     assert.equal(existsSync(paths.eventsRingPrev), true);
   });
+
+  it('appends FinOps ledger lines with 0600 mode, rotates at 1 MiB, skips malformed lines, and avoids node:crypto (D-010/D-014)', () => {
+    const stateDirSrc = readFileSync(
+      path.resolve(__dirname, existsSync(path.resolve(__dirname, '..', 'package.json')) ? '../src/state/state-dir.ts' : '../../src/state/state-dir.ts'),
+      'utf8'
+    );
+    assert.equal(stateDirSrc.includes('node:crypto'), false);
+
+    const base = makeTempDir('pulse-ledger-test-');
+    const paths = getStatePaths(base);
+    assert.equal(FINOPS_LEDGER_MAX_BYTES, 1024 * 1024);
+
+    const makeEntry = (turnKey: string, ts: string, shadowCostUsd: number): FinOpsLedgerEntry => ({
+      turnKey,
+      ts,
+      cascadeId: '198d5aa0-44bb-4273-9a52-b83805a34a3a',
+      projectKey: 'file:///repo',
+      projectName: 'repo',
+      modelKey: 'gemini-4-carbon',
+      orchestratorRole: 'planner',
+      inputTokens: 10_000,
+      cacheReadTokens: 40_000,
+      outputTokens: 1_200,
+      thinkingOutputTokens: 900,
+      responseOutputTokens: 300,
+      interTurnGapMs: null,
+      cacheBustKind: 'none',
+      shadowCostUsd,
+      cacheSavedUsd: 0.12,
+      isStrictApexOverthinking: false,
+      estimatedHeliumSavingsUsd: 0,
+      cachePolicyApplied: 'legacy',
+      pricingEstimated: false,
+    });
+
+    const e1 = makeEntry('cid:0', '2026-12-19T06:00:00.000Z', 0.15);
+    const e2 = makeEntry('cid:2', '2026-12-19T06:02:00.000Z', 0.25);
+
+    const writtenPath = appendFinopsLedgerLine(e1, base);
+    assert.equal(writtenPath, paths.finopsLedger);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(paths.finopsLedger).mode & 0o777, 0o600);
+    }
+
+    assert.equal(rotateFinopsLedgerIfNeeded(base).rotated, false);
+
+    // Trigger 1 MiB rotation
+    writeFileSync(paths.finopsLedger, Buffer.alloc(FINOPS_LEDGER_MAX_BYTES + 128, 'x'));
+    const rotated = rotateFinopsLedgerIfNeeded(base);
+    assert.equal(rotated.rotated, true);
+    assert.equal(rotated.prevPath, paths.finopsLedgerPrev);
+    assert.equal(existsSync(paths.finopsLedgerPrev), true);
+
+    // Replace prev with valid entry + malformed line, and append e2 to current
+    writeFileSync(
+      paths.finopsLedgerPrev,
+      `${JSON.stringify(e1)}\n{broken json line\n{"missing":"fields"}\n`,
+      'utf8'
+    );
+    appendFinopsLedgerLine(e2, base);
+    writeFileSync(paths.finopsLedger, `${readFileSync(paths.finopsLedger, 'utf8')}truncated-tail`, 'utf8');
+
+    const entries = readFinopsLedgerEntries(base);
+    assert.equal(entries.length, 2);
+    assert.deepEqual(entries, [e1, e2]);
+  });
 });
 
 describe('config-store defaults, validation, persistence & prototype-pollution defense', () => {
@@ -217,6 +291,9 @@ describe('config-store defaults, validation, persistence & prototype-pollution d
     assert.equal(DEFAULT_PULSE_USER_CONFIG.inlineStampMode, 'smart');
     assert.equal(DEFAULT_PULSE_USER_CONFIG.hudSortMode, 'active-first');
     assert.equal(DEFAULT_PULSE_USER_CONFIG.timelineScope, 'tree');
+    assert.equal(DEFAULT_PULSE_USER_CONFIG.stampOnOrchestratorHandoff, false);
+    assert.equal(DEFAULT_PULSE_USER_CONFIG.preview2027CachePricing, false);
+    assert.deepEqual(DEFAULT_PULSE_USER_CONFIG.pricingOverrides, {});
     assert.deepEqual(DEFAULT_PULSE_USER_CONFIG.smartThresholds, {
       contextWarnPct: 70,
       contextCriticalPct: 85,
@@ -305,5 +382,71 @@ describe('config-store defaults, validation, persistence & prototype-pollution d
     const rawConfigText = readFileSync(getStatePaths(base).configPath, 'utf8');
     assert.equal(rawConfigText.includes('polluted'), false);
     assert.equal(rawConfigText.includes('hacked'), false);
+
+    // Wave 3: backfills preview2027CachePricing & pricingOverrides on legacy v0.1/v0.2 config files
+    const legacyDir = makeTempDir('pulse-legacy-cfg-');
+    writeFileSync(
+      getStatePaths(legacyDir).configPath,
+      JSON.stringify({
+        version: 1,
+        inlineStampMode: 'smart',
+        hudSortMode: 'active-first',
+        timelineScope: 'tree',
+        updatedAt: '2026-11-14T00:00:00.000Z',
+      }),
+      'utf8'
+    );
+    const backfilled = loadConfig(legacyDir);
+    assert.equal(backfilled.version, 1);
+    assert.equal(backfilled.stampOnOrchestratorHandoff, false);
+    assert.equal(backfilled.preview2027CachePricing, false);
+    assert.deepEqual(backfilled.pricingOverrides, {});
+
+    // Wave 3: strict validation for preview2027CachePricing & pricingOverrides
+    assert.throws(
+      () => validateConfigPatch({ preview2027CachePricing: 'true' }),
+      ConfigValidationError
+    );
+    assert.throws(
+      () => validateConfigPatch({ pricingOverrides: [] }),
+      ConfigValidationError
+    );
+    assert.throws(
+      () => validateConfigPatch({ pricingOverrides: { 'bad key!': { inputUsdPer1M: 1 } } }),
+      ConfigValidationError
+    );
+    assert.throws(
+      () => validateConfigPatch({ pricingOverrides: { 'gemini-4-carbon': { inputUsdPer1M: -1 } } }),
+      ConfigValidationError
+    );
+    assert.throws(
+      () => validateConfigPatch({ pricingOverrides: { 'gemini-4-carbon': { cacheReadMultiplier: 11 } } }),
+      ConfigValidationError
+    );
+    assert.throws(
+      () => validateConfigPatch({ pricingOverrides: { 'gemini-4-carbon': { cacheWriteMultiplier: 11 } } }),
+      ConfigValidationError
+    );
+    assert.throws(
+      () => validateConfigPatch({ pricingOverrides: { 'gemini-4-carbon': { minCacheTtlMs: 86_400_001 } } }),
+      ConfigValidationError
+    );
+    assert.throws(
+      () => validateConfigPatch({ pricingOverrides: { 'gemini-4-carbon': { extraBadField: 1 } } }),
+      ConfigValidationError
+    );
+    assert.throws(
+      () => validateConfigPatch({ pricingOverrides: { 'gemini-4-carbon': { pricingEstimated: 'yes' } } }),
+      ConfigValidationError
+    );
+
+    const maliciousPricing = JSON.parse(
+      '{"preview2027CachePricing":true,"pricingOverrides":{"__proto__":{"polluted":true},"gemini-4-carbon":{"inputUsdPer1M":5.5,"__proto__":{"inner":true}}}}'
+    ) as unknown;
+    const savedPricing = updateConfigPartial(maliciousPricing, legacyDir);
+    assert.equal(savedPricing.preview2027CachePricing, true);
+    assert.equal(savedPricing.pricingOverrides['gemini-4-carbon']?.inputUsdPer1M, 5.5);
+    assert.equal(({} as Record<string, unknown>).polluted, undefined);
+    assert.equal(({} as Record<string, unknown>).inner, undefined);
   });
 });

@@ -553,7 +553,7 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
       assert.equal(healthRes.status, 200);
       const health = (await healthRes.json()) as { ok: boolean; version: string; lsConnected: boolean };
       assert.equal(health.ok, true);
-      assert.equal(health.version, '0.2.0');
+      assert.equal(health.version, '0.3.0');
 
       const hudRes = await fetch(`${baseUrl}/api/hud?conversationId=${ROOT_CID}`);
       assert.equal(hudRes.status, 200);
@@ -604,7 +604,7 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
       const cliVer = (
         await runChildAsync(process.execPath, [cliPath, '--version'], { env: cliEnv })
       ).trim();
-      assert.equal(cliVer, 'antigravity-pulse v0.2.0');
+      assert.equal(cliVer, 'antigravity-pulse v0.3.0');
 
       const waybarRaw = (
         await runChildAsync(process.execPath, [cliPath, 'status', '--format', 'waybar'], {
@@ -734,7 +734,7 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
       if (process.platform !== 'win32') {
         const binLauncher = path.join(REPO_ROOT, 'bin', 'agy-pulse');
         const directBinVer = (await runChildAsync(binLauncher, ['--version'])).trim();
-        assert.equal(directBinVer, 'antigravity-pulse v0.2.0');
+        assert.equal(directBinVer, 'antigravity-pulse v0.3.0');
 
         const isoBinDir = path.join(tmpRoot, 'iso-bin');
         mkdirSync(isoBinDir, { recursive: true });
@@ -760,7 +760,7 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
             },
           })
         ).trim();
-        assert.equal(fallbackVer, 'antigravity-pulse v0.2.0');
+        assert.equal(fallbackVer, 'antigravity-pulse v0.3.0');
         assert.equal(existsSync(markerFile), true, 'Expected isolated agy-node shim fallback to execute');
       }
 

@@ -768,6 +768,34 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
     const okHandoffCfg = (await okHandoffRes.json()) as PulseUserConfig;
     assert.equal(okHandoffCfg.stampOnOrchestratorHandoff, true);
 
+    // Wave 3 (D-014): /api/health v0.3.0 + POST /api/config preview2027CachePricing allowlist
+    const sidecarHealthRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(sidecarHealthRes.status, 200);
+    const sidecarHealth = (await sidecarHealthRes.json()) as { ok: boolean; version: string };
+    assert.equal(sidecarHealth.version, '0.3.0');
+
+    const badPricingRes = await fetch(`${baseUrl}/api/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-sidecar-token': uiToken,
+      },
+      body: JSON.stringify({ preview2027CachePricing: 'yes' }),
+    });
+    assert.equal(badPricingRes.status, 400);
+
+    const okPricingRes = await fetch(`${baseUrl}/api/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-sidecar-token': uiToken,
+      },
+      body: JSON.stringify({ preview2027CachePricing: true }),
+    });
+    assert.equal(okPricingRes.status, 200);
+    const okPricingCfg = (await okPricingRes.json()) as PulseUserConfig;
+    assert.equal(okPricingCfg.preview2027CachePricing, true);
+
     // 400 validation guards on invalid conversationId or scope
     const badCidRes = await fetch(`${baseUrl}/api/timeline?conversationId=not-a-uuid`);
     assert.equal(badCidRes.status, 400);
@@ -817,9 +845,18 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
       '.pulse-split-ledger',
       '.pulse-transition-chip',
       '.pulse-deprecation-badge',
+      '.pulse-billing-badge',
+      '.pulse-finops-fold',
+      '.pulse-finops-grid',
+      '.pulse-cost-negative',
+      '.pulse-fleet-sort-group',
     ]) {
       assert.ok(css.includes(selector), `Expected styles.css to include ${selector}`);
     }
+    assert.ok(
+      /\.pulse-node-kind\s*\{[^}]*color:\s*var\(--pulse-subtle-ink/.test(css),
+      'Expected .pulse-node-kind to use --pulse-subtle-ink for WCAG AA light contrast (L-033)'
+    );
     for (const tier of ['apex', 'workhorse', 'fast', 'orchestrator', 'alert']) {
       assert.ok(css.includes(`[data-tier="${tier}"]`), `Missing [data-tier="${tier}"] CSS`);
     }
@@ -914,11 +951,11 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
     assert.equal(idleFleet.activeHeadline.modelHistogram.length, 0);
     assert.equal(idleFleet.topQuotaBurners.length, 0);
 
-    // Orchestrator scenario (v0.2.0 health, Plan 3 / Exec 7 split, POST /api/config stampOnOrchestratorHandoff)
+    // Orchestrator scenario (v0.3.0 health, Plan 3 / Exec 7 split, POST /api/config stampOnOrchestratorHandoff)
     const healthRes = await fetch(`${previewUrl}/api/health?scenario=orchestrator`);
     assert.equal(healthRes.status, 200);
     const healthBody = (await healthRes.json()) as { ok: boolean; version: string; scenario: string };
-    assert.equal(healthBody.version, '0.2.0');
+    assert.equal(healthBody.version, '0.3.0');
     assert.equal(healthBody.scenario, 'orchestrator');
 
     const orchTlRes = await fetch(`${previewUrl}/api/timeline?scenario=orchestrator&scope=tree`);
@@ -947,6 +984,105 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
     assert.equal(previewOkCfg.status, 200);
     const previewUpdated = (await previewOkCfg.json()) as PulseUserConfig;
     assert.equal(previewUpdated.stampOnOrchestratorHandoff, true);
+
+    // Wave 3 alert banner wording cleanup ('Argon / Flash' -> 'Helium / Flash')
+    const alertHud = (await (
+      await fetch(`${previewUrl}/api/hud?scenario=alert`)
+    ).json()) as HudSnapshotResponse;
+    assert.ok(alertHud.smartGovernanceBanner.message?.includes('Helium / Flash'));
+    assert.equal(alertHud.smartGovernanceBanner.message?.includes('Argon / Flash'), false);
+
+    // Wave 3 scenarios & underscore alias normalization
+    const byokHud = (await (
+      await fetch(`${previewUrl}/api/hud?scenario=byok`)
+    ).json()) as HudSnapshotResponse;
+    assert.equal(byokHud.quota.billingRegime?.regime, 'byok_gemini_api');
+    assert.equal(byokHud.quota.billingRegime?.showConsumerCountdowns, false);
+    assert.equal(byokHud.quota.billingRegime?.thirdPartyAvailable, false);
+    assert.equal(byokHud.quota.billingRegime?.noQuotaFallbackWarning, true);
+
+    const wsTeamHud = (await (
+      await fetch(`${previewUrl}/api/hud?scenario=workspace-team`)
+    ).json()) as HudSnapshotResponse;
+    assert.equal(wsTeamHud.quota.billingRegime?.regime, 'workspace_shared_team');
+    assert.equal(wsTeamHud.quota.billingRegime?.showConsumerCountdowns, false);
+    const wsTeamAliasHud = (await (
+      await fetch(`${previewUrl}/api/hud?scenario=workspace_team`)
+    ).json()) as HudSnapshotResponse;
+    assert.equal(wsTeamAliasHud.quota.billingRegime?.regime, 'workspace_shared_team');
+    const wsTeamHealth = (await (
+      await fetch(`${previewUrl}/api/health?scenario=workspace_team`)
+    ).json()) as { scenario: string };
+    assert.equal(wsTeamHealth.scenario, 'workspace-team');
+
+    const paygHud = (await (
+      await fetch(`${previewUrl}/api/hud?scenario=payg`)
+    ).json()) as HudSnapshotResponse;
+    assert.equal(paygHud.quota.billingRegime?.regime, 'workspace_or_gcp_payg');
+
+    const trialHud = (await (
+      await fetch(`${previewUrl}/api/hud?scenario=count-trial`)
+    ).json()) as HudSnapshotResponse;
+    assert.equal(trialHud.quota.billingRegime?.regime, 'count_metered_or_trial');
+    assert.equal(trialHud.quota.buckets[0]?.remainingAmount, 42);
+    const trialAliasHealth = (await (
+      await fetch(`${previewUrl}/api/health?scenario=count_trial`)
+    ).json()) as { scenario: string };
+    assert.equal(trialAliasHealth.scenario, 'count-trial');
+
+    const finopsAliasHealth = (await (
+      await fetch(`${previewUrl}/api/health?scenario=finops_2027`)
+    ).json()) as { scenario: string };
+    assert.equal(finopsAliasHealth.scenario, 'finops-cache-bust');
+
+    const finopsHud = (await (
+      await fetch(`${previewUrl}/api/hud?scenario=finops-cache-bust`)
+    ).json()) as HudSnapshotResponse;
+    assert.equal(finopsHud.config.preview2027CachePricing, true);
+
+    const finopsTl = (await (
+      await fetch(`${previewUrl}/api/timeline?scenario=finops_2027&scope=tree`)
+    ).json()) as TimelineSnapshotResponse;
+    assert.ok(finopsTl.turns.some((t) => t.turnFinOps?.cacheBustKind === 'ttl_cold_rewrite'));
+    assert.ok(finopsTl.turns.some((t) => t.turnFinOps?.cacheBustKind === 'prefix_mutation_bust'));
+    assert.ok(
+      finopsTl.turns.some(
+        (t) =>
+          t.turnFinOps?.isStrictApexOverthinking &&
+          t.thinkingRatioPct >= 80 &&
+          t.responseOutputTokens <= 500 &&
+          t.turnFinOps.estimatedHeliumSavingsUsd > 0
+      )
+    );
+    assert.ok(finopsTl.turns.some((t) => (t.turnFinOps?.cacheSavedUsd ?? 0) < 0));
+
+    const finopsFleet = (await (
+      await fetch(`${previewUrl}/api/fleet?scenario=finops-cache-bust`)
+    ).json()) as FleetSnapshotResponse;
+    assert.ok((finopsFleet.finOpsSummary?.totalCacheSavedUsd ?? 0) < 0);
+    assert.equal(finopsFleet.finOpsSummary?.hasEstimatedPricing, true);
+    assert.ok(finopsFleet.topCostBurners && finopsFleet.topCostBurners.length === 5);
+    assert.notEqual(
+      finopsFleet.topCostBurners[0].rootCascadeId,
+      finopsFleet.topQuotaBurners[0].rootCascadeId,
+      'Top 5 ranking must diverge between ΔQuota% and Shadow USD in finops-cache-bust'
+    );
+
+    const previewBadPricing = await fetch(`${previewUrl}/api/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preview2027CachePricing: 'true' }),
+    });
+    assert.equal(previewBadPricing.status, 400);
+
+    const previewOkPricing = await fetch(`${previewUrl}/api/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preview2027CachePricing: true }),
+    });
+    assert.equal(previewOkPricing.status, 200);
+    const previewPricingUpdated = (await previewOkPricing.json()) as PulseUserConfig;
+    assert.equal(previewPricingUpdated.preview2027CachePricing, true);
   });
 
   it('renders HUD Timeline & Fleet views safely (XSS escaping, non-reversed flame turns, drawer state & actions)', () => {
@@ -972,6 +1108,7 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
       const scopeChanges: string[] = [];
       const hudJumps: string[] = [];
       let handoffToggleCount = 0;
+      let pricingToggleCount = 0;
       const hudView = createHudView(rootHud as unknown as HTMLElement, {
         onTabChange() {},
         onSetSortMode() {},
@@ -987,6 +1124,9 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
         },
         onToggleHandoffStamp() {
           handoffToggleCount += 1;
+        },
+        onToggle2027Pricing() {
+          pricingToggleCount += 1;
         },
       });
 
@@ -1084,6 +1224,8 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
           hudSortMode: 'active-first',
           timelineScope: 'tree',
           stampOnOrchestratorHandoff: false,
+          preview2027CachePricing: false,
+          pricingOverrides: {},
           smartThresholds: {
             contextWarnPct: 70,
             contextCriticalPct: 85,
@@ -1336,12 +1478,194 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
       dispatchSyntheticAction(rootHud, { 'data-action': 'toggle-handoff-stamp' });
       assert.equal(handoffToggleCount, 1);
 
+      // Wave 3 (D-014): BYOK, Workspace Team, Trial compliance redlines & FinOps fold / cost slots
+      const forbiddenCreditsRe = /one\.google\.com\/ai\/credits|\/credits\b/i;
+      const forbiddenCountdownRe = /5h\s*\/\s*Weekly|Reset:|\d+[hm]\s+\d*m?/i;
+
+      const byokSnap: HudSnapshotResponse = {
+        ...hudSnap,
+        quota: {
+          ...baseQuota,
+          buckets: [],
+          gemini5h: null,
+          geminiWeekly: null,
+          thirdParty5h: null,
+          thirdPartyWeekly: null,
+          treeNetDelta5hPct: null,
+          burnRate5hPctPerMin: null,
+          billingRegime: {
+            regime: 'byok_gemini_api',
+            label: 'BYOK Gemini API Key',
+            showConsumerCountdowns: false,
+            showCreditsUpsell: false,
+            thirdPartyAvailable: false,
+            noQuotaFallbackWarning: true,
+            reason: 'GEMINI_API_KEY env present',
+          },
+        },
+      };
+      hudView.render(byokSnap, { ...hudUiState, activeTab: 'quota', timelineSnapshot: null }, Date.now());
+      const byokOverview = rootHud.querySelector('#pulse-panel-overview')?.innerHTML || '';
+      const byokQuota = rootHud.querySelector('#pulse-panel-quota')?.innerHTML || '';
+      const byokFuel = rootHud.querySelector('[data-slot="fuel"]')?.innerHTML || '';
+      assert.ok(byokOverview.includes('data-testid="overview-billing-notice"'));
+      assert.ok(byokQuota.includes('data-testid="billing-notice-banner"'));
+      assert.ok(byokQuota.includes('第三方 Claude 不可用'));
+      assert.ok(byokFuel.includes('data-regime="byok_gemini_api"'));
+      assert.ok(byokFuel.includes('无计划回退'));
+      assert.equal(forbiddenCreditsRe.test(byokQuota + byokFuel + byokOverview), false);
+      assert.equal(forbiddenCountdownRe.test(byokQuota + byokFuel), false);
+
+      const teamSnap: HudSnapshotResponse = {
+        ...byokSnap,
+        quota: {
+          ...byokSnap.quota,
+          billingRegime: {
+            regime: 'workspace_shared_team',
+            label: 'Gemini Teams Quota（共享配额）',
+            showConsumerCountdowns: false,
+            showCreditsUpsell: false,
+            thirdPartyAvailable: true,
+            noQuotaFallbackWarning: false,
+            reason: 'Workspace team quota',
+          },
+        },
+      };
+      hudView.render(teamSnap, { ...hudUiState, activeTab: 'quota', timelineSnapshot: null }, Date.now());
+      const teamQuota = rootHud.querySelector('#pulse-panel-quota')?.innerHTML || '';
+      const teamFuel = rootHud.querySelector('[data-slot="fuel"]')?.innerHTML || '';
+      assert.ok(teamQuota.includes('Gemini Teams Quota（共享配额）'));
+      assert.ok(teamFuel.includes('Teams'));
+      assert.equal(forbiddenCreditsRe.test(teamQuota + teamFuel), false);
+      assert.equal(forbiddenCountdownRe.test(teamQuota + teamFuel), false);
+
+      const trialSnap: HudSnapshotResponse = {
+        ...byokSnap,
+        quota: {
+          ...byokSnap.quota,
+          buckets: [
+            {
+              bucketId: 'trial-requests',
+              displayName: 'Trial Requests',
+              window: 'trial',
+              remainingFraction: null as unknown as number,
+              remainingAmount: 42,
+              remainingPct: null as unknown as number,
+              resetTime: null,
+              resetInSeconds: null,
+              resetInLabel: '—',
+              isLowAlert: false,
+            },
+          ],
+          billingRegime: {
+            regime: 'count_metered_or_trial',
+            label: '42 remaining',
+            showConsumerCountdowns: false,
+            showCreditsUpsell: false,
+            thirdPartyAvailable: true,
+            noQuotaFallbackWarning: false,
+            reason: 'Count-metered bucket',
+          },
+        },
+      };
+      hudView.render(trialSnap, { ...hudUiState, activeTab: 'quota', timelineSnapshot: null }, Date.now());
+      const trialQuota = rootHud.querySelector('#pulse-panel-quota')?.innerHTML || '';
+      const trialFuel = rootHud.querySelector('[data-slot="fuel"]')?.innerHTML || '';
+      assert.ok(trialQuota.includes('42 remaining'));
+      assert.ok(trialFuel.includes('42 remaining'));
+      assert.equal(trialQuota.includes('0.0%'), false);
+      assert.equal(trialQuota.includes('pulse-quota-alert'), false);
+
+      const finopsTurns: TimelineTurnItem[] = [
+        {
+          ...orchTurns[0],
+          turnFinOps: {
+            modelKey: 'gemini-4-carbon',
+            cachePolicyApplied: '2027-01-12',
+            writeCostUsd: 0.34,
+            readCostUsd: 0.0004,
+            outputCostUsd: 0.042,
+            shadowCostUsd: 0.3824,
+            cacheSavedUsd: -0.0604,
+            interTurnGapMs: 380_000,
+            cacheBustKind: 'ttl_cold_rewrite',
+            isStrictApexOverthinking: false,
+            estimatedHeliumSavingsUsd: 0,
+            pricingEstimated: false,
+          },
+        },
+        {
+          ...orchTurns[1],
+          turnFinOps: {
+            modelKey: 'claude-opus-5-5',
+            cachePolicyApplied: '2027-01-12',
+            writeCostUsd: 0.26,
+            readCostUsd: 0.0008,
+            outputCostUsd: 0.05,
+            shadowCostUsd: 0.3108,
+            cacheSavedUsd: -0.08,
+            interTurnGapMs: 45_000,
+            cacheBustKind: 'prefix_mutation_bust',
+            isStrictApexOverthinking: true,
+            estimatedHeliumSavingsUsd: 0.14,
+            pricingEstimated: true,
+          },
+        },
+      ];
+      hudView.render(
+        { ...orchHudSnap, config: { ...orchHudSnap.config, preview2027CachePricing: true } },
+        {
+          ...hudUiState,
+          activeTab: 'quota',
+          timelineSnapshot: {
+            etag: 'tl-finops',
+            generatedAt: '2026-12-19T10:03:00.000Z',
+            rootCascadeId: CID_ALPHA_ROOT,
+            scope: 'tree',
+            turns: finopsTurns,
+            orchestratorSplit: {
+              isOrchestratorSession: true,
+              activeRole: 'executor',
+              plannerModel: 'Gemini Neon (High)',
+              executorModel: 'Gemini Helium (High)',
+              plannerTurns: 1,
+              executorTurns: 1,
+              plannerMs: 12000,
+              executorMs: 18000,
+              plannerTokens: 10000,
+              executorTokens: 14000,
+              handoffCount: 1,
+              reviewCount: 0,
+            },
+          },
+        },
+        Date.now()
+      );
+      const finopsQuotaHtml = rootHud.querySelector('#pulse-panel-quota')?.innerHTML || '';
+      const finopsTlHtml = rootHud.querySelector('#pulse-panel-timeline')?.innerHTML || '';
+      assert.ok(finopsQuotaHtml.includes('<details class="pulse-finops-fold" data-testid="hud-finops-summary">'));
+      assert.ok(finopsQuotaHtml.includes('pulse-cost-negative'));
+      assert.ok(finopsQuotaHtml.includes('(冷写溢价)'));
+      assert.ok(finopsQuotaHtml.includes('2027 1.25x'));
+      assert.ok(finopsQuotaHtml.includes('Helium 预计省 $0.14'));
+      assert.ok(finopsQuotaHtml.includes('data-testid="toggle-2027-pricing"'));
+      assert.ok(finopsQuotaHtml.includes('aria-pressed="true"'));
+      assert.ok(finopsQuotaHtml.includes('Claude / 3P 按公开列表价估算'));
+      assert.ok(finopsTlHtml.includes('data-slot="split-cost-planner"'));
+      assert.ok(finopsTlHtml.includes('data-slot="split-cost-executor"'));
+      assert.ok(finopsTlHtml.includes('data-slot="finops-turn-summary"'));
+      assert.ok(finopsTlHtml.includes('data-bust="ttl_cold_rewrite"'));
+      assert.ok(finopsTlHtml.includes('data-bust="prefix_mutation_bust"'));
+      dispatchSyntheticAction(rootHud, { 'data-action': 'toggle-2027-pricing' });
+      assert.equal(pricingToggleCount, 1);
+
       hudView.destroy();
 
       // Fleet view DOM & XSS & drawer expansion + scrollTop preservation + jump action
       const rootFleet = makeMockElement('fleet-root');
       const toggledTrees: string[] = [];
       const jumpedCids: string[] = [];
+      const sortModes: string[] = [];
       const expandedTreeIds = new Set<string>([CID_ALPHA_ROOT]);
 
       const fleetView = createFleetView(rootFleet as unknown as HTMLElement, {
@@ -1350,6 +1674,9 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
         },
         onJumpConversation(cid) {
           jumpedCids.push(cid);
+        },
+        onSetBurnerSortMode(mode) {
+          sortModes.push(mode);
         },
       });
 
@@ -1436,6 +1763,111 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
       });
       assert.deepEqual(toggledTrees, [CID_ALPHA_ROOT]);
       assert.deepEqual(jumpedCids, [CID_ALPHA_ROOT]);
+
+      // Wave 3 Fleet: auto-default to 'usd' for Workspace Teams + Quota vs Shadow USD reorder
+      const teamFleetSnap: FleetSnapshotResponse = {
+        ...fleetSnap,
+        projects: [
+          {
+            ...fleetSnap.projects[0],
+            shadowCostUsd: 1.44,
+          },
+        ],
+        topQuotaBurners: [
+          fleetSnap.topQuotaBurners[0],
+          {
+            ...fleetSnap.topQuotaBurners[0],
+            rank: 2,
+            rootCascadeId: CID_BETA_ROOT,
+            title: 'High Cost Session',
+            dominantModel: 'Claude Opus 5.5',
+            consumed5hPct: 0.5,
+            delta5hPct: 0.5,
+            shadowCostUsd: 3.86,
+          },
+        ],
+        topCostBurners: [
+          {
+            ...fleetSnap.topQuotaBurners[0],
+            rank: 1,
+            rootCascadeId: CID_BETA_ROOT,
+            title: 'High Cost Session',
+            dominantModel: 'Claude Opus 5.5',
+            consumed5hPct: 0.5,
+            delta5hPct: 0.5,
+            shadowCostUsd: 3.86,
+          },
+          {
+            ...fleetSnap.topQuotaBurners[0],
+            rank: 2,
+            shadowCostUsd: 1.44,
+          },
+        ],
+        finOpsSummary: {
+          windowLabel: '24h Window',
+          cachePolicy: 'auto',
+          totalShadowCostUsd: 5.3,
+          totalCacheSavedUsd: 0.2,
+          avgCacheHitPct: 84,
+          ttlColdRewriteCount: 0,
+          prefixMutationBustCount: 0,
+          overthinkingTurnCount: 0,
+          estimatedHeliumSavingsUsd: 0,
+          plannerShadowCostUsd: 0,
+          executorShadowCostUsd: 0,
+          hasEstimatedPricing: true,
+        },
+        quota: {
+          ...baseQuota,
+          gemini5h: null,
+          geminiWeekly: null,
+          thirdParty5h: null,
+          thirdPartyWeekly: null,
+          billingRegime: {
+            regime: 'workspace_shared_team',
+            label: 'Gemini Teams Quota（共享配额）',
+            showConsumerCountdowns: false,
+            showCreditsUpsell: false,
+            thirdPartyAvailable: true,
+            noQuotaFallbackWarning: false,
+            reason: 'Workspace team quota',
+          },
+        },
+      };
+      fleetView.render(teamFleetSnap, fleetUiState, receivedAt);
+      const teamFleetHtml = rootFleet.querySelector('.pulse-fleet-grid')?.innerHTML || '';
+      const teamFleetFuel = rootFleet.querySelector('[data-slot="fleet-fuel"]')?.innerHTML || '';
+      assert.ok(teamFleetHtml.includes('pulse-billing-badge'));
+      assert.ok(teamFleetHtml.includes('data-sort="usd" aria-pressed="true"'));
+      assert.ok(teamFleetHtml.includes('data-slot="project-shadow-cost">$1.44'));
+      assert.ok(teamFleetHtml.includes('data-testid="billing-notice-banner"'));
+      assert.ok(teamFleetHtml.includes('Claude / 3P 按公开列表价估算'));
+      const teamBurnerList = teamFleetHtml.slice(teamFleetHtml.indexOf('data-testid="fleet-burner-list"'));
+      assert.ok(
+        teamBurnerList.indexOf(`data-root-cid="${CID_BETA_ROOT}"`) > 0 &&
+          teamBurnerList.indexOf(`data-root-cid="${CID_BETA_ROOT}"`) <
+            teamBurnerList.indexOf(`data-root-cid="${CID_ALPHA_ROOT}"`),
+        'Workspace Team fleet must auto-default to Shadow USD ordering'
+      );
+      assert.equal(forbiddenCreditsRe.test(teamFleetHtml + teamFleetFuel), false);
+      assert.equal(forbiddenCountdownRe.test(teamFleetHtml + teamFleetFuel), false);
+
+      dispatchSyntheticAction(rootFleet, {
+        'data-action': 'set-fleet-burner-sort',
+        'data-sort': 'quota',
+      });
+      assert.deepEqual(sortModes, ['quota']);
+
+      fleetView.render(teamFleetSnap, { ...fleetUiState, burnerSortMode: 'quota' }, receivedAt);
+      const quotaSortedHtml = rootFleet.querySelector('.pulse-fleet-grid')?.innerHTML || '';
+      const quotaBurnerList = quotaSortedHtml.slice(quotaSortedHtml.indexOf('data-testid="fleet-burner-list"'));
+      assert.ok(
+        quotaBurnerList.indexOf(`data-root-cid="${CID_ALPHA_ROOT}"`) > 0 &&
+          quotaBurnerList.indexOf(`data-root-cid="${CID_ALPHA_ROOT}"`) <
+            quotaBurnerList.indexOf(`data-root-cid="${CID_BETA_ROOT}"`),
+        'Switching burner sort to quota must reorder Top 5 by topQuotaBurners'
+      );
+
       fleetView.destroy();
     } finally {
       g.window = prevWindow;

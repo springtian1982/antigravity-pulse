@@ -295,7 +295,7 @@ describe('runtime smoke tests: hook-probe, cli, mcp & inode-preserving installer
       encoding: 'utf8',
       env,
     }).trim();
-    assert.equal(ver, 'antigravity-pulse v0.2.0');
+    assert.equal(ver, 'antigravity-pulse v0.3.0');
 
     const statusRaw = execFileSync(
       process.execPath,

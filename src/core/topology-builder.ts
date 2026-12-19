@@ -25,6 +25,11 @@ import {
   type ModelCatalog,
   reconcileRequestedVsServed,
 } from './model-catalog';
+import {
+  detectOrchestratorSessionTurns,
+  extractTurnStepSignals,
+  type TurnBoundarySignalInput,
+} from './orchestrator-detector';
 import { deriveCascadePhase } from './state-machine';
 
 export interface TopologyBuildInput {
@@ -32,6 +37,7 @@ export interface TopologyBuildInput {
   trajectories: Record<string, TrajectorySummaryRaw>;
   generatorMetadataByCascade: Record<string, GeneratorMetadataEntryRaw[]>;
   stepsByCascade?: Record<string, TrajectoryStepRaw[]>;
+  stepOffsetByCascade?: Record<string, number>;
   recentHookEvents?: HookRingEvent[];
   modelCatalog: ModelCatalog;
   quotaBaselines?: Record<string, CascadeQuotaBaseline>;
@@ -723,6 +729,85 @@ export function buildTopologyGraph(input: TopologyBuildInput): TopologyBuildOutp
       return a < b ? -1 : a > b ? 1 : 0;
     });
 
+    // Carry-forward (D-014 / L-030): populate CascadeNodeView.orchestratorMeta using stepOffset-adjusted indices
+    let orchestratorMeta: CascadeNodeView['orchestratorMeta'];
+    const genEntriesWithChat = genMetas
+      .map((entry, entryIndex) => ({ entry, entryIndex }))
+      .filter((item): item is { entry: GeneratorMetadataEntryRaw; entryIndex: number } => Boolean(item.entry?.chatModel));
+    if (genEntriesWithChat.length > 0) {
+      const rawOffset = input.stepOffsetByCascade?.[cid];
+      const stepOffset =
+        typeof rawOffset === 'number' && Number.isFinite(rawOffset) && rawOffset > 0
+          ? Math.trunc(rawOffset)
+          : 0;
+      const orderedGenEntries = [...genEntriesWithChat].sort((a, b) => {
+        const aChat = a.entry.chatModel!;
+        const bChat = b.entry.chatModel!;
+        const aMs =
+          Date.parse(aChat.chatStartMetadata?.createdAt ?? aChat.createdAt ?? aChat.timestamp ?? '') || 0;
+        const bMs =
+          Date.parse(bChat.chatStartMetadata?.createdAt ?? bChat.createdAt ?? bChat.timestamp ?? '') || 0;
+        if (aMs !== bMs) return aMs - bMs;
+        const aFirst = Array.isArray(a.entry.stepIndices) && typeof a.entry.stepIndices[0] === 'number'
+          ? Math.trunc(a.entry.stepIndices[0])
+          : Number.MAX_SAFE_INTEGER;
+        const bFirst = Array.isArray(b.entry.stepIndices) && typeof b.entry.stepIndices[0] === 'number'
+          ? Math.trunc(b.entry.stepIndices[0])
+          : Number.MAX_SAFE_INTEGER;
+        if (aFirst !== bFirst) return aFirst - bFirst;
+        return a.entryIndex - b.entryIndex;
+      });
+      const turnSignals: TurnBoundarySignalInput[] = orderedGenEntries.map(({ entry }) => {
+        const cm = entry.chatModel!;
+        const stepIndices = Array.isArray(entry.stepIndices)
+          ? entry.stepIndices
+              .filter((idx): idx is number => typeof idx === 'number' && Number.isFinite(idx))
+              .map((idx) => Math.trunc(idx))
+          : [];
+        const localIndices =
+          stepOffset > 0 ? stepIndices.map((idx) => idx - stepOffset) : stepIndices;
+        const stepSig = extractTurnStepSignals(tailSteps, localIndices);
+        const turnReqRaw =
+          cm.customMetadata?.model_enum?.trim() ||
+          (rec.requestedModelRaw && rec.requestedModelRaw !== 'unknown'
+            ? rec.requestedModelRaw
+            : null);
+        const turnRouting = reconcileRequestedVsServed({
+          catalog: input.modelCatalog,
+          requestedModelRaw: turnReqRaw,
+          requestedSource,
+          latestGenMeta: entry,
+        });
+        const usage = cm.usage;
+        const totalTokens =
+          toIntToken(usage?.inputTokens) +
+          toIntToken(usage?.cacheReadTokens) +
+          toIntToken(usage?.outputTokens);
+        const totalMs =
+          parseDurationMs(cm.timeToFirstToken) + parseDurationMs(cm.streamingDuration);
+        return {
+          cascadeId: cid,
+          requestedRaw: turnReqRaw,
+          requestedDisplayName: turnRouting.requestedModel.displayName,
+          servedDisplayName: turnRouting.servedModel.displayName,
+          responseModel: turnRouting.servedModel.responseModel,
+          tier: turnRouting.servedModel.tier,
+          effortTier: turnRouting.servedModel.effortTier,
+          retryCount: turnRouting.retryCount,
+          routingStatus: turnRouting.routingStatus,
+          stepIndices,
+          totalMs,
+          totalTokens,
+          currTurnStepNames: stepSig.toolNames,
+          currTurnTextHint: stepSig.hasPlanReviewHint ? '[plan review due]' : null,
+        };
+      });
+      const detected = detectOrchestratorSessionTurns(turnSignals);
+      if (detected.splitSummary.isOrchestratorSession && detected.perTurn.length > 0) {
+        orchestratorMeta = detected.perTurn[detected.perTurn.length - 1].meta;
+      }
+    }
+
     const node: CascadeNodeView = {
       cascadeId: cid,
       rootCascadeId: rootByCascadeId[cid] ?? cid,
@@ -761,6 +846,7 @@ export function buildTopologyGraph(input: TopologyBuildInput): TopologyBuildOutp
       lastModifiedTime,
       spawnStepIndex: rec.spawnStepIndex,
       ...(rec.swarmState ? { swarmState: rec.swarmState } : {}),
+      ...(orchestratorMeta ? { orchestratorMeta } : {}),
       childrenIds: sortedChildren,
     };
 

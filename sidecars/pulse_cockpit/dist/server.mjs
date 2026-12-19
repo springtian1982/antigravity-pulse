@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT | Copyright (c) 2026 springtian <springtian@gmail.com> */
 
 // src/sidecar/server.ts
-import { existsSync as existsSync4, readFileSync as readFileSync3, realpathSync, statSync as statSync3 } from "node:fs";
-import path4 from "node:path";
+import { existsSync as existsSync5, readFileSync as readFileSync3, realpathSync, statSync as statSync4 } from "node:fs";
+import path5 from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Response, SidecarApp } from "sidecar_sdk";
 
@@ -22,6 +22,7 @@ import os from "node:os";
 import path from "node:path";
 var UUID_REGEX = /^[0-9a-f-]{36}$/i;
 var RING_MAX_BYTES = 512 * 1024;
+var FINOPS_LEDGER_MAX_BYTES = 1024 * 1024;
 var atomicTmpSeq = 0;
 function tryChmod(targetPath, mode) {
   if (process.platform === "win32") return;
@@ -47,6 +48,8 @@ function getStatePaths(overrideDir) {
     stateDir,
     eventsRing: path.join(stateDir, "events.ring.jsonl"),
     eventsRingPrev: path.join(stateDir, "events.ring.prev.jsonl"),
+    finopsLedger: path.join(stateDir, "finops-ledger.jsonl"),
+    finopsLedgerPrev: path.join(stateDir, "finops-ledger.prev.jsonl"),
     liveSnapshot: path.join(stateDir, "live-snapshot.json"),
     modelMap: path.join(stateDir, "model-map.json"),
     quotaCache: path.join(stateDir, "quota-cache.json"),
@@ -115,6 +118,63 @@ function rotateRingIfNeeded(overrideDir, maxBytes = RING_MAX_BYTES) {
     sizeBytes
   };
 }
+function appendFinopsLedgerLine(entry, overrideDir) {
+  ensureStateDir(overrideDir);
+  const { finopsLedger } = getStatePaths(overrideDir);
+  const line = `${JSON.stringify(entry)}
+`;
+  appendFileSync(finopsLedger, line, { encoding: "utf8", mode: 384 });
+  tryChmod(finopsLedger, 384);
+  return finopsLedger;
+}
+function rotateFinopsLedgerIfNeeded(overrideDir, maxBytes = FINOPS_LEDGER_MAX_BYTES) {
+  const paths = getStatePaths(overrideDir);
+  if (!existsSync(paths.finopsLedger)) {
+    return { rotated: false, sizeBytes: 0 };
+  }
+  const sizeBytes = statSync(paths.finopsLedger).size;
+  if (sizeBytes <= maxBytes) {
+    return { rotated: false, sizeBytes };
+  }
+  renameSync(paths.finopsLedger, paths.finopsLedgerPrev);
+  return {
+    rotated: true,
+    prevPath: paths.finopsLedgerPrev,
+    sizeBytes
+  };
+}
+function parseFinopsLedgerFile(filePath) {
+  if (!existsSync(filePath)) {
+    return [];
+  }
+  let raw;
+  try {
+    raw = readFileSync(filePath, "utf8");
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.turnKey === "string" && typeof parsed.ts === "string" && typeof parsed.cascadeId === "string" && typeof parsed.shadowCostUsd === "number" && Number.isFinite(parsed.shadowCostUsd)) {
+        out.push(parsed);
+      }
+    } catch {
+    }
+  }
+  return out;
+}
+function readFinopsLedgerEntries(overrideDir) {
+  const paths = getStatePaths(overrideDir);
+  const prevEntries = parseFinopsLedgerFile(paths.finopsLedgerPrev);
+  const currEntries = parseFinopsLedgerFile(paths.finopsLedger);
+  return [...prevEntries, ...currEntries];
+}
 
 // src/state/config-store.ts
 var ConfigValidationError = class extends RangeError {
@@ -133,6 +193,7 @@ var VALID_TIMELINE_SCOPES = /* @__PURE__ */ new Set([
   "tree"
 ]);
 var PROTO_POLLUTION_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+var SAFE_MODEL_KEY_RE = /^[a-z0-9._-]{1,64}$/i;
 var ALLOWED_ROOT_KEYS = /* @__PURE__ */ new Set([
   "version",
   "updatedAt",
@@ -140,8 +201,18 @@ var ALLOWED_ROOT_KEYS = /* @__PURE__ */ new Set([
   "hudSortMode",
   "timelineScope",
   "stampOnOrchestratorHandoff",
+  "preview2027CachePricing",
+  "pricingOverrides",
   "smartThresholds",
   "pollIntervalsMs"
+]);
+var ALLOWED_PRICING_OVERRIDE_KEYS = /* @__PURE__ */ new Set([
+  "inputUsdPer1M",
+  "outputUsdPer1M",
+  "cacheReadMultiplier",
+  "cacheWriteMultiplier",
+  "minCacheTtlMs",
+  "pricingEstimated"
 ]);
 var PCT_THRESHOLD_KEYS = /* @__PURE__ */ new Set([
   "contextWarnPct",
@@ -162,6 +233,8 @@ var DEFAULT_PULSE_USER_CONFIG = {
   hudSortMode: "active-first",
   timelineScope: "tree",
   stampOnOrchestratorHandoff: false,
+  preview2027CachePricing: false,
+  pricingOverrides: {},
   smartThresholds: {
     contextWarnPct: 70,
     contextCriticalPct: 85,
@@ -245,6 +318,79 @@ function validateConfigPatch(patch) {
     }
     out.stampOnOrchestratorHandoff = patch.stampOnOrchestratorHandoff;
   }
+  if (Object.hasOwn(patch, "preview2027CachePricing") && patch.preview2027CachePricing !== void 0) {
+    if (typeof patch.preview2027CachePricing !== "boolean") {
+      throw new ConfigValidationError("Invalid preview2027CachePricing: expected boolean");
+    }
+    out.preview2027CachePricing = patch.preview2027CachePricing;
+  }
+  if (Object.hasOwn(patch, "pricingOverrides") && patch.pricingOverrides !== void 0) {
+    if (!isPlainRecord(patch.pricingOverrides)) {
+      throw new ConfigValidationError("pricingOverrides must be a plain JSON object");
+    }
+    const rawOverrides = patch.pricingOverrides;
+    const validatedOverrides = {};
+    for (const modelKey of Object.getOwnPropertyNames(rawOverrides)) {
+      if (PROTO_POLLUTION_KEYS.has(modelKey)) {
+        continue;
+      }
+      if (!SAFE_MODEL_KEY_RE.test(modelKey)) {
+        throw new ConfigValidationError(`Invalid pricingOverrides model key: ${modelKey}`);
+      }
+      const rawEntry = rawOverrides[modelKey];
+      if (!isPlainRecord(rawEntry)) {
+        throw new ConfigValidationError(
+          `Invalid pricingOverrides.${modelKey}: expected plain object`
+        );
+      }
+      const validatedEntry = {};
+      for (const field of Object.getOwnPropertyNames(rawEntry)) {
+        if (PROTO_POLLUTION_KEYS.has(field)) {
+          continue;
+        }
+        if (!ALLOWED_PRICING_OVERRIDE_KEYS.has(field)) {
+          throw new ConfigValidationError(
+            `Unknown pricingOverrides.${modelKey} field: ${field}`
+          );
+        }
+        const rawVal = rawEntry[field];
+        if (rawVal === void 0) {
+          continue;
+        }
+        if (field === "pricingEstimated") {
+          if (typeof rawVal !== "boolean") {
+            throw new ConfigValidationError(
+              `Invalid pricingOverrides.${modelKey}.pricingEstimated: expected boolean`
+            );
+          }
+          validatedEntry.pricingEstimated = rawVal;
+        } else if (field === "inputUsdPer1M" || field === "outputUsdPer1M") {
+          if (typeof rawVal !== "number" || !Number.isFinite(rawVal) || rawVal < 0) {
+            throw new ConfigValidationError(
+              `Invalid pricingOverrides.${modelKey}.${field}: expected finite non-negative number`
+            );
+          }
+          validatedEntry[field] = rawVal;
+        } else if (field === "cacheReadMultiplier" || field === "cacheWriteMultiplier") {
+          validatedEntry[field] = assertBoundedNumber(
+            rawVal,
+            `pricingOverrides.${modelKey}.${field}`,
+            0,
+            10
+          );
+        } else if (field === "minCacheTtlMs") {
+          validatedEntry.minCacheTtlMs = assertBoundedNumber(
+            rawVal,
+            `pricingOverrides.${modelKey}.minCacheTtlMs`,
+            0,
+            864e5
+          );
+        }
+      }
+      validatedOverrides[modelKey] = validatedEntry;
+    }
+    out.pricingOverrides = validatedOverrides;
+  }
   if (Object.hasOwn(patch, "smartThresholds") && patch.smartThresholds !== void 0) {
     if (!isPlainRecord(patch.smartThresholds)) {
       throw new ConfigValidationError("smartThresholds must be an object");
@@ -303,13 +449,40 @@ function validateConfigPatch(patch) {
   }
   return out;
 }
+function clonePricingOverrides(source) {
+  const out = {};
+  if (!source) {
+    return out;
+  }
+  for (const key of Object.getOwnPropertyNames(source)) {
+    if (PROTO_POLLUTION_KEYS.has(key)) {
+      continue;
+    }
+    out[key] = { ...source[key] };
+  }
+  return out;
+}
 function mergeConfig(base, patch) {
+  const mergedOverrides = clonePricingOverrides(base.pricingOverrides);
+  if (patch.pricingOverrides) {
+    for (const key of Object.getOwnPropertyNames(patch.pricingOverrides)) {
+      if (PROTO_POLLUTION_KEYS.has(key)) {
+        continue;
+      }
+      mergedOverrides[key] = {
+        ...mergedOverrides[key] ?? {},
+        ...patch.pricingOverrides[key]
+      };
+    }
+  }
   return {
     version: 1,
     inlineStampMode: patch.inlineStampMode ?? base.inlineStampMode,
     hudSortMode: patch.hudSortMode ?? base.hudSortMode,
     timelineScope: patch.timelineScope ?? base.timelineScope,
     stampOnOrchestratorHandoff: patch.stampOnOrchestratorHandoff ?? base.stampOnOrchestratorHandoff,
+    preview2027CachePricing: patch.preview2027CachePricing ?? base.preview2027CachePricing,
+    pricingOverrides: mergedOverrides,
     smartThresholds: {
       ...base.smartThresholds,
       ...patch.smartThresholds ?? {}
@@ -327,6 +500,7 @@ function loadConfig(overrideDir) {
   if (!isPlainRecord(raw)) {
     return {
       ...DEFAULT_PULSE_USER_CONFIG,
+      pricingOverrides: clonePricingOverrides(DEFAULT_PULSE_USER_CONFIG.pricingOverrides),
       smartThresholds: { ...DEFAULT_PULSE_USER_CONFIG.smartThresholds },
       pollIntervalsMs: { ...DEFAULT_PULSE_USER_CONFIG.pollIntervalsMs }
     };
@@ -341,6 +515,7 @@ function loadConfig(overrideDir) {
   } catch {
     return {
       ...DEFAULT_PULSE_USER_CONFIG,
+      pricingOverrides: clonePricingOverrides(DEFAULT_PULSE_USER_CONFIG.pricingOverrides),
       smartThresholds: { ...DEFAULT_PULSE_USER_CONFIG.smartThresholds },
       pollIntervalsMs: { ...DEFAULT_PULSE_USER_CONFIG.pollIntervalsMs }
     };
@@ -359,14 +534,214 @@ function updateConfigPartial(patch, overrideDir) {
 // src/sidecar/telemetry-engine.ts
 import {
   closeSync,
-  existsSync as existsSync3,
+  existsSync as existsSync4,
   openSync,
   readSync,
-  statSync as statSync2,
+  statSync as statSync3,
   watch
 } from "node:fs";
+import os3 from "node:os";
+import path4 from "node:path";
+
+// src/core/billing-regime.ts
+import { existsSync as existsSync2, statSync as statSync2 } from "node:fs";
 import os2 from "node:os";
-import path3 from "node:path";
+import path2 from "node:path";
+var BYOK_PROVIDER_RE = /gemini[-_ ]?(?:api|direct|byok)/i;
+var PAYG_LABEL_RE = /\b(?:payg|pay[-_ ]?as[-_ ]?you[-_ ]?go|vertex|workspace\s+ai\s+credits)\b/i;
+var TEAM_LABEL_RE = /\b(?:teams?|business|enterprise|shared[-_ ]?quota)\b/i;
+var ROLLING_WINDOW_RE = /(?:5h|week(?:ly)?)/i;
+var UNDECREMENTED_THRESHOLD = 0.999999;
+function getByokSecretsPath(homeDir) {
+  const baseHome = homeDir?.trim() || os2.homedir();
+  return path2.join(baseHome, ".config", "antigravity", "byok-secrets.json");
+}
+function isTruthyEnvFlag(raw) {
+  if (typeof raw !== "string") {
+    return false;
+  }
+  const normalized = raw.trim().toLowerCase();
+  return normalized.length > 0 && normalized !== "0" && normalized !== "false";
+}
+function parseRemainingAmount(raw) {
+  if (raw === null || raw === void 0) {
+    return null;
+  }
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 ? raw : null;
+  }
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const parsed = Number(raw.trim());
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  }
+  return null;
+}
+function probeByokSecretsMetadata(input) {
+  const secretsPath = getByokSecretsPath(input.homeDir);
+  try {
+    if (input.fileExists && input.fileStat) {
+      if (!input.fileExists(secretsPath)) {
+        return { exists: false, sizeBytes: null };
+      }
+      const st2 = input.fileStat(secretsPath);
+      return st2 !== null ? { exists: true, sizeBytes: st2.size } : { exists: false, sizeBytes: null };
+    }
+    if (input.fileExists) {
+      return { exists: input.fileExists(secretsPath), sizeBytes: null };
+    }
+    if (input.fileStat) {
+      const st2 = input.fileStat(secretsPath);
+      return st2 !== null ? { exists: true, sizeBytes: st2.size } : { exists: false, sizeBytes: null };
+    }
+    if (!existsSync2(secretsPath)) {
+      return { exists: false, sizeBytes: null };
+    }
+    const st = statSync2(secretsPath);
+    if (!st.isFile()) {
+      return { exists: false, sizeBytes: null };
+    }
+    return { exists: true, sizeBytes: st.size };
+  } catch {
+    return { exists: false, sizeBytes: null };
+  }
+}
+function collectBucketSignals(quotaRaw, quotaBuckets) {
+  const bucketSignals = [];
+  const labelTexts = [];
+  const groups = quotaRaw?.response?.groups ?? quotaRaw?.groups ?? [];
+  const hasRawBuckets = groups.some((g) => Array.isArray(g.buckets) && g.buckets.length > 0);
+  for (const group of groups) {
+    const groupText = `${group.groupId ?? ""} ${group.displayName ?? ""}`.trim();
+    if (groupText) {
+      labelTexts.push(groupText);
+    }
+    for (const rawBucket of group.buckets ?? []) {
+      const b = rawBucket;
+      const bucketText = `${b.bucketId ?? ""} ${b.displayName ?? ""}`.trim();
+      const combined = `${groupText} ${bucketText}`.trim();
+      if (bucketText) {
+        labelTexts.push(bucketText);
+      }
+      const hasNumericFraction = typeof b.remainingFraction === "number" && Number.isFinite(b.remainingFraction);
+      const hasRemainingAmount = b.remainingAmount !== void 0;
+      bucketSignals.push({
+        labelText: combined,
+        windowText: `${b.window ?? ""} ${b.bucketId ?? ""} ${b.displayName ?? ""}`,
+        hasNumericFraction,
+        remainingFraction: hasNumericFraction ? Math.min(1, Math.max(0, b.remainingFraction)) : null,
+        hasRemainingAmount,
+        remainingAmount: parseRemainingAmount(b.remainingAmount),
+        isTeamOrPayg: PAYG_LABEL_RE.test(combined) || TEAM_LABEL_RE.test(combined)
+      });
+    }
+  }
+  if (!hasRawBuckets && Array.isArray(quotaBuckets)) {
+    for (const b of quotaBuckets) {
+      const combined = `${b.groupId ?? ""} ${b.bucketId ?? ""} ${b.displayName ?? ""}`.trim();
+      if (combined) {
+        labelTexts.push(combined);
+      }
+      const hasRemainingAmount = b.remainingAmount !== void 0;
+      const hasNumericFraction = !hasRemainingAmount && typeof b.remainingFraction === "number" && Number.isFinite(b.remainingFraction);
+      bucketSignals.push({
+        labelText: combined,
+        windowText: `${b.window ?? ""} ${b.bucketId ?? ""} ${b.displayName ?? ""}`,
+        hasNumericFraction,
+        remainingFraction: hasNumericFraction ? Math.min(1, Math.max(0, b.remainingFraction)) : null,
+        hasRemainingAmount,
+        remainingAmount: parseRemainingAmount(b.remainingAmount),
+        isTeamOrPayg: PAYG_LABEL_RE.test(combined) || TEAM_LABEL_RE.test(combined)
+      });
+    }
+  }
+  return { bucketSignals, labelTexts };
+}
+function detectBillingRegime(input) {
+  const env = input.env ?? process.env;
+  const { bucketSignals, labelTexts } = collectBucketSignals(input.quotaRaw, input.quotaBuckets);
+  const consumerRollingBuckets = bucketSignals.filter(
+    (b) => b.hasNumericFraction && !b.isTeamOrPayg && ROLLING_WINDOW_RE.test(b.windowText)
+  );
+  const hasConsumerRolling = consumerRollingBuckets.length > 0;
+  const allConsumerUndecremented = !hasConsumerRolling || consumerRollingBuckets.every(
+    (b) => b.remainingFraction !== null && b.remainingFraction >= UNDECREMENTED_THRESHOLD
+  );
+  const hasGeminiApiKeyEnv = Boolean(env.GEMINI_API_KEY?.trim());
+  const hasByokProvider = (input.apiProviders ?? []).some(
+    (p) => typeof p === "string" && BYOK_PROVIDER_RE.test(p)
+  );
+  const secretsMeta = probeByokSecretsMetadata(input);
+  if ((hasGeminiApiKeyEnv || hasByokProvider || secretsMeta.exists) && allConsumerUndecremented) {
+    const signals = [];
+    if (hasGeminiApiKeyEnv) signals.push("GEMINI_API_KEY env present");
+    if (hasByokProvider) signals.push("BYOK/Direct API provider detected");
+    if (secretsMeta.exists) {
+      signals.push(
+        secretsMeta.sizeBytes !== null ? `byok-secrets.json present (${secretsMeta.sizeBytes}B metadata only)` : "byok-secrets.json present (metadata only)"
+      );
+    }
+    return {
+      regime: "byok_gemini_api",
+      label: "BYOK Gemini API Key",
+      showConsumerCountdowns: false,
+      showCreditsUpsell: false,
+      thirdPartyAvailable: false,
+      noQuotaFallbackWarning: true,
+      reason: signals.join("; ")
+    };
+  }
+  const hasAdcAuth = isTruthyEnvFlag(env.AGY_ADC_AUTH);
+  const hasPaygLabel = labelTexts.some((text) => PAYG_LABEL_RE.test(text));
+  if ((hasAdcAuth || hasPaygLabel) && !hasConsumerRolling) {
+    const reasons = [];
+    if (hasAdcAuth) reasons.push("AGY_ADC_AUTH enabled");
+    if (hasPaygLabel) reasons.push("PAYG/Vertex quota group label matched");
+    return {
+      regime: "workspace_or_gcp_payg",
+      label: "PAYG \u6309\u91CF\u8BA1\u8D39",
+      showConsumerCountdowns: false,
+      showCreditsUpsell: false,
+      thirdPartyAvailable: true,
+      noQuotaFallbackWarning: false,
+      reason: reasons.join("; ")
+    };
+  }
+  const hasTeamLabel = labelTexts.some((text) => TEAM_LABEL_RE.test(text));
+  if (hasTeamLabel && !hasConsumerRolling) {
+    return {
+      regime: "workspace_shared_team",
+      label: "Gemini Teams Quota\uFF08\u5171\u4EAB\u914D\u989D\uFF09",
+      showConsumerCountdowns: false,
+      showCreditsUpsell: false,
+      thirdPartyAvailable: true,
+      noQuotaFallbackWarning: false,
+      reason: "Workspace shared team quota group detected"
+    };
+  }
+  const countBuckets = bucketSignals.filter((b) => b.hasRemainingAmount && !b.hasNumericFraction);
+  if (countBuckets.length > 0 || bucketSignals.length === 0) {
+    const firstAmount = countBuckets.find((b) => b.remainingAmount !== null)?.remainingAmount ?? null;
+    const label = firstAmount !== null ? `${firstAmount} remaining` : "Quota info unavailable";
+    return {
+      regime: "count_metered_or_trial",
+      label,
+      showConsumerCountdowns: false,
+      showCreditsUpsell: false,
+      thirdPartyAvailable: true,
+      noQuotaFallbackWarning: false,
+      reason: countBuckets.length > 0 ? "Count-metered remainingAmount bucket without fraction" : "No quota buckets reported"
+    };
+  }
+  return {
+    regime: "consumer_metered",
+    label: "Consumer Plan (5h / Weekly)",
+    showConsumerCountdowns: true,
+    showCreditsUpsell: false,
+    thirdPartyAvailable: true,
+    noQuotaFallbackWarning: false,
+    reason: "Consumer rolling quota buckets with remainingFraction"
+  };
+}
 
 // src/core/etag.ts
 import { createHash } from "node:crypto";
@@ -474,10 +849,6 @@ function computeHudSemanticEtag(snapshot) {
   return computeDeterministicEtag(stripVolatileHudFields(snapshot));
 }
 
-// src/core/topology-builder.ts
-import { existsSync as existsSync2, readdirSync, readFileSync as readFileSync2 } from "node:fs";
-import path2 from "node:path";
-
 // src/core/formatters.ts
 function toIntToken(v) {
   const n = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v.trim()) : 0;
@@ -548,6 +919,326 @@ function parseDurationMs(raw) {
     match = DURATION_SEGMENT_RE.exec(trimmed);
   }
   return Number.isFinite(totalMs) && totalMs >= 0 ? Math.round(totalMs) : 0;
+}
+
+// src/core/finops-calculator.ts
+var CACHE_POLICY_2027_EFFECTIVE_MS = Date.parse("2027-01-12T00:00:00Z");
+var MIN_CACHE_TTL_MS = 3e5;
+var CACHE_BUST_DROP_RATIO = 0.5;
+var CACHE_BUST_MIN_INPUT_TOKENS = 8e3;
+var STRICT_APEX_THINKING_RATIO_PCT = 80;
+var STRICT_APEX_MAX_RESPONSE_TOKENS = 500;
+var LEGACY_CACHE_WRITE_MULTIPLIER = 1;
+var POLICY_2027_CACHE_WRITE_MULTIPLIER = 1.25;
+var PROTO_POLLUTION_KEYS2 = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+var BASELINE_MODEL_PRICING = {
+  "gemini-4-carbon": {
+    modelKey: "gemini-4-carbon",
+    inputUsdPer1M: 4,
+    outputUsdPer1M: 20,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: false
+  },
+  "gemini-4-neon": {
+    modelKey: "gemini-4-neon",
+    inputUsdPer1M: 3,
+    outputUsdPer1M: 15,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: false
+  },
+  "gemini-helium": {
+    modelKey: "gemini-helium",
+    inputUsdPer1M: 1.5,
+    outputUsdPer1M: 7.5,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: false
+  },
+  "gemini-4-hydrogen": {
+    modelKey: "gemini-4-hydrogen",
+    inputUsdPer1M: 1.5,
+    outputUsdPer1M: 7.5,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: false
+  },
+  "gemini-3.5-flash-lite": {
+    modelKey: "gemini-3.5-flash-lite",
+    inputUsdPer1M: 0.25,
+    outputUsdPer1M: 1.5,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: true
+  },
+  "gemini-3.1-flash-lite": {
+    modelKey: "gemini-3.1-flash-lite",
+    inputUsdPer1M: 0.25,
+    outputUsdPer1M: 1.5,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: true
+  },
+  "claude-opus-5-5": {
+    modelKey: "claude-opus-5-5",
+    inputUsdPer1M: 15,
+    outputUsdPer1M: 75,
+    cacheReadMultiplier: 0.1,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: true
+  },
+  "claude-sonnet-5-5": {
+    modelKey: "claude-sonnet-5-5",
+    inputUsdPer1M: 3,
+    outputUsdPer1M: 15,
+    cacheReadMultiplier: 0.1,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: true
+  }
+};
+function roundUsd(value) {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  const rounded = Math.round(value * 1e8) / 1e8;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+function safeNonNegative(value) {
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+function isSafeOverrideKey(key) {
+  return Boolean(key) && !PROTO_POLLUTION_KEYS2.has(key);
+}
+function canonicalizePricingKey(rawModel) {
+  const cleaned = rawModel.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  if (!cleaned) {
+    return { modelKey: "gemini-helium", unknownFallback: true };
+  }
+  if (/\bargon\b/.test(cleaned) || /argon/.test(cleaned)) {
+    return { modelKey: "gemini-4-carbon", unknownFallback: false };
+  }
+  if (/carbon/.test(cleaned)) {
+    return { modelKey: "gemini-4-carbon", unknownFallback: false };
+  }
+  if (/neon/.test(cleaned)) {
+    return { modelKey: "gemini-4-neon", unknownFallback: false };
+  }
+  if (/helium/.test(cleaned)) {
+    return { modelKey: "gemini-helium", unknownFallback: false };
+  }
+  if (/hydrogen/.test(cleaned)) {
+    return { modelKey: "gemini-4-hydrogen", unknownFallback: false };
+  }
+  if (/claude/.test(cleaned) || /opus/.test(cleaned) || /sonnet/.test(cleaned)) {
+    if (/opus/.test(cleaned)) {
+      return { modelKey: "claude-opus-5-5", unknownFallback: false };
+    }
+    if (/sonnet/.test(cleaned)) {
+      return { modelKey: "claude-sonnet-5-5", unknownFallback: false };
+    }
+  }
+  if (/3[.-]1/.test(cleaned) && /flash/.test(cleaned)) {
+    return { modelKey: "gemini-3.1-flash-lite", unknownFallback: false };
+  }
+  if (/3[.-]5/.test(cleaned) && /flash/.test(cleaned)) {
+    return { modelKey: "gemini-3.5-flash-lite", unknownFallback: false };
+  }
+  if (/flash/.test(cleaned)) {
+    return { modelKey: "gemini-3.5-flash-lite", unknownFallback: false };
+  }
+  return { modelKey: "gemini-helium", unknownFallback: true };
+}
+function getSafeOverride(overrides, key) {
+  if (!overrides || !isSafeOverrideKey(key) || !Object.hasOwn(overrides, key)) {
+    return void 0;
+  }
+  const entry = overrides[key];
+  return entry && typeof entry === "object" && !Array.isArray(entry) ? entry : void 0;
+}
+function applyPricingOverride(base, override) {
+  if (!override) {
+    return { ...base };
+  }
+  const out = { ...base };
+  if (typeof override.inputUsdPer1M === "number" && Number.isFinite(override.inputUsdPer1M) && override.inputUsdPer1M >= 0) {
+    out.inputUsdPer1M = override.inputUsdPer1M;
+  }
+  if (typeof override.outputUsdPer1M === "number" && Number.isFinite(override.outputUsdPer1M) && override.outputUsdPer1M >= 0) {
+    out.outputUsdPer1M = override.outputUsdPer1M;
+  }
+  if (typeof override.cacheReadMultiplier === "number" && Number.isFinite(override.cacheReadMultiplier) && override.cacheReadMultiplier >= 0 && override.cacheReadMultiplier <= 10) {
+    out.cacheReadMultiplier = override.cacheReadMultiplier;
+  }
+  if (typeof override.cacheWriteMultiplier === "number" && Number.isFinite(override.cacheWriteMultiplier) && override.cacheWriteMultiplier >= 0 && override.cacheWriteMultiplier <= 10) {
+    out.cacheWriteMultiplier = override.cacheWriteMultiplier;
+  }
+  if (typeof override.minCacheTtlMs === "number" && Number.isFinite(override.minCacheTtlMs) && override.minCacheTtlMs >= 0 && override.minCacheTtlMs <= 864e5) {
+    out.minCacheTtlMs = override.minCacheTtlMs;
+  }
+  if (typeof override.pricingEstimated === "boolean") {
+    out.pricingEstimated = override.pricingEstimated;
+  }
+  return out;
+}
+function hasExplicitWriteMultiplierOverride(rawModel, canonicalKey, overrides) {
+  const candidates = [rawModel.trim(), rawModel.trim().toLowerCase(), canonicalKey];
+  for (const key of candidates) {
+    const ov = getSafeOverride(overrides, key);
+    if (ov && typeof ov.cacheWriteMultiplier === "number" && Number.isFinite(ov.cacheWriteMultiplier) && ov.cacheWriteMultiplier >= 0 && ov.cacheWriteMultiplier <= 10) {
+      return true;
+    }
+  }
+  return false;
+}
+function resolveEffectiveCachePolicy(tsMs, policyMode, preview2027CachePricing) {
+  if (policyMode === "legacy") {
+    return "legacy";
+  }
+  if (policyMode === "2027-01-12") {
+    return "2027-01-12";
+  }
+  if (preview2027CachePricing === true) {
+    return "2027-01-12";
+  }
+  return Number.isFinite(tsMs) && tsMs >= CACHE_POLICY_2027_EFFECTIVE_MS ? "2027-01-12" : "legacy";
+}
+function resolveModelPricing(rawModel, overrides) {
+  const trimmed = rawModel.trim();
+  const lower = trimmed.toLowerCase();
+  const { modelKey, unknownFallback } = canonicalizePricingKey(trimmed);
+  const baseTemplate = BASELINE_MODEL_PRICING[modelKey] ?? BASELINE_MODEL_PRICING["gemini-helium"];
+  const base = {
+    ...baseTemplate,
+    pricingEstimated: unknownFallback ? true : baseTemplate.pricingEstimated
+  };
+  const canonicalOverride = getSafeOverride(overrides, modelKey);
+  const lowerOverride = lower !== modelKey ? getSafeOverride(overrides, lower) : void 0;
+  const exactOverride = trimmed !== modelKey && trimmed !== lower ? getSafeOverride(overrides, trimmed) : void 0;
+  let resolved = applyPricingOverride(base, canonicalOverride);
+  resolved = applyPricingOverride(resolved, lowerOverride);
+  resolved = applyPricingOverride(resolved, exactOverride);
+  return resolved;
+}
+function computeTurnFinOpsMetrics(input) {
+  const lookupName = input.responseModel?.trim() || input.modelDisplayName?.trim() || "";
+  const pricing = resolveModelPricing(lookupName, input.pricingOverrides);
+  const policyMode = input.policyMode ?? "auto";
+  const effectiveTsMs = input.tsMs !== null && Number.isFinite(input.tsMs) ? input.tsMs : Number.NaN;
+  const cachePolicyApplied = resolveEffectiveCachePolicy(
+    effectiveTsMs,
+    policyMode,
+    input.preview2027CachePricing
+  );
+  const inputTokens = safeNonNegative(input.inputTokens);
+  const cacheReadTokens = safeNonNegative(input.cacheReadTokens);
+  const outputTokens = safeNonNegative(input.outputTokens);
+  const responseOutputTokens = safeNonNegative(input.responseOutputTokens);
+  const explicitWriteMult = hasExplicitWriteMultiplierOverride(
+    lookupName,
+    pricing.modelKey,
+    input.pricingOverrides
+  );
+  const effectiveWriteMult = explicitWriteMult ? pricing.cacheWriteMultiplier : cachePolicyApplied === "2027-01-12" ? POLICY_2027_CACHE_WRITE_MULTIPLIER : LEGACY_CACHE_WRITE_MULTIPLIER;
+  const writeCostUsd = inputTokens / 1e6 * pricing.inputUsdPer1M * effectiveWriteMult;
+  const readCostUsd = cacheReadTokens / 1e6 * pricing.inputUsdPer1M * pricing.cacheReadMultiplier;
+  const outputCostUsd = outputTokens / 1e6 * pricing.outputUsdPer1M;
+  const shadowCostUsd = writeCostUsd + readCostUsd + outputCostUsd;
+  const noCacheBaselineUsd = (inputTokens + cacheReadTokens) / 1e6 * pricing.inputUsdPer1M;
+  const cacheSavedUsd = noCacheBaselineUsd - (writeCostUsd + readCostUsd);
+  const interTurnGapMs = input.tsMs !== null && input.prevTurnTsMs !== null && Number.isFinite(input.tsMs) && Number.isFinite(input.prevTurnTsMs) && input.tsMs >= input.prevTurnTsMs ? input.tsMs - input.prevTurnTsMs : null;
+  let cacheBustKind = "none";
+  if (input.prevTurnCacheReadTokens !== null && Number.isFinite(input.prevTurnCacheReadTokens) && input.prevTurnCacheReadTokens > 0 && cacheReadTokens < input.prevTurnCacheReadTokens * CACHE_BUST_DROP_RATIO && inputTokens > CACHE_BUST_MIN_INPUT_TOKENS) {
+    const ttlMs = pricing.minCacheTtlMs || MIN_CACHE_TTL_MS;
+    cacheBustKind = interTurnGapMs !== null && interTurnGapMs > ttlMs ? "ttl_cold_rewrite" : "prefix_mutation_bust";
+  }
+  const isStrictApexOverthinking = input.tier === "apex" && Number.isFinite(input.thinkingRatioPct) && input.thinkingRatioPct >= STRICT_APEX_THINKING_RATIO_PCT && responseOutputTokens <= STRICT_APEX_MAX_RESPONSE_TOKENS && outputTokens > 0;
+  let estimatedHeliumSavingsUsd = 0;
+  if (isStrictApexOverthinking) {
+    const heliumPricing = resolveModelPricing("gemini-helium", input.pricingOverrides);
+    const heliumExplicitWrite = hasExplicitWriteMultiplierOverride(
+      "gemini-helium",
+      heliumPricing.modelKey,
+      input.pricingOverrides
+    );
+    const heliumWriteMult = heliumExplicitWrite ? heliumPricing.cacheWriteMultiplier : cachePolicyApplied === "2027-01-12" ? POLICY_2027_CACHE_WRITE_MULTIPLIER : LEGACY_CACHE_WRITE_MULTIPLIER;
+    const heliumCostUsd = inputTokens / 1e6 * heliumPricing.inputUsdPer1M * heliumWriteMult + cacheReadTokens / 1e6 * heliumPricing.inputUsdPer1M * heliumPricing.cacheReadMultiplier + outputTokens / 1e6 * heliumPricing.outputUsdPer1M;
+    estimatedHeliumSavingsUsd = Math.max(0, shadowCostUsd - heliumCostUsd);
+  }
+  return {
+    modelKey: pricing.modelKey,
+    cachePolicyApplied,
+    writeCostUsd: roundUsd(writeCostUsd),
+    readCostUsd: roundUsd(readCostUsd),
+    outputCostUsd: roundUsd(outputCostUsd),
+    shadowCostUsd: roundUsd(shadowCostUsd),
+    cacheSavedUsd: roundUsd(cacheSavedUsd),
+    interTurnGapMs,
+    cacheBustKind,
+    isStrictApexOverthinking,
+    estimatedHeliumSavingsUsd: roundUsd(estimatedHeliumSavingsUsd),
+    pricingEstimated: Boolean(pricing.pricingEstimated)
+  };
+}
+function aggregateFinOpsSummary(entries, windowLabel, cachePolicy) {
+  let totalInputTokens = 0;
+  let totalCacheReadTokens = 0;
+  let totalShadowCostUsd = 0;
+  let totalCacheSavedUsd = 0;
+  let ttlColdRewriteCount = 0;
+  let prefixMutationBustCount = 0;
+  let overthinkingTurnCount = 0;
+  let estimatedHeliumSavingsUsd = 0;
+  let plannerShadowCostUsd = 0;
+  let executorShadowCostUsd = 0;
+  let hasEstimatedPricing = false;
+  for (const entry of entries) {
+    totalInputTokens += safeNonNegative(entry.inputTokens);
+    totalCacheReadTokens += safeNonNegative(entry.cacheReadTokens);
+    const shadow = Number.isFinite(entry.shadowCostUsd) ? entry.shadowCostUsd : 0;
+    const saved = Number.isFinite(entry.cacheSavedUsd) ? entry.cacheSavedUsd : 0;
+    totalShadowCostUsd += shadow;
+    totalCacheSavedUsd += saved;
+    if (entry.cacheBustKind === "ttl_cold_rewrite") {
+      ttlColdRewriteCount += 1;
+    } else if (entry.cacheBustKind === "prefix_mutation_bust") {
+      prefixMutationBustCount += 1;
+    }
+    if (entry.isStrictApexOverthinking) {
+      overthinkingTurnCount += 1;
+      estimatedHeliumSavingsUsd += safeNonNegative(entry.estimatedHeliumSavingsUsd);
+    }
+    if (entry.orchestratorRole === "planner") {
+      plannerShadowCostUsd += shadow;
+    } else if (entry.orchestratorRole === "executor") {
+      executorShadowCostUsd += shadow;
+    }
+    if (entry.pricingEstimated) {
+      hasEstimatedPricing = true;
+    }
+  }
+  return {
+    windowLabel,
+    cachePolicy,
+    totalShadowCostUsd: roundUsd(totalShadowCostUsd),
+    totalCacheSavedUsd: roundUsd(totalCacheSavedUsd),
+    avgCacheHitPct: computeCacheHitPct(totalInputTokens, totalCacheReadTokens),
+    ttlColdRewriteCount,
+    prefixMutationBustCount,
+    overthinkingTurnCount,
+    estimatedHeliumSavingsUsd: roundUsd(estimatedHeliumSavingsUsd),
+    plannerShadowCostUsd: roundUsd(plannerShadowCostUsd),
+    executorShadowCostUsd: roundUsd(executorShadowCostUsd),
+    hasEstimatedPricing
+  };
 }
 
 // src/core/orchestrator-detector.ts
@@ -690,7 +1381,7 @@ function compareRankDesc(a, b) {
   }
   return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
 }
-function safeNonNegative(value) {
+function safeNonNegative2(value) {
   return Number.isFinite(value) && value > 0 ? value : 0;
 }
 function makeEmptySplitSummary() {
@@ -898,12 +1589,12 @@ function detectOrchestratorSessionTurns(chronologicalTurns) {
     }
     if (attr.meta.orchestratorRole === "planner") {
       plannerTurns += 1;
-      plannerMs += safeNonNegative(turn.totalMs);
-      plannerTokens += safeNonNegative(turn.totalTokens);
+      plannerMs += safeNonNegative2(turn.totalMs);
+      plannerTokens += safeNonNegative2(turn.totalTokens);
     } else if (attr.meta.orchestratorRole === "executor") {
       executorTurns += 1;
-      executorMs += safeNonNegative(turn.totalMs);
-      executorTokens += safeNonNegative(turn.totalTokens);
+      executorMs += safeNonNegative2(turn.totalMs);
+      executorTokens += safeNonNegative2(turn.totalTokens);
     }
     if (attr.meta.transitionKind === "orchestrator_handoff") {
       handoffCount += 1;
@@ -1547,6 +2238,10 @@ function reconcileRequestedVsServed(params) {
   };
 }
 
+// src/core/topology-builder.ts
+import { existsSync as existsSync3, readdirSync, readFileSync as readFileSync2 } from "node:fs";
+import path3 from "node:path";
+
 // src/core/state-machine.ts
 var ERROR_REASON_RE = /RESOURCE_EXHAUSTED|429|QUOTA|ERROR|FAILED/i;
 var STEP_ERROR_RE = /ERROR|FAILED/i;
@@ -1885,8 +2580,8 @@ function readFallbackTitleFromAnnotations(antigravityDataDir, cascadeId) {
   if (!antigravityDataDir || !isSafeSegment(cascadeId)) {
     return null;
   }
-  const pbtxtPath = path2.join(antigravityDataDir, "annotations", `${cascadeId}.pbtxt`);
-  if (!existsSync2(pbtxtPath)) {
+  const pbtxtPath = path3.join(antigravityDataDir, "annotations", `${cascadeId}.pbtxt`);
+  if (!existsSync3(pbtxtPath)) {
     return null;
   }
   try {
@@ -1943,7 +2638,7 @@ function resolveCascadeTitle(summary, antigravityDataDir, cascadeId, role, extra
   return `Cascade ${cascadeId.slice(0, 8)}`;
 }
 function readParentRefsFromSqliteReadOnly(dbPath) {
-  if (!existsSync2(dbPath) || typeof process.getBuiltinModule !== "function") {
+  if (!existsSync3(dbPath) || typeof process.getBuiltinModule !== "function") {
     return null;
   }
   const sqlite = process.getBuiltinModule("node:sqlite");
@@ -2056,16 +2751,16 @@ function buildTopologyGraph(input) {
     if (!input.antigravityDataDir) {
       continue;
     }
-    const sysGenDir = path2.join(input.antigravityDataDir, "brain", parentCid, ".system_generated");
-    if (!existsSync2(sysGenDir)) {
+    const sysGenDir = path3.join(input.antigravityDataDir, "brain", parentCid, ".system_generated");
+    if (!existsSync3(sysGenDir)) {
       continue;
     }
-    const subagentsDir = path2.join(sysGenDir, "subagents");
-    if (existsSync2(subagentsDir)) {
+    const subagentsDir = path3.join(sysGenDir, "subagents");
+    if (existsSync3(subagentsDir)) {
       try {
         const files = readdirSync(subagentsDir).filter((name) => name.endsWith(".json")).sort();
         for (const fileName of files) {
-          const fullPath = path2.join(subagentsDir, fileName);
+          const fullPath = path3.join(subagentsDir, fileName);
           try {
             const parsed = JSON.parse(readFileSync2(fullPath, "utf8"));
             const subCid = parsed.conversationId?.trim();
@@ -2100,8 +2795,8 @@ function buildTopologyGraph(input) {
         );
       }
     }
-    const swarmMembersPath = path2.join(sysGenDir, "swarm", "members.json");
-    if (existsSync2(swarmMembersPath)) {
+    const swarmMembersPath = path3.join(sysGenDir, "swarm", "members.json");
+    if (existsSync3(swarmMembersPath)) {
       try {
         const parsed = JSON.parse(readFileSync2(swarmMembersPath, "utf8"));
         for (const [memberName, member] of Object.entries(parsed?.members ?? {})) {
@@ -2167,8 +2862,8 @@ function buildTopologyGraph(input) {
       }
     }
     if (!rec.parentCascadeId && input.enableSqliteFallback !== false && input.antigravityDataDir && isSafeSegment(cid)) {
-      const dbPath = path2.join(input.antigravityDataDir, "conversations", `${cid}.db`);
-      if (existsSync2(dbPath)) {
+      const dbPath = path3.join(input.antigravityDataDir, "conversations", `${cid}.db`);
+      if (existsSync3(dbPath)) {
         const sqliteRefs = readParentRefsFromSqliteReadOnly(dbPath);
         if (sqliteRefs?.parentCascadeId && sqliteRefs.parentCascadeId !== cid) {
           rec.parentCascadeId = sqliteRefs.parentCascadeId;
@@ -2366,6 +3061,59 @@ function buildTopologyGraph(input) {
       if (aSpawn !== bSpawn) return aSpawn - bSpawn;
       return a < b ? -1 : a > b ? 1 : 0;
     });
+    let orchestratorMeta;
+    const genEntriesWithChat = genMetas.map((entry, entryIndex) => ({ entry, entryIndex })).filter((item) => Boolean(item.entry?.chatModel));
+    if (genEntriesWithChat.length > 0) {
+      const rawOffset = input.stepOffsetByCascade?.[cid];
+      const stepOffset = typeof rawOffset === "number" && Number.isFinite(rawOffset) && rawOffset > 0 ? Math.trunc(rawOffset) : 0;
+      const orderedGenEntries = [...genEntriesWithChat].sort((a, b) => {
+        const aChat = a.entry.chatModel;
+        const bChat = b.entry.chatModel;
+        const aMs = Date.parse(aChat.chatStartMetadata?.createdAt ?? aChat.createdAt ?? aChat.timestamp ?? "") || 0;
+        const bMs = Date.parse(bChat.chatStartMetadata?.createdAt ?? bChat.createdAt ?? bChat.timestamp ?? "") || 0;
+        if (aMs !== bMs) return aMs - bMs;
+        const aFirst = Array.isArray(a.entry.stepIndices) && typeof a.entry.stepIndices[0] === "number" ? Math.trunc(a.entry.stepIndices[0]) : Number.MAX_SAFE_INTEGER;
+        const bFirst = Array.isArray(b.entry.stepIndices) && typeof b.entry.stepIndices[0] === "number" ? Math.trunc(b.entry.stepIndices[0]) : Number.MAX_SAFE_INTEGER;
+        if (aFirst !== bFirst) return aFirst - bFirst;
+        return a.entryIndex - b.entryIndex;
+      });
+      const turnSignals = orderedGenEntries.map(({ entry }) => {
+        const cm = entry.chatModel;
+        const stepIndices = Array.isArray(entry.stepIndices) ? entry.stepIndices.filter((idx) => typeof idx === "number" && Number.isFinite(idx)).map((idx) => Math.trunc(idx)) : [];
+        const localIndices = stepOffset > 0 ? stepIndices.map((idx) => idx - stepOffset) : stepIndices;
+        const stepSig = extractTurnStepSignals(tailSteps, localIndices);
+        const turnReqRaw = cm.customMetadata?.model_enum?.trim() || (rec.requestedModelRaw && rec.requestedModelRaw !== "unknown" ? rec.requestedModelRaw : null);
+        const turnRouting = reconcileRequestedVsServed({
+          catalog: input.modelCatalog,
+          requestedModelRaw: turnReqRaw,
+          requestedSource,
+          latestGenMeta: entry
+        });
+        const usage = cm.usage;
+        const totalTokens = toIntToken(usage?.inputTokens) + toIntToken(usage?.cacheReadTokens) + toIntToken(usage?.outputTokens);
+        const totalMs = parseDurationMs(cm.timeToFirstToken) + parseDurationMs(cm.streamingDuration);
+        return {
+          cascadeId: cid,
+          requestedRaw: turnReqRaw,
+          requestedDisplayName: turnRouting.requestedModel.displayName,
+          servedDisplayName: turnRouting.servedModel.displayName,
+          responseModel: turnRouting.servedModel.responseModel,
+          tier: turnRouting.servedModel.tier,
+          effortTier: turnRouting.servedModel.effortTier,
+          retryCount: turnRouting.retryCount,
+          routingStatus: turnRouting.routingStatus,
+          stepIndices,
+          totalMs,
+          totalTokens,
+          currTurnStepNames: stepSig.toolNames,
+          currTurnTextHint: stepSig.hasPlanReviewHint ? "[plan review due]" : null
+        };
+      });
+      const detected = detectOrchestratorSessionTurns(turnSignals);
+      if (detected.splitSummary.isOrchestratorSession && detected.perTurn.length > 0) {
+        orchestratorMeta = detected.perTurn[detected.perTurn.length - 1].meta;
+      }
+    }
     const node = {
       cascadeId: cid,
       rootCascadeId: rootByCascadeId[cid] ?? cid,
@@ -2402,6 +3150,7 @@ function buildTopologyGraph(input) {
       lastModifiedTime,
       spawnStepIndex: rec.spawnStepIndex,
       ...rec.swarmState ? { swarmState: rec.swarmState } : {},
+      ...orchestratorMeta ? { orchestratorMeta } : {},
       childrenIds: sortedChildren
     };
     nodesByCascadeId[cid] = node;
@@ -2455,7 +3204,8 @@ var EFFORT_SHORT_MAP = {
   high: "(H)",
   medium: "(M)",
   med: "(M)",
-  low: "(L)"
+  low: "(L)",
+  minimal: "(Min)"
 };
 function compareStringAsc(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -2489,12 +3239,15 @@ function compactModelLabel(servedModel) {
     label = pendingStripped;
   }
   let effortSuffix = "";
-  const effortMatch = /\s*\((xhigh|high|medium|med|low)\)\s*$/i.exec(label);
+  const effortMatch = /\s*\((xhigh|high|medium|med|low|minimal)\)\s*$/i.exec(label);
   if (effortMatch?.[1]) {
     effortSuffix = EFFORT_SHORT_MAP[effortMatch[1].toLowerCase()] ?? "";
     label = label.slice(0, effortMatch.index).trim();
   }
-  label = label.replace(/^(?:Gemini|Claude)\s+(?:\d+(?:\.\d+)*\s+)?/i, "").replace(/^OpenAI\s+/i, "").replace(/^(Opus|Sonnet|Haiku|Carbon|Argon|Hydrogen|Flash(?:\s+Lite)?)\s+\d+(?:\.\d+)*$/i, "$1").trim();
+  label = label.replace(/^(?:Gemini|Claude)\s+(?:\d+(?:\.\d+)*\s+)?/i, "").replace(/^OpenAI\s+/i, "").replace(
+    /^(Opus|Sonnet|Haiku|Carbon|Neon|Helium|Argon|Hydrogen|Flash(?:\s+Lite)?)\s+\d+(?:\.\d+)*$/i,
+    "$1"
+  ).trim();
   if (!label) {
     label = "Unknown";
   }
@@ -2610,12 +3363,126 @@ function selectDominantNode(treeNodes, rootCascadeId) {
   }
   return best;
 }
+function computeCascadeFinOpsEntries(cascadeId, node, entries, modelCatalog, policyMode, preview2027CachePricing, pricingOverrides) {
+  const ordered = entries.map((entry, entryIndex) => ({ entry, entryIndex })).filter((x) => Boolean(x.entry?.chatModel)).sort((a, b) => {
+    const ac = a.entry.chatModel;
+    const bc = b.entry.chatModel;
+    const am = Date.parse(ac.chatStartMetadata?.createdAt ?? ac.createdAt ?? ac.timestamp ?? "") || 0;
+    const bm = Date.parse(bc.chatStartMetadata?.createdAt ?? bc.createdAt ?? bc.timestamp ?? "") || 0;
+    if (am !== bm) return am - bm;
+    const af = Array.isArray(a.entry.stepIndices) && typeof a.entry.stepIndices[0] === "number" ? Math.trunc(a.entry.stepIndices[0]) : Number.MAX_SAFE_INTEGER;
+    const bf = Array.isArray(b.entry.stepIndices) && typeof b.entry.stepIndices[0] === "number" ? Math.trunc(b.entry.stepIndices[0]) : Number.MAX_SAFE_INTEGER;
+    if (af !== bf) return af - bf;
+    return a.entryIndex - b.entryIndex;
+  });
+  if (ordered.length === 0) {
+    return { items: [], shadowCostUsd: 0, cacheSavedUsd: 0 };
+  }
+  const parsedRecords = ordered.map(({ entry }) => {
+    const cm = entry.chatModel;
+    const reqRaw = cm.customMetadata?.model_enum?.trim() || (node?.requestedModel?.raw && node.requestedModel.raw !== "unknown" ? node.requestedModel.raw : null);
+    const routing = reconcileRequestedVsServed({
+      catalog: modelCatalog,
+      requestedModelRaw: reqRaw,
+      requestedSource: node?.requestedModel?.source,
+      latestGenMeta: entry
+    });
+    const usage = cm.usage;
+    const inputTokens = toIntToken(usage?.inputTokens);
+    const cacheReadTokens = toIntToken(usage?.cacheReadTokens);
+    const outputTokens = toIntToken(usage?.outputTokens);
+    const thinkingOutputTokens = toIntToken(usage?.thinkingOutputTokens);
+    const responseOutputTokens = toIntToken(usage?.responseOutputTokens) || Math.max(0, outputTokens - thinkingOutputTokens);
+    const thinkingRatioPct = outputTokens > 0 ? Math.min(100, thinkingOutputTokens / outputTokens * 100) : 0;
+    const rawTs = cm.chatStartMetadata?.createdAt ?? cm.createdAt ?? cm.timestamp ?? null;
+    const parsedMs = rawTs ? Date.parse(rawTs) : Number.NaN;
+    const tsMs = Number.isFinite(parsedMs) ? parsedMs : null;
+    const stepIndices = Array.isArray(entry.stepIndices) ? entry.stepIndices.filter((idx) => typeof idx === "number" && Number.isFinite(idx)).map((idx) => Math.trunc(idx)) : [];
+    const totalMs = parseDurationMs(cm.timeToFirstToken) + parseDurationMs(cm.streamingDuration);
+    return {
+      reqRaw,
+      routing,
+      inputTokens,
+      cacheReadTokens,
+      outputTokens,
+      thinkingOutputTokens,
+      responseOutputTokens,
+      thinkingRatioPct,
+      tsMs,
+      stepIndices,
+      totalMs
+    };
+  });
+  const signals = parsedRecords.map((rec) => ({
+    cascadeId,
+    requestedRaw: rec.reqRaw,
+    requestedDisplayName: rec.routing.requestedModel.displayName,
+    servedDisplayName: rec.routing.servedModel.displayName,
+    responseModel: rec.routing.servedModel.responseModel,
+    tier: rec.routing.servedModel.tier,
+    effortTier: rec.routing.servedModel.effortTier,
+    retryCount: rec.routing.retryCount,
+    routingStatus: rec.routing.routingStatus,
+    stepIndices: rec.stepIndices,
+    totalMs: rec.totalMs,
+    totalTokens: rec.inputTokens + rec.cacheReadTokens + rec.outputTokens
+  }));
+  const detected = detectOrchestratorSessionTurns(signals);
+  const items = [];
+  let prevTsMs = null;
+  let prevCacheRead = null;
+  let shadowCostUsd = 0;
+  let cacheSavedUsd = 0;
+  for (let i = 0; i < parsedRecords.length; i += 1) {
+    const rec = parsedRecords[i];
+    const metrics = computeTurnFinOpsMetrics({
+      responseModel: rec.routing.servedModel.responseModel,
+      modelDisplayName: rec.routing.servedModel.displayName,
+      tier: rec.routing.servedModel.tier,
+      inputTokens: rec.inputTokens,
+      cacheReadTokens: rec.cacheReadTokens,
+      outputTokens: rec.outputTokens,
+      thinkingOutputTokens: rec.thinkingOutputTokens,
+      responseOutputTokens: rec.responseOutputTokens,
+      thinkingRatioPct: rec.thinkingRatioPct,
+      tsMs: rec.tsMs,
+      prevTurnTsMs: prevTsMs,
+      prevTurnCacheReadTokens: prevCacheRead,
+      policyMode,
+      preview2027CachePricing,
+      pricingOverrides
+    });
+    prevTsMs = rec.tsMs;
+    prevCacheRead = rec.cacheReadTokens;
+    shadowCostUsd += metrics.shadowCostUsd;
+    cacheSavedUsd += metrics.cacheSavedUsd;
+    items.push({
+      inputTokens: rec.inputTokens,
+      cacheReadTokens: rec.cacheReadTokens,
+      cacheBustKind: metrics.cacheBustKind,
+      shadowCostUsd: metrics.shadowCostUsd,
+      cacheSavedUsd: metrics.cacheSavedUsd,
+      isStrictApexOverthinking: metrics.isStrictApexOverthinking,
+      estimatedHeliumSavingsUsd: metrics.estimatedHeliumSavingsUsd,
+      orchestratorRole: detected.perTurn[i]?.meta.orchestratorRole ?? "standalone",
+      pricingEstimated: metrics.pricingEstimated
+    });
+  }
+  return {
+    items,
+    shadowCostUsd: round8(shadowCostUsd),
+    cacheSavedUsd: round8(cacheSavedUsd)
+  };
+}
 function buildFleetSnapshot(input) {
   const nowMs = input.nowMs ?? Date.now();
   const generatedAt = new Date(nowMs).toISOString();
   const recentIdleWindowMs = input.recentIdleWindowMs ?? ROLLING_5H_WINDOW_MS;
   const maxIdleTreesPerProject = input.maxIdleTreesPerProject ?? 5;
   const allNodes = Object.values(input.nodesByCascadeId);
+  const hasFinOpsSource = input.generatorMetadataByCascade !== void 0;
+  const effectivePolicyMode = input.cachePolicy ?? (input.preview2027CachePricing ? "2027-01-12" : "auto");
+  const effectiveCatalog = input.modelCatalog ?? buildModelCatalog(null);
   if (allNodes.length === 0) {
     return {
       generatedAt,
@@ -2628,6 +3495,10 @@ function buildFleetSnapshot(input) {
       },
       projects: [],
       topQuotaBurners: [],
+      ...hasFinOpsSource ? {
+        topCostBurners: [],
+        finOpsSummary: aggregateFinOpsSummary([], "5h Window", effectivePolicyMode)
+      } : {},
       quota: input.quota
     };
   }
@@ -2739,6 +3610,31 @@ function buildFleetSnapshot(input) {
       rawTreeNodes,
       input.trajectories
     );
+    let treeShadowCostUsd = 0;
+    let treeCacheSavedUsd = 0;
+    const treeFinOpsEntries = [];
+    if (hasFinOpsSource && input.generatorMetadataByCascade) {
+      for (const node of rawTreeNodes) {
+        const genEntries = input.generatorMetadataByCascade[node.cascadeId];
+        if (!Array.isArray(genEntries) || genEntries.length === 0) {
+          continue;
+        }
+        const computed = computeCascadeFinOpsEntries(
+          node.cascadeId,
+          node,
+          genEntries,
+          effectiveCatalog,
+          effectivePolicyMode,
+          input.preview2027CachePricing,
+          input.pricingOverrides
+        );
+        treeShadowCostUsd += computed.shadowCostUsd;
+        treeCacheSavedUsd += computed.cacheSavedUsd;
+        treeFinOpsEntries.push(...computed.items);
+      }
+      treeShadowCostUsd = round8(treeShadowCostUsd);
+      treeCacheSavedUsd = round8(treeCacheSavedUsd);
+    }
     treeRecords.push({
       summary: {
         rootCascadeId,
@@ -2749,7 +3645,11 @@ function buildFleetSnapshot(input) {
         elapsedMs,
         modelMix,
         nodes: sortedNodes,
-        treeDeltaQuota5hPct
+        treeDeltaQuota5hPct,
+        ...hasFinOpsSource ? {
+          shadowCostUsd: treeShadowCostUsd,
+          cacheSavedUsd: treeCacheSavedUsd
+        } : {}
       },
       projectIdentity,
       maxLastModifiedMs,
@@ -2757,7 +3657,10 @@ function buildFleetSnapshot(input) {
       positiveConsumed5hPct: positiveConsumedPct,
       totalTokens,
       dominantModel: compactModelLabel(dominantNode.servedModel),
-      dominantTier: dominantNode.servedModel.tier
+      dominantTier: dominantNode.servedModel.tier,
+      shadowCostUsd: treeShadowCostUsd,
+      cacheSavedUsd: treeCacheSavedUsd,
+      finOpsEntries: treeFinOpsEntries
     });
   }
   const idleCutoffMs = nowMs - recentIdleWindowMs;
@@ -2825,13 +3728,23 @@ function buildFleetSnapshot(input) {
       (sum, t) => sum + t.summary.activeNodeCount,
       0
     );
+    const projectShadowCostUsd = round8(
+      combinedTrees.reduce((sum, t) => sum + t.shadowCostUsd, 0)
+    );
+    const projectCacheSavedUsd = round8(
+      combinedTrees.reduce((sum, t) => sum + t.cacheSavedUsd, 0)
+    );
     projectsWithMeta.push({
       group: {
         projectKey: bucket.projectKey,
         projectName: bucket.projectName,
         workspaceUris: Array.from(bucket.workspaceUris),
         runningCount,
-        trees: combinedTrees.map((t) => t.summary)
+        trees: combinedTrees.map((t) => t.summary),
+        ...hasFinOpsSource ? {
+          shadowCostUsd: projectShadowCostUsd,
+          cacheSavedUsd: projectCacheSavedUsd
+        } : {}
       },
       maxLastModifiedMs: bucket.maxLastModifiedMs
     });
@@ -2885,8 +3798,51 @@ function buildFleetSnapshot(input) {
     delta5hPct: rec.positiveConsumed5hPct,
     totalTokens: rec.totalTokens,
     lastActiveAt: rec.maxLastModifiedIso,
-    isRunning: rec.summary.activeNodeCount > 0
+    isRunning: rec.summary.activeNodeCount > 0,
+    ...hasFinOpsSource ? {
+      shadowCostUsd: rec.shadowCostUsd,
+      cacheSavedUsd: rec.cacheSavedUsd
+    } : {}
   }));
+  let topCostBurners;
+  let finOpsSummary;
+  if (hasFinOpsSource) {
+    const windowEntries = [];
+    for (const rec of treeRecords) {
+      const in5hWindow = rec.summary.activeNodeCount > 0 || rec.maxLastModifiedMs >= rollingCutoffMs;
+      if (in5hWindow) {
+        windowEntries.push(...rec.finOpsEntries);
+      }
+    }
+    finOpsSummary = aggregateFinOpsSummary(windowEntries, "5h Window", effectivePolicyMode);
+    const costCandidates = [...burnerCandidates].sort((a, b) => {
+      if (b.shadowCostUsd !== a.shadowCostUsd) {
+        return b.shadowCostUsd - a.shadowCostUsd;
+      }
+      if (b.totalTokens !== a.totalTokens) {
+        return b.totalTokens - a.totalTokens;
+      }
+      if (b.maxLastModifiedMs !== a.maxLastModifiedMs) {
+        return b.maxLastModifiedMs - a.maxLastModifiedMs;
+      }
+      return compareStringAsc(a.summary.rootCascadeId, b.summary.rootCascadeId);
+    });
+    topCostBurners = costCandidates.slice(0, 5).map((rec, idx) => ({
+      rank: idx + 1,
+      rootCascadeId: rec.summary.rootCascadeId,
+      title: rec.summary.rootTitle,
+      projectName: rec.projectIdentity.projectName,
+      dominantModel: rec.dominantModel,
+      dominantTier: rec.dominantTier,
+      consumed5hPct: rec.positiveConsumed5hPct,
+      delta5hPct: rec.positiveConsumed5hPct,
+      totalTokens: rec.totalTokens,
+      lastActiveAt: rec.maxLastModifiedIso,
+      isRunning: rec.summary.activeNodeCount > 0,
+      shadowCostUsd: rec.shadowCostUsd,
+      cacheSavedUsd: rec.cacheSavedUsd
+    }));
+  }
   return {
     generatedAt,
     hostConnected: input.hostConnected,
@@ -2898,6 +3854,8 @@ function buildFleetSnapshot(input) {
     },
     projects: projectsWithMeta.map((p) => p.group),
     topQuotaBurners,
+    ...topCostBurners !== void 0 ? { topCostBurners } : {},
+    ...finOpsSummary !== void 0 ? { finOpsSummary } : {},
     quota: input.quota
   };
 }
@@ -3056,9 +4014,19 @@ function updateCascadeQuotaBaselines(input) {
 function toBucketView(rawBucket, groupId, nowMs) {
   const bucketId = (rawBucket.bucketId ?? "").trim();
   const displayName = (rawBucket.displayName ?? bucketId) || "Quota";
-  const rawFraction = typeof rawBucket.remainingFraction === "number" && Number.isFinite(rawBucket.remainingFraction) ? rawBucket.remainingFraction : 0;
+  const hasNumericFraction = typeof rawBucket.remainingFraction === "number" && Number.isFinite(rawBucket.remainingFraction);
+  const rawFraction = hasNumericFraction ? rawBucket.remainingFraction : 0;
   const remainingFraction = Math.min(1, Math.max(0, rawFraction));
   const remainingPct = remainingFraction * 100;
+  let remainingAmount;
+  let hasAmountWithoutFraction = false;
+  if (rawBucket.remainingAmount !== void 0) {
+    const parsedAmount = typeof rawBucket.remainingAmount === "number" ? rawBucket.remainingAmount : typeof rawBucket.remainingAmount === "string" && rawBucket.remainingAmount.trim() !== "" ? Number(rawBucket.remainingAmount.trim()) : Number.NaN;
+    remainingAmount = Number.isFinite(parsedAmount) && parsedAmount >= 0 ? parsedAmount : null;
+    if (!hasNumericFraction) {
+      hasAmountWithoutFraction = true;
+    }
+  }
   const resetTime = rawBucket.resetTime ?? null;
   const { resetInSeconds, resetInLabel } = formatResetCountdown(resetTime, nowMs);
   const inferredWindow = rawBucket.window?.trim() || (/week/i.test(`${bucketId} ${displayName}`) ? "weekly" : "5h");
@@ -3068,14 +4036,15 @@ function toBucketView(rawBucket, groupId, nowMs) {
     displayName,
     window: inferredWindow,
     remainingFraction,
+    ...remainingAmount !== void 0 ? { remainingAmount } : {},
     remainingPct,
     resetTime,
     resetInSeconds,
     resetInLabel,
-    isLowAlert: remainingPct < 15
+    isLowAlert: hasAmountWithoutFraction ? false : remainingPct < 15
   };
 }
-function normalizeQuotaSummary(raw, prevCache, activeTreeNodeIds = [], fetchedAt = (/* @__PURE__ */ new Date()).toISOString(), burnSamples = [], activeCascades) {
+function normalizeQuotaSummary(raw, prevCache, activeTreeNodeIds = [], fetchedAt = (/* @__PURE__ */ new Date()).toISOString(), burnSamples = [], activeCascades, billingInput) {
   const parsedMs = Date.parse(fetchedAt);
   const nowMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
   const groups = raw?.response?.groups ?? raw?.groups ?? [];
@@ -3121,6 +4090,11 @@ function normalizeQuotaSummary(raw, prevCache, activeTreeNodeIds = [], fetchedAt
     }
   }
   const burnRate5hPctPerMin = computeBurnRate5hPctPerMin(burnSamples, nowMs);
+  const billingRegime = detectBillingRegime({
+    quotaRaw: raw,
+    quotaBuckets: buckets,
+    ...billingInput ?? {}
+  });
   return {
     quota: {
       fetchedAt,
@@ -3130,7 +4104,8 @@ function normalizeQuotaSummary(raw, prevCache, activeTreeNodeIds = [], fetchedAt
       thirdParty5h,
       thirdPartyWeekly,
       treeNetDelta5hPct,
-      burnRate5hPctPerMin
+      burnRate5hPctPerMin,
+      billingRegime
     },
     cascadeBaselines
   };
@@ -3152,7 +4127,7 @@ function evaluateSmartGovernanceBanner(treeNodes, gemini5hRemainingPct, burnRate
       message: null
     };
   }
-  const burnSuffix = burnRatePctPerMin !== null && Number.isFinite(burnRatePctPerMin) && burnRatePctPerMin > 0 ? `\u9884\u8BA1\u6BCF\u5206\u949F\u6D88\u8017 ~${burnRatePctPerMin.toFixed(1)}% 5h \u914D\u989D` : "\u5EFA\u8BAE\u5C06\u63A2\u7D22\u7C7B\u5B50\u4EE3\u7406\u5207\u6362\u4E3A Argon / Flash";
+  const burnSuffix = burnRatePctPerMin !== null && Number.isFinite(burnRatePctPerMin) && burnRatePctPerMin > 0 ? `\u9884\u8BA1\u6BCF\u5206\u949F\u6D88\u8017 ~${burnRatePctPerMin.toFixed(1)}% 5h \u914D\u989D` : "\u5EFA\u8BAE\u5C06\u63A2\u7D22\u7C7B\u5B50\u4EE3\u7406\u5207\u6362\u4E3A Helium / Flash";
   return {
     active: true,
     heavyConcurrentCount,
@@ -3304,6 +4279,7 @@ function buildTimelineTurns(input) {
       records.push({
         cascadeId,
         sortTimeMs,
+        turnTimestampMs: parsedTs.ms,
         depth,
         spawnStepIndex,
         roleKey,
@@ -3352,16 +4328,40 @@ function buildTimelineTurns(input) {
   }
   records.sort(compareSortableTurnsAsc);
   const prevServedKeyByCascade = /* @__PURE__ */ new Map();
+  const prevTurnTsMsByCascade = /* @__PURE__ */ new Map();
+  const prevTurnCacheReadByCascade = /* @__PURE__ */ new Map();
   const chronologicalTurns = records.map((rec, idx) => {
     const servedKey = (rec.turn.responseModel || rec.turn.servedModelDisplayName || "").trim().toLowerCase();
     const hadPrev = prevServedKeyByCascade.has(rec.cascadeId);
     const prevKey = prevServedKeyByCascade.get(rec.cascadeId);
     const routingChangedFromPrevTurn = hadPrev && prevKey !== servedKey;
     prevServedKeyByCascade.set(rec.cascadeId, servedKey);
+    const prevTurnTsMs = prevTurnTsMsByCascade.get(rec.cascadeId) ?? null;
+    const prevTurnCacheReadTokens = prevTurnCacheReadByCascade.get(rec.cascadeId) ?? null;
+    const turnFinOps = computeTurnFinOpsMetrics({
+      responseModel: rec.turn.responseModel,
+      modelDisplayName: rec.turn.servedModelDisplayName,
+      tier: rec.turn.tier,
+      inputTokens: rec.turn.inputTokens,
+      cacheReadTokens: rec.turn.cacheReadTokens,
+      outputTokens: rec.turn.outputTokens,
+      thinkingOutputTokens: rec.turn.thinkingOutputTokens,
+      responseOutputTokens: rec.turn.responseOutputTokens,
+      thinkingRatioPct: rec.turn.thinkingRatioPct,
+      tsMs: rec.turnTimestampMs,
+      prevTurnTsMs,
+      prevTurnCacheReadTokens,
+      policyMode: input.cachePolicy ?? "auto",
+      preview2027CachePricing: input.preview2027CachePricing,
+      pricingOverrides: input.pricingOverrides
+    });
+    prevTurnTsMsByCascade.set(rec.cascadeId, rec.turnTimestampMs);
+    prevTurnCacheReadByCascade.set(rec.cascadeId, rec.turn.cacheReadTokens);
     return {
       turnIndex: idx + 1,
       ...rec.turn,
-      routingChangedFromPrevTurn
+      routingChangedFromPrevTurn,
+      turnFinOps
     };
   });
   const indicesByCascade = /* @__PURE__ */ new Map();
@@ -3377,9 +4377,12 @@ function buildTimelineTurns(input) {
   const splitByCascade = /* @__PURE__ */ new Map();
   for (const [cid, indices] of indicesByCascade.entries()) {
     const steps = input.stepsByCascade?.[cid];
+    const rawStepOffset = input.stepOffsetByCascade?.[cid];
+    const stepOffset = typeof rawStepOffset === "number" && Number.isFinite(rawStepOffset) && rawStepOffset > 0 ? Math.trunc(rawStepOffset) : 0;
     const signals = indices.map((recIdx) => {
       const rec = records[recIdx];
-      const stepSig = extractTurnStepSignals(steps, rec.turn.stepIndices);
+      const localIndices = stepOffset > 0 ? rec.turn.stepIndices.map((sIdx) => sIdx - stepOffset) : rec.turn.stepIndices;
+      const stepSig = extractTurnStepSignals(steps, localIndices);
       return {
         cascadeId: cid,
         requestedRaw: rec.requestedRaw,
@@ -3605,6 +4608,7 @@ var BURN_SAMPLE_RETENTION_MS = 10 * 60 * 1e3;
 var MAX_HOOKS_PER_CASCADE = 32;
 var FS_WATCH_DEBOUNCE_MS = 50;
 var MAX_CONCURRENT_META_RPCS = 6;
+var LEDGER_DEDUP_MAX_KEYS = 2048;
 async function runWithConcurrency(items, concurrency, worker) {
   if (items.length === 0) {
     return;
@@ -3621,7 +4625,6 @@ async function runWithConcurrency(items, concurrency, worker) {
   await Promise.all(runners);
 }
 function stripVolatileFleetFields(fleet) {
-  const { fetchedAt: _ignoredFetchedAt, ...stableQuota } = fleet.quota;
   return {
     hostConnected: fleet.hostConnected,
     activeHeadline: fleet.activeHeadline,
@@ -3639,7 +4642,9 @@ function stripVolatileFleetFields(fleet) {
       })
     })),
     topQuotaBurners: fleet.topQuotaBurners,
-    quota: stableQuota
+    ...fleet.topCostBurners !== void 0 ? { topCostBurners: fleet.topCostBurners } : {},
+    ...fleet.finOpsSummary !== void 0 ? { finOpsSummary: fleet.finOpsSummary } : {},
+    quota: stripQuotaVolatileFields(fleet.quota)
   };
 }
 function createEmptyQuotaSummary(fetchedAt = (/* @__PURE__ */ new Date(0)).toISOString()) {
@@ -3694,7 +4699,10 @@ var TelemetryEngine = class {
   cachedGenMetaStepCount = {};
   generatorMetadataByCascade = {};
   stepsByCascade = {};
+  stepOffsetByCascade = {};
   prevTokensByCascade = {};
+  ledgerDedupKeys = [];
+  ledgerDedupSet = /* @__PURE__ */ new Set();
   quotaCache;
   lastQuotaAtMs = 0;
   lastQuotaRaw = null;
@@ -3714,7 +4722,7 @@ var TelemetryEngine = class {
   constructor(options = {}) {
     this.lsClient = options.lsClient ?? new ReadOnlyLsClient();
     this.statePaths = options.statePaths ?? getStatePaths(options.stateDir);
-    this.antigravityDataDir = options.antigravityDataDir?.trim() || process.env.ANTIGRAVITY_APP_DATA_DIR?.trim() || process.env.ANTIGRAVITY_DATA_DIR?.trim() || path3.join(os2.homedir(), ".gemini", "antigravity");
+    this.antigravityDataDir = options.antigravityDataDir?.trim() || process.env.ANTIGRAVITY_APP_DATA_DIR?.trim() || process.env.ANTIGRAVITY_DATA_DIR?.trim() || path4.join(os3.homedir(), ".gemini", "antigravity");
     this.onWarning = options.onWarning;
     this.enableSqliteFallback = Boolean(options.enableSqliteFallback);
     this.initialConfigPatch = options.initialConfig;
@@ -3729,21 +4737,21 @@ var TelemetryEngine = class {
   }
   recordCurrentConfigSignature() {
     try {
-      if (!existsSync3(this.statePaths.configPath)) {
+      if (!existsSync4(this.statePaths.configPath)) {
         this.lastConfigSignature = "";
         return;
       }
-      const st = statSync2(this.statePaths.configPath);
+      const st = statSync3(this.statePaths.configPath);
       this.lastConfigSignature = `${st.mtimeMs}:${st.size}`;
     } catch {
     }
   }
   syncConfigIfModified() {
     try {
-      if (!existsSync3(this.statePaths.configPath)) {
+      if (!existsSync4(this.statePaths.configPath)) {
         return;
       }
-      const st = statSync2(this.statePaths.configPath);
+      const st = statSync3(this.statePaths.configPath);
       const sig = `${st.mtimeMs}:${st.size}`;
       if (sig !== this.lastConfigSignature) {
         this.lastConfigSignature = sig;
@@ -3816,6 +4824,225 @@ var TelemetryEngine = class {
         quota: savedQuota.quota,
         cascadeBaselines: savedQuota.cascadeBaselines ?? {}
       };
+    }
+    const ledgerEntries = readFinopsLedgerEntries(this.statePaths.stateDir);
+    const tail = ledgerEntries.slice(-LEDGER_DEDUP_MAX_KEYS);
+    for (const entry of tail) {
+      this.recordLedgerKey(entry.turnKey);
+    }
+  }
+  recordLedgerKey(turnKey) {
+    if (this.ledgerDedupSet.has(turnKey)) {
+      const idx = this.ledgerDedupKeys.indexOf(turnKey);
+      if (idx !== -1) {
+        this.ledgerDedupKeys.splice(idx, 1);
+      }
+      this.ledgerDedupKeys.push(turnKey);
+      return;
+    }
+    this.ledgerDedupSet.add(turnKey);
+    this.ledgerDedupKeys.push(turnKey);
+    while (this.ledgerDedupKeys.length > LEDGER_DEDUP_MAX_KEYS) {
+      const evicted = this.ledgerDedupKeys.shift();
+      if (evicted !== void 0) {
+        this.ledgerDedupSet.delete(evicted);
+      }
+    }
+  }
+  collectApiProviders() {
+    const providers = /* @__PURE__ */ new Set();
+    for (const entries of Object.values(this.generatorMetadataByCascade)) {
+      for (const entry of entries) {
+        const provider = entry?.chatModel?.usage?.apiProvider;
+        if (typeof provider === "string" && provider.trim()) {
+          providers.add(provider.trim());
+        }
+      }
+    }
+    return Array.from(providers);
+  }
+  resolveProjectMetaForCascade(cascadeId) {
+    const rootId = this.topology.rootByCascadeId[cascadeId] ?? cascadeId;
+    const workspaces = this.trajectories[rootId]?.workspaces ?? this.trajectories[cascadeId]?.workspaces ?? [];
+    const uris = [];
+    const repoNames = [];
+    for (const ws of workspaces) {
+      const uri = ws.workspaceFolderAbsoluteUri?.trim() || ws.gitRootAbsoluteUri?.trim() || "";
+      if (uri && !uris.includes(uri)) {
+        uris.push(uri);
+      }
+      const repoName = ws.repository?.computedName?.trim() || "";
+      if (repoName && !repoNames.includes(repoName)) {
+        repoNames.push(repoName);
+      }
+    }
+    if (uris.length > 0) {
+      const normalized = Array.from(
+        new Set(uris.map((u) => u.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()))
+      ).sort();
+      return {
+        projectKey: normalized.join("|"),
+        projectName: extractWorkspaceBasename(uris[0]) || repoNames[0] || "Workspace Unavailable"
+      };
+    }
+    if (repoNames.length > 0) {
+      return {
+        projectKey: `repo:${repoNames[0].toLowerCase()}`,
+        projectName: repoNames[0]
+      };
+    }
+    return {
+      projectKey: "__global__",
+      projectName: "Workspace Unavailable"
+    };
+  }
+  appendUnseenFinopsLedgerEntries(nowMs, candidateCascadeIds) {
+    const ids = candidateCascadeIds ? Array.from(candidateCascadeIds) : Object.keys(this.generatorMetadataByCascade);
+    let appendedAny = false;
+    for (const cid of ids) {
+      const entries = this.generatorMetadataByCascade[cid];
+      if (!Array.isArray(entries) || entries.length === 0) {
+        continue;
+      }
+      const node = this.topology.nodesByCascadeId[cid];
+      const projectMeta = this.resolveProjectMetaForCascade(cid);
+      const ordered = entries.map((entry, entryIndex) => ({ entry, entryIndex })).filter((x) => Boolean(x.entry?.chatModel)).sort((a, b) => {
+        const ac = a.entry.chatModel;
+        const bc = b.entry.chatModel;
+        const am = Date.parse(ac.chatStartMetadata?.createdAt ?? ac.createdAt ?? ac.timestamp ?? "") || 0;
+        const bm = Date.parse(bc.chatStartMetadata?.createdAt ?? bc.createdAt ?? bc.timestamp ?? "") || 0;
+        if (am !== bm) return am - bm;
+        const af = Array.isArray(a.entry.stepIndices) && typeof a.entry.stepIndices[0] === "number" ? Math.trunc(a.entry.stepIndices[0]) : Number.MAX_SAFE_INTEGER;
+        const bf = Array.isArray(b.entry.stepIndices) && typeof b.entry.stepIndices[0] === "number" ? Math.trunc(b.entry.stepIndices[0]) : Number.MAX_SAFE_INTEGER;
+        if (af !== bf) return af - bf;
+        return a.entryIndex - b.entryIndex;
+      });
+      if (ordered.length === 0) {
+        continue;
+      }
+      const parsed = ordered.map(({ entry, entryIndex }) => {
+        const cm = entry.chatModel;
+        const stepIndices = Array.isArray(entry.stepIndices) ? entry.stepIndices.filter((idx) => typeof idx === "number" && Number.isFinite(idx)).map((idx) => Math.trunc(idx)) : [];
+        const firstStepKey = stepIndices.length > 0 ? String(stepIndices[0]) : `idx-${entryIndex}`;
+        const turnKey = `${cid}:${firstStepKey}`;
+        const rawTs = cm.chatStartMetadata?.createdAt ?? cm.createdAt ?? cm.timestamp ?? null;
+        const parsedMs = rawTs ? Date.parse(rawTs) : Number.NaN;
+        const tsMs = Number.isFinite(parsedMs) ? parsedMs : null;
+        const tsIso = tsMs !== null ? new Date(tsMs).toISOString() : new Date(nowMs).toISOString();
+        const reqRaw = cm.customMetadata?.model_enum?.trim() || (node?.requestedModel?.raw && node.requestedModel.raw !== "unknown" ? node.requestedModel.raw : null);
+        const routing = reconcileRequestedVsServed({
+          catalog: this.modelCatalog,
+          requestedModelRaw: reqRaw,
+          requestedSource: node?.requestedModel?.source,
+          latestGenMeta: entry
+        });
+        const usage = cm.usage;
+        const inputTokens = toIntToken(usage?.inputTokens);
+        const cacheReadTokens = toIntToken(usage?.cacheReadTokens);
+        const outputTokens = toIntToken(usage?.outputTokens);
+        const thinkingOutputTokens = toIntToken(usage?.thinkingOutputTokens);
+        const responseOutputTokens = toIntToken(usage?.responseOutputTokens) || Math.max(0, outputTokens - thinkingOutputTokens);
+        const thinkingRatioPct = outputTokens > 0 ? Math.min(100, thinkingOutputTokens / outputTokens * 100) : 0;
+        const totalMs = parseDurationMs(cm.timeToFirstToken) + parseDurationMs(cm.streamingDuration);
+        return {
+          hasUsage: Boolean(usage),
+          turnKey,
+          tsMs,
+          tsIso,
+          reqRaw,
+          routing,
+          inputTokens,
+          cacheReadTokens,
+          outputTokens,
+          thinkingOutputTokens,
+          responseOutputTokens,
+          thinkingRatioPct,
+          stepIndices,
+          totalMs
+        };
+      });
+      const signals = parsed.map((rec) => ({
+        cascadeId: cid,
+        requestedRaw: rec.reqRaw,
+        requestedDisplayName: rec.routing.requestedModel.displayName,
+        servedDisplayName: rec.routing.servedModel.displayName,
+        responseModel: rec.routing.servedModel.responseModel,
+        tier: rec.routing.servedModel.tier,
+        effortTier: rec.routing.servedModel.effortTier,
+        retryCount: rec.routing.retryCount,
+        routingStatus: rec.routing.routingStatus,
+        stepIndices: rec.stepIndices,
+        totalMs: rec.totalMs,
+        totalTokens: rec.inputTokens + rec.cacheReadTokens + rec.outputTokens
+      }));
+      const detected = detectOrchestratorSessionTurns(signals);
+      let prevTsMs = null;
+      let prevCacheRead = null;
+      for (let i = 0; i < parsed.length; i += 1) {
+        const rec = parsed[i];
+        const finOps = computeTurnFinOpsMetrics({
+          responseModel: rec.routing.servedModel.responseModel,
+          modelDisplayName: rec.routing.servedModel.displayName,
+          tier: rec.routing.servedModel.tier,
+          inputTokens: rec.inputTokens,
+          cacheReadTokens: rec.cacheReadTokens,
+          outputTokens: rec.outputTokens,
+          thinkingOutputTokens: rec.thinkingOutputTokens,
+          responseOutputTokens: rec.responseOutputTokens,
+          thinkingRatioPct: rec.thinkingRatioPct,
+          tsMs: rec.tsMs,
+          prevTurnTsMs: prevTsMs,
+          prevTurnCacheReadTokens: prevCacheRead,
+          policyMode: "auto",
+          preview2027CachePricing: this.config.preview2027CachePricing,
+          pricingOverrides: this.config.pricingOverrides
+        });
+        prevTsMs = rec.tsMs;
+        prevCacheRead = rec.cacheReadTokens;
+        if (!rec.hasUsage || this.ledgerDedupSet.has(rec.turnKey)) {
+          continue;
+        }
+        const ledgerEntry = {
+          turnKey: rec.turnKey,
+          ts: rec.tsIso,
+          cascadeId: cid,
+          projectKey: projectMeta.projectKey,
+          projectName: projectMeta.projectName,
+          modelKey: finOps.modelKey,
+          orchestratorRole: detected.perTurn[i]?.meta.orchestratorRole ?? "standalone",
+          inputTokens: rec.inputTokens,
+          cacheReadTokens: rec.cacheReadTokens,
+          outputTokens: rec.outputTokens,
+          thinkingOutputTokens: rec.thinkingOutputTokens,
+          responseOutputTokens: rec.responseOutputTokens,
+          interTurnGapMs: finOps.interTurnGapMs,
+          cacheBustKind: finOps.cacheBustKind,
+          shadowCostUsd: finOps.shadowCostUsd,
+          cacheSavedUsd: finOps.cacheSavedUsd,
+          isStrictApexOverthinking: finOps.isStrictApexOverthinking,
+          estimatedHeliumSavingsUsd: finOps.estimatedHeliumSavingsUsd,
+          cachePolicyApplied: finOps.cachePolicyApplied,
+          pricingEstimated: finOps.pricingEstimated
+        };
+        try {
+          appendFinopsLedgerLine(ledgerEntry, this.statePaths.stateDir);
+          this.recordLedgerKey(rec.turnKey);
+          appendedAny = true;
+        } catch (err) {
+          this.emitWarning(
+            `FinOps ledger write failed: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+    }
+    if (appendedAny) {
+      try {
+        rotateFinopsLedgerIfNeeded(this.statePaths.stateDir);
+      } catch (err) {
+        this.emitWarning(
+          `FinOps ledger rotate failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
     }
   }
   emitWarning(message) {
@@ -3897,13 +5124,13 @@ var TelemetryEngine = class {
   }
   tailEventsRing(nowMs) {
     const ringPath = this.statePaths.eventsRing;
-    if (!existsSync3(ringPath)) {
+    if (!existsSync4(ringPath)) {
       this.ringByteOffset = 0;
       return;
     }
     let size = 0;
     try {
-      size = statSync2(ringPath).size;
+      size = statSync3(ringPath).size;
     } catch {
       return;
     }
@@ -4017,6 +5244,7 @@ var TelemetryEngine = class {
     let anyRunningToIdle = false;
     const stepIncrementedCids = /* @__PURE__ */ new Set();
     const runningToIdleCids = /* @__PURE__ */ new Set();
+    const updatedMetaCids = /* @__PURE__ */ new Set();
     let modelConfigRefreshedThisCycle = false;
     let shouldRefreshQuotaNow = this.lastQuotaRaw === null || nowMs - this.lastQuotaAtMs >= this.config.pollIntervalsMs.quota;
     if (!this.lsClient.isConfigured()) {
@@ -4055,11 +5283,13 @@ var TelemetryEngine = class {
             cidsToFetchSteps.push({ cid, stepCount });
           } else {
             delete this.stepsByCascade[cid];
+            delete this.stepOffsetByCascade[cid];
           }
         }
         for (const cachedCid of Object.keys(this.stepsByCascade)) {
           if (!summaries[cachedCid]) {
             delete this.stepsByCascade[cachedCid];
+            delete this.stepOffsetByCascade[cachedCid];
           }
         }
         cidsToFetchMeta.sort((a, b) => {
@@ -4071,12 +5301,14 @@ var TelemetryEngine = class {
           return bMod - aMod;
         });
         let spottedUnseenModel = false;
+        const updatedMetaCids2 = /* @__PURE__ */ new Set();
         await runWithConcurrency(cidsToFetchMeta, MAX_CONCURRENT_META_RPCS, async (cid) => {
           try {
             const metaResp = await this.lsClient.getCascadeTrajectoryGeneratorMetadata(cid);
             const entries = metaResp.generatorMetadata ?? [];
             this.generatorMetadataByCascade[cid] = entries;
             this.cachedGenMetaStepCount[cid] = summaries[cid]?.stepCount ?? 0;
+            updatedMetaCids2.add(cid);
             if (this.hasUnseenModelEnum(entries)) {
               spottedUnseenModel = true;
             }
@@ -4100,6 +5332,7 @@ var TelemetryEngine = class {
             try {
               const stepsResp = await this.lsClient.getCascadeTrajectorySteps(cid, stepCount);
               this.stepsByCascade[cid] = stepsResp.steps ?? [];
+              this.stepOffsetByCascade[cid] = Math.max(0, stepCount - 4);
             } catch (err) {
               this.emitWarning(
                 `TrajectorySteps RPC failed for ${cid}: ${err instanceof Error ? err.message : String(err)}`
@@ -4134,13 +5367,18 @@ var TelemetryEngine = class {
               }
             }
             const nowIso = new Date(nowMs).toISOString();
+            const billingInput = {
+              apiProviders: this.collectApiProviders(),
+              env: process.env
+            };
             const preliminaryNormalized = normalizeQuotaSummary(
               quotaRaw,
               this.quotaCache,
               Object.keys(summaries),
               nowIso,
               this.burnSamples,
-              activeSignals
+              activeSignals,
+              billingInput
             );
             const g5Fraction = preliminaryNormalized.quota.gemini5h?.remainingFraction;
             if (typeof g5Fraction === "number" && Number.isFinite(g5Fraction)) {
@@ -4154,7 +5392,8 @@ var TelemetryEngine = class {
               Object.keys(summaries),
               nowIso,
               this.burnSamples,
-              activeSignals
+              activeSignals,
+              billingInput
             );
             const prevBaselines = this.quotaCache.cascadeBaselines;
             for (const [cid, nextEntry] of Object.entries(finalNormalized.cascadeBaselines)) {
@@ -4207,6 +5446,7 @@ var TelemetryEngine = class {
       trajectories: this.trajectories,
       generatorMetadataByCascade: this.generatorMetadataByCascade,
       stepsByCascade: this.stepsByCascade,
+      stepOffsetByCascade: this.stepOffsetByCascade,
       recentHookEvents: this.collectRecentHookEvents(),
       modelCatalog: this.modelCatalog,
       quotaBaselines: this.quotaCache.cascadeBaselines,
@@ -4220,6 +5460,7 @@ var TelemetryEngine = class {
       this.emitWarning(topoWarn);
     }
     this.activeConversationId = this.resolveActiveConversationId(null, nowMs);
+    this.appendUnseenFinopsLedgerEntries(nowMs, updatedMetaCids);
     this.persistLiveSnapshot(nowMs);
   }
   resolveActiveConversationId(requestedCid, nowMs) {
@@ -4263,19 +5504,40 @@ var TelemetryEngine = class {
         treeNetDelta5hPct = Math.round(sum * 1e8) / 1e8;
       }
     }
+    const billingRegime = this.quotaCache.quota.billingRegime ?? detectBillingRegime({
+      quotaRaw: this.lastQuotaRaw,
+      quotaBuckets: this.quotaCache.quota.buckets,
+      apiProviders: this.collectApiProviders(),
+      env: process.env
+    });
     return {
       ...this.quotaCache.quota,
+      billingRegime,
       treeNetDelta5hPct
     };
   }
   buildCurrentFleetSnapshot(nowMs) {
+    const quota = this.quotaCache.quota.billingRegime ? this.quotaCache.quota : {
+      ...this.quotaCache.quota,
+      billingRegime: detectBillingRegime({
+        quotaRaw: this.lastQuotaRaw,
+        quotaBuckets: this.quotaCache.quota.buckets,
+        apiProviders: this.collectApiProviders(),
+        env: process.env
+      })
+    };
     const fleetCore = buildFleetSnapshot({
       nowMs,
       hostConnected: this.hostConnected,
       trajectories: this.trajectories,
       nodesByCascadeId: this.topology.nodesByCascadeId,
-      quota: this.quotaCache.quota,
-      cascadeBaselines: this.quotaCache.cascadeBaselines
+      quota,
+      cascadeBaselines: this.quotaCache.cascadeBaselines,
+      generatorMetadataByCascade: this.generatorMetadataByCascade,
+      modelCatalog: this.modelCatalog,
+      preview2027CachePricing: this.config.preview2027CachePricing,
+      pricingOverrides: this.config.pricingOverrides,
+      cachePolicy: this.config.preview2027CachePricing ? "2027-01-12" : "auto"
     });
     const etag = computeDeterministicEtag(stripVolatileFleetFields(fleetCore));
     return {
@@ -4313,6 +5575,7 @@ var TelemetryEngine = class {
       trajectories: this.trajectories,
       generatorMetadataByCascade: this.generatorMetadataByCascade,
       stepsByCascade: this.stepsByCascade,
+      stepOffsetByCascade: this.stepOffsetByCascade,
       recentHookEvents: this.collectRecentHookEvents(),
       modelCatalog: this.modelCatalog,
       quotaBaselines: this.quotaCache.cascadeBaselines,
@@ -4381,7 +5644,11 @@ var TelemetryEngine = class {
       generatorMetadataByCascade: this.generatorMetadataByCascade,
       modelCatalog: this.modelCatalog,
       turnDeltaQuotaByKey: this.turnDeltaQuotaByKey,
-      stepsByCascade: this.stepsByCascade
+      stepsByCascade: this.stepsByCascade,
+      stepOffsetByCascade: this.stepOffsetByCascade,
+      preview2027CachePricing: this.config.preview2027CachePricing,
+      pricingOverrides: this.config.pricingOverrides,
+      cachePolicy: this.config.preview2027CachePricing ? "2027-01-12" : "auto"
     });
     const semanticPayload = {
       rootCascadeId: result.rootCascadeId,
@@ -4446,12 +5713,12 @@ var TelemetryEngine = class {
 // src/sidecar/server.ts
 var STRICT_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors *";
 function resolveSidecarRoot() {
-  const here = path4.dirname(fileURLToPath(import.meta.url));
-  const parentDir = path4.resolve(here, "..");
-  if (existsSync4(path4.join(parentDir, "index.html"))) {
+  const here = path5.dirname(fileURLToPath(import.meta.url));
+  const parentDir = path5.resolve(here, "..");
+  if (existsSync5(path5.join(parentDir, "index.html"))) {
     return parentDir;
   }
-  return path4.resolve(here, "..", "..", "sidecars", "pulse_cockpit");
+  return path5.resolve(here, "..", "..", "sidecars", "pulse_cockpit");
 }
 function make400Json(message) {
   return new Response(JSON.stringify({ error: message }), {
@@ -4479,6 +5746,7 @@ function validateAllowedConfigPostKeys(payload) {
     "hudSortMode",
     "timelineScope",
     "stampOnOrchestratorHandoff",
+    "preview2027CachePricing",
     "smartThresholds",
     "pollIntervalsMs"
   ]);
@@ -4494,8 +5762,8 @@ async function createPulseSidecarServer(options = {}) {
   const app = new SidecarApp();
   const engine = new TelemetryEngine(options);
   const readAsset = (relPath) => {
-    const fullPath = path4.join(sidecarRoot, relPath);
-    if (!existsSync4(fullPath)) {
+    const fullPath = path5.join(sidecarRoot, relPath);
+    if (!existsSync5(fullPath)) {
       return null;
     }
     return readFileSync3(fullPath, "utf8");
@@ -4535,7 +5803,7 @@ async function createPulseSidecarServer(options = {}) {
     });
   });
   app.page("/dist/ui.js", () => {
-    const js = readAsset(path4.join("dist", "ui.js"));
+    const js = readAsset(path5.join("dist", "ui.js"));
     if (js === null) {
       return new Response("// ui.js not found", {
         status: 404,
@@ -4558,7 +5826,7 @@ async function createPulseSidecarServer(options = {}) {
       const health = engine.getHealthInfo();
       return {
         ok: true,
-        version: "0.2.0",
+        version: "0.3.0",
         lsConnected: health.lsConnected,
         stateDir: health.stateDir,
         activeConversationId: health.activeConversationId,
@@ -4653,7 +5921,7 @@ async function createPulseSidecarServer(options = {}) {
 function watchBundleForRestart(bundlePath, onBundleChanged, pollMs = 3e3) {
   let initialSig = "";
   try {
-    const st = statSync3(bundlePath);
+    const st = statSync4(bundlePath);
     initialSig = `${st.ino}:${st.mtimeMs}:${st.size}`;
   } catch {
     return () => {
@@ -4666,7 +5934,7 @@ function watchBundleForRestart(bundlePath, onBundleChanged, pollMs = 3e3) {
       return;
     }
     try {
-      const st = statSync3(bundlePath);
+      const st = statSync4(bundlePath);
       const sig = `${st.ino}:${st.mtimeMs}:${st.size}`;
       if (sig !== initialSig) {
         stopped = true;

@@ -2,6 +2,12 @@
 "use strict";
 (() => {
   // src/core/formatters.ts
+  function computeCacheHitPct(inputTokens, cacheReadTokens) {
+    const safeIn = Number.isFinite(inputTokens) && inputTokens > 0 ? inputTokens : 0;
+    const safeCache = Number.isFinite(cacheReadTokens) && cacheReadTokens > 0 ? cacheReadTokens : 0;
+    const totalIn = safeIn + safeCache;
+    return totalIn > 0 ? safeCache / totalIn * 100 : 0;
+  }
   function formatDurationCompact(ms) {
     const safeMs = Number.isFinite(ms) && ms >= 0 ? ms : 0;
     const roundedMs = Math.round(safeMs);
@@ -58,8 +64,73 @@
   // src/ui/fleet-view.ts
   var UUID_RE = /^[0-9a-f-]{36}$/i;
   var VALID_TIERS = /* @__PURE__ */ new Set(["apex", "workhorse", "fast", "orchestrator", "alert"]);
+  var BILLING_BADGE_LABELS = {
+    consumer_metered: "Consumer",
+    byok_gemini_api: "BYOK",
+    workspace_shared_team: "Teams",
+    workspace_or_gcp_payg: "PAYG",
+    count_metered_or_trial: "Trial"
+  };
+  var BILLING_NOTICE_TEXT = {
+    byok_gemini_api: "\u76F4\u63A5\u6309 API Key \u8BA1\u8D39 \xB7 \u4E0D\u6263\u51CF\u8BA1\u5212\u914D\u989D \xB7 \u65E0\u81EA\u52A8\u56DE\u9000\u81F3\u8BA1\u5212\u914D\u989D \xB7 \u7B2C\u4E09\u65B9 Claude \u4E0D\u53EF\u7528",
+    workspace_shared_team: "Google Workspace \u5171\u4EAB\u914D\u989D\u6C60\uFF08\u65E0\u6EDA\u52A8\u91CD\u7F6E\u5012\u8BA1\u65F6\uFF09",
+    workspace_or_gcp_payg: "PAYG / Vertex \u6309 Token \u5B9E\u8017\u8BA1\u8D39\uFF08\u4F30\u7B97 Shadow USD\uFF0C\u975E\u8D26\u5355\uFF09",
+    count_metered_or_trial: "\u8BA1\u6570\u578B/\u8BD5\u7528\u914D\u989D \u2014 \u6309\u5269\u4F59\u6B21\u6570\u72EC\u7ACB\u8FFD\u8E2A\uFF0C\u4E0D\u89C6\u4F5C\u914D\u989D\u8017\u5C3D"
+  };
   function sanitizeTier(tier) {
     return tier && VALID_TIERS.has(tier) ? tier : "workhorse";
+  }
+  function formatUsdPlain(value) {
+    const safe = Number.isFinite(value) ? Math.abs(value) : 0;
+    return `$${safe.toFixed(2)}`;
+  }
+  function renderBillingBadgeHtml(regime) {
+    const shortLabel = BILLING_BADGE_LABELS[regime] ?? "Plan";
+    return `<span class="pulse-billing-badge" data-regime="${escapeHtml(regime)}">${escapeHtml(shortLabel)}</span>`;
+  }
+  function shouldShowConsumerCountdowns(snapshot) {
+    return snapshot.quota.billingRegime ? snapshot.quota.billingRegime.showConsumerCountdowns : true;
+  }
+  function computeFleetTotals(snapshot) {
+    let inputTokens = 0;
+    let cacheReadTokens = 0;
+    let outputTokens = 0;
+    let projectShadowSum = 0;
+    let hasProjectShadow = false;
+    for (const project of snapshot.projects) {
+      if (typeof project.shadowCostUsd === "number" && Number.isFinite(project.shadowCostUsd)) {
+        projectShadowSum += project.shadowCostUsd;
+        hasProjectShadow = true;
+      }
+      for (const tree of project.trees) {
+        for (const node of tree.nodes) {
+          inputTokens += Number.isFinite(node.tokens.inputTokens) ? node.tokens.inputTokens : 0;
+          cacheReadTokens += Number.isFinite(node.tokens.cacheReadTokens) ? node.tokens.cacheReadTokens : 0;
+          outputTokens += Number.isFinite(node.tokens.outputTokens) ? node.tokens.outputTokens : 0;
+        }
+      }
+    }
+    const summary = snapshot.finOpsSummary;
+    const totalShadowCostUsd = summary && Number.isFinite(summary.totalShadowCostUsd) ? summary.totalShadowCostUsd : projectShadowSum;
+    const cacheHitPct = summary && Number.isFinite(summary.avgCacheHitPct) ? summary.avgCacheHitPct : computeCacheHitPct(inputTokens, cacheReadTokens);
+    return {
+      totalTokens: inputTokens + cacheReadTokens + outputTokens,
+      cacheHitPct,
+      totalShadowCostUsd,
+      hasShadowCost: Boolean(summary) || hasProjectShadow
+    };
+  }
+  function findFirstRemainingAmountLabel(snapshot) {
+    for (const bucket of snapshot.quota.buckets) {
+      if (typeof bucket.remainingAmount === "number" && Number.isFinite(bucket.remainingAmount)) {
+        return `${bucket.remainingAmount} remaining`;
+      }
+    }
+    const regimeLabel = snapshot.quota.billingRegime?.label?.trim();
+    if (regimeLabel && /remaining|unavailable/i.test(regimeLabel)) {
+      return regimeLabel;
+    }
+    return "Quota info unavailable";
   }
   function mapPhaseToDotAttr(phase) {
     switch (phase) {
@@ -125,6 +196,8 @@
     const isBusy = totalRunningNodes > 0;
     const headlineText = isBusy ? `\u{1F525} \u6D3B\u8DC3\u7B97\u529B: ${runningRoots} \u4E3B\u4F1A\u8BDD + ${runningSubagents} \u5B50\u4EE3\u7406` : "\u{1F4A4} \u5F53\u524D\u65E0\u8FD0\u884C\u4E2D\u4F1A\u8BDD";
     const countPillTier = isBusy ? "fast" : "workhorse";
+    const billingRegime = snapshot.quota.billingRegime;
+    const billingBadgeHtml = billingRegime && billingRegime.regime !== "consumer_metered" ? renderBillingBadgeHtml(billingRegime.regime) : "";
     const histogramHtml = modelHistogram.length > 0 ? modelHistogram.map((item) => {
       const tier = sanitizeTier(item.tier);
       return `<span class="pulse-pill pulse-tier-${tier}" data-tier="${tier}"><span class="pulse-fleet-tier-dot" aria-hidden="true"></span><span class="pulse-btn-label">${escapeHtml(item.label)} \xD7${item.count}</span></span>`;
@@ -134,6 +207,7 @@
       <div class="pulse-fleet-headline-top">
         <div class="pulse-fleet-headline-left">
           <h1 class="pulse-fleet-h1">Pulse Fleet</h1>
+          ${billingBadgeHtml}
           <span class="pulse-phase-dot" data-phase="${isBusy ? "streaming" : "idle"}" aria-hidden="true"></span>
           <strong class="pulse-fleet-headline-text" data-testid="fleet-headline-summary">${escapeHtml(headlineText)}</strong>
         </div>
@@ -168,7 +242,7 @@
     </li>
   `;
   }
-  function renderTreeCardHtml(tree, isExpanded, nowMs, snapshotReceivedAtMs) {
+  function renderTreeCardHtml(tree, isExpanded, nowMs, snapshotReceivedAtMs, showConsumerCountdowns) {
     const isRunning = tree.activeNodeCount > 0;
     const rootTier = sanitizeTier(tree.nodes[0]?.servedModel.tier);
     const canJumpRoot = UUID_RE.test(tree.rootCascadeId);
@@ -192,7 +266,8 @@
           <span class="pulse-node-kind">${escapeHtml(formatPhaseCompactLabel(tree.rootPhase))}</span>
           <span>${tree.activeNodeCount}/${tree.totalNodeCount} nodes</span>
           ${elapsedHtml}
-          ${tree.treeDeltaQuota5hPct !== null ? `<span>\u03945h ${escapeHtml(formatDeltaQuotaPct(tree.treeDeltaQuota5hPct))}</span>` : ""}
+          ${showConsumerCountdowns && tree.treeDeltaQuota5hPct !== null ? `<span>\u03945h ${escapeHtml(formatDeltaQuotaPct(tree.treeDeltaQuota5hPct))}</span>` : ""}
+          ${typeof tree.shadowCostUsd === "number" && Number.isFinite(tree.shadowCostUsd) && tree.shadowCostUsd > 0 ? `<span>${escapeHtml(formatUsdPlain(tree.shadowCostUsd))}</span>` : ""}
         </div>
         <div class="pulse-fleet-tree-controls">
           <div class="pulse-fleet-mix-strip">${mixHtml}</div>
@@ -209,18 +284,20 @@
     </li>
   `;
   }
-  function renderProjectGroupHtml(project, uiState, nowMs, snapshotReceivedAtMs) {
+  function renderProjectGroupHtml(project, uiState, nowMs, snapshotReceivedAtMs, showConsumerCountdowns) {
     const displayProjectName = project.projectName?.trim() || "Workspace Unavailable";
     const isActiveWs = isProjectActiveWorkspace(
       project.workspaceUris,
       uiState.activeWorkspaceUris
     );
+    const projectCostHtml = typeof project.shadowCostUsd === "number" && Number.isFinite(project.shadowCostUsd) && project.shadowCostUsd > 0 ? `<span class="pulse-pill pulse-cost-badge tabular-nums" data-slot="project-shadow-cost">${escapeHtml(formatUsdPlain(project.shadowCostUsd))}</span>` : "";
     const treesHtml = project.trees.length > 0 ? `<ul class="pulse-fleet-tree-list" role="list">${project.trees.map(
       (tree) => renderTreeCardHtml(
         tree,
         uiState.expandedTreeIds.has(tree.rootCascadeId),
         nowMs,
-        snapshotReceivedAtMs
+        snapshotReceivedAtMs,
+        showConsumerCountdowns
       )
     ).join("")}</ul>` : '<p class="pulse-empty-note">\u6682\u65E0\u8FD1\u671F\u4F1A\u8BDD\u6811\u3002</p>';
     return `
@@ -230,13 +307,16 @@
           <h3 class="pulse-project-title" title="${escapeHtml(displayProjectName)}">${escapeHtml(displayProjectName)}</h3>
           ${isActiveWs ? '<span class="pulse-pill pulse-tier-fast" data-tier="fast" data-testid="fleet-active-workspace-badge"><span class="pulse-btn-label">\u5F53\u524D\u5DE5\u4F5C\u533A</span></span>' : ""}
         </div>
-        <span class="pulse-pill ${project.runningCount > 0 ? "pulse-tier-workhorse" : ""} tabular-nums" ${project.runningCount > 0 ? 'data-tier="workhorse"' : ""}>${project.runningCount} running</span>
+        <div class="pulse-fleet-project-right">
+          ${projectCostHtml}
+          <span class="pulse-pill ${project.runningCount > 0 ? "pulse-tier-workhorse" : ""} tabular-nums" ${project.runningCount > 0 ? 'data-tier="workhorse"' : ""}>${project.runningCount} running</span>
+        </div>
       </div>
       ${treesHtml}
     </article>
   `;
   }
-  function renderBurnerRowHtml(entry) {
+  function renderBurnerRowHtml(entry, displayRank, showConsumerCountdowns, hasEstimatedPricing) {
     const burnerTier = sanitizeTier(entry.dominantTier);
     const consumedPct = Math.max(
       0,
@@ -244,11 +324,13 @@
     );
     const canJump = UUID_RE.test(entry.rootCascadeId);
     const projectLabel = entry.projectName?.trim() || "Workspace Unavailable";
+    const quotaText = showConsumerCountdowns ? formatDeltaQuotaPct(consumedPct) : "N/A";
+    const shadowCostHtml = typeof entry.shadowCostUsd === "number" && Number.isFinite(entry.shadowCostUsd) ? `<span class="pulse-burner-cost">~${escapeHtml(formatUsdPlain(entry.shadowCostUsd))}${hasEstimatedPricing ? " est." : ""}</span>` : "";
     return `
-    <li class="pulse-burner-row pulse-tier-${burnerTier}" data-tier="${burnerTier}" data-testid="fleet-burner-row" data-rank="${entry.rank}">
+    <li class="pulse-burner-row pulse-tier-${burnerTier}" data-tier="${burnerTier}" data-testid="fleet-burner-row" data-rank="${displayRank}" data-root-cid="${escapeHtml(entry.rootCascadeId)}">
       <div class="pulse-burner-top">
         <div class="pulse-burner-ident">
-          <span class="pulse-burner-rank tabular-nums">#${entry.rank}</span>
+          <span class="pulse-burner-rank tabular-nums">#${displayRank}</span>
           <span class="pulse-phase-dot" data-phase="${entry.isRunning ? "streaming" : "idle"}" aria-hidden="true"></span>
           <span class="pulse-burner-title" title="${escapeHtml(entry.title)}">${escapeHtml(entry.title || entry.rootCascadeId)}</span>
         </div>
@@ -257,7 +339,8 @@
       <div class="pulse-burner-meta tabular-nums">
         <span class="pulse-node-kind"><span class="pulse-btn-label">${escapeHtml(projectLabel)}</span></span>
         <span class="pulse-pill pulse-tier-${burnerTier}" data-tier="${burnerTier}" title="${escapeHtml(entry.dominantModel)}"><span class="pulse-btn-label">${escapeHtml(entry.dominantModel)}</span></span>
-        <span class="pulse-burner-delta">${escapeHtml(formatDeltaQuotaPct(consumedPct))}</span>
+        <span class="pulse-burner-delta">${escapeHtml(quotaText)}</span>
+        ${shadowCostHtml}
         <span class="pulse-burner-tokens">${escapeHtml(formatTokensCompact(entry.totalTokens))} tok</span>
       </div>
     </li>
@@ -291,8 +374,73 @@
     </div>
   `;
   }
+  function renderFleetBillingStatusCardHtml(regime, snapshot) {
+    const noticeText = regime.regime !== "consumer_metered" ? BILLING_NOTICE_TEXT[regime.regime] : regime.reason;
+    const totals = computeFleetTotals(snapshot);
+    const countBuckets = snapshot.quota.buckets.filter(
+      (b) => typeof b.remainingAmount === "number" && Number.isFinite(b.remainingAmount)
+    );
+    const countRowsHtml = regime.regime === "count_metered_or_trial" ? countBuckets.length > 0 ? countBuckets.map(
+      (b) => `<div class="pulse-health-meta tabular-nums"><span>${escapeHtml(b.displayName || b.bucketId)}</span><span>${escapeHtml(`${b.remainingAmount} remaining`)}</span></div>`
+    ).join("") : `<div class="pulse-health-meta tabular-nums"><span>\u914D\u989D\u72B6\u6001</span><span>Quota info unavailable</span></div>` : "";
+    return `
+    <div class="pulse-quota-card pulse-billing-status-card" data-testid="billing-notice-banner" data-regime="${escapeHtml(regime.regime)}">
+      <div class="pulse-billing-status-head">
+        ${renderBillingBadgeHtml(regime.regime)}
+        <strong>${escapeHtml(regime.label)}</strong>
+      </div>
+      <p class="pulse-billing-status-note">${escapeHtml(noticeText)}</p>
+      ${countRowsHtml}
+      <div class="pulse-health-meta tabular-nums">
+        <span>\u96C6\u7FA4 Token \u603B\u91CF</span>
+        <span>${escapeHtml(formatTokensCompact(totals.totalTokens))} tok</span>
+      </div>
+      ${totals.hasShadowCost ? `<div class="pulse-health-meta tabular-nums">
+              <span>Shadow USD \u4F30\u7B97</span>
+              <span>${escapeHtml(formatUsdPlain(totals.totalShadowCostUsd))}${snapshot.finOpsSummary?.hasEstimatedPricing ? " est." : ""}</span>
+            </div>` : ""}
+    </div>
+  `;
+  }
   function renderFleetFuelFooterHtml(snapshot) {
     const q = snapshot.quota;
+    const billingRegime = q.billingRegime;
+    if (billingRegime && !billingRegime.showConsumerCountdowns) {
+      const totals = computeFleetTotals(snapshot);
+      const badgeHtml = renderBillingBadgeHtml(billingRegime.regime);
+      const is2027Active = snapshot.finOpsSummary?.cachePolicy === "2027-01-12";
+      let line1Html = "";
+      let line2Html = "";
+      switch (billingRegime.regime) {
+        case "byok_gemini_api":
+          line1Html = `${badgeHtml}<span>API Key \xB7 \u603B\u8BA1 ${escapeHtml(formatUsdPlain(totals.totalShadowCostUsd))}</span>`;
+          line2Html = `<span>Cache ${escapeHtml(formatPct(totals.cacheHitPct, 1))}</span><span>\xB7 \u26A0 \u65E0\u8BA1\u5212\u56DE\u9000</span>`;
+          break;
+        case "workspace_shared_team":
+          line1Html = `${badgeHtml}<span>Gemini Teams Quota\uFF08\u5171\u4EAB\u914D\u989D\uFF09</span>`;
+          line2Html = `<span>\u603B\u8BA1 ${escapeHtml(formatUsdPlain(totals.totalShadowCostUsd))} / ${escapeHtml(formatTokensCompact(totals.totalTokens))} tok</span>`;
+          break;
+        case "workspace_or_gcp_payg":
+          line1Html = `${badgeHtml}<span>\u6309\u91CF\u8BA1\u8D39 \xB7 \u9884\u4F30 ${escapeHtml(formatUsdPlain(totals.totalShadowCostUsd))}</span>`;
+          line2Html = `<span>Cache ${escapeHtml(formatPct(totals.cacheHitPct, 1))}${is2027Active ? " \xB7 2027 1.25x" : ""} \xB7 Projects: ${snapshot.projects.length}</span>`;
+          break;
+        case "count_metered_or_trial":
+        default: {
+          const trialLabel = findFirstRemainingAmountLabel(snapshot);
+          line1Html = `${badgeHtml}<span>${escapeHtml(trialLabel)}</span>`;
+          line2Html = `<span>\u6309 Token \u8FFD\u8E2A \xB7 ${escapeHtml(formatTokensCompact(totals.totalTokens))} tok</span>`;
+          break;
+        }
+      }
+      return `
+      <footer class="pulse-fuel-bar" data-testid="fleet-fuel-bar" data-regime="${escapeHtml(billingRegime.regime)}">
+        <div class="pulse-fuel-lines tabular-nums">
+          <div class="pulse-fuel-line">${line1Html}</div>
+          <div class="pulse-fuel-line">${line2Html}</div>
+        </div>
+      </footer>
+    `;
+    }
     const g5Text = q.gemini5h ? `${formatPct(q.gemini5h.remainingPct, 1)} (${q.gemini5h.resetInLabel})` : "\u2014";
     const gwText = q.geminiWeekly ? formatPct(q.geminiWeekly.remainingPct, 1) : "\u2014";
     const tp5Text = q.thirdParty5h ? `${formatPct(q.thirdParty5h.remainingPct, 1)} (${q.thirdParty5h.resetInLabel})` : "\u2014";
@@ -342,6 +490,13 @@
         if (cid) {
           bindings.onJumpConversation(cid);
         }
+        return;
+      }
+      if (action === "set-fleet-burner-sort") {
+        const sort = actionEl.getAttribute("data-sort");
+        if (sort === "quota" || sort === "usd") {
+          bindings.onSetBurnerSortMode?.(sort);
+        }
       }
     };
     root.addEventListener("click", onRootClick);
@@ -359,10 +514,34 @@
         }
         const prevScrollTop = scrollEl.scrollTop ?? 0;
         const nowMs = Date.now();
-        const topBurners = snapshot.topQuotaBurners.slice(0, 5);
+        const billingRegime = snapshot.quota.billingRegime;
+        const showConsumerCountdowns = shouldShowConsumerCountdowns(snapshot);
+        const effectiveBurnerSort = uiState.burnerSortMode ?? (showConsumerCountdowns ? "quota" : "usd");
+        const hasEstimatedPricing = Boolean(snapshot.finOpsSummary?.hasEstimatedPricing);
+        const burnerSource = effectiveBurnerSort === "usd" ? snapshot.topCostBurners ?? snapshot.topQuotaBurners : snapshot.topQuotaBurners;
+        const topBurners = burnerSource.slice(0, 5);
         const statusToastHtml = uiState.statusMessage ? `<p class="pulse-empty-note" role="status">${escapeHtml(uiState.statusMessage)}</p>` : "";
-        const projectsHtml = snapshot.projects.length > 0 ? snapshot.projects.map((proj) => renderProjectGroupHtml(proj, uiState, nowMs, snapshotReceivedAtMs)).join("") : '<div class="pulse-quota-card" data-testid="fleet-empty"><p class="pulse-empty-note">\u5F53\u524D\u6682\u65E0\u6D3B\u8DC3\u6216\u8FD1\u671F Cascade \u4F1A\u8BDD\u6811\u3002</p></div>';
-        const burnersHtml = topBurners.length > 0 ? `<ol class="pulse-burner-list" data-testid="fleet-burner-list">${topBurners.map((entry) => renderBurnerRowHtml(entry)).join("")}</ol>` : '<div class="pulse-quota-card" data-testid="fleet-burners-empty"><p class="pulse-empty-note">5 \u5C0F\u65F6\u7A97\u53E3\u5185\u6682\u65E0\u663E\u8457\u914D\u989D\u6D88\u8017\u8BB0\u5F55</p></div>';
+        const projectsHtml = snapshot.projects.length > 0 ? snapshot.projects.map(
+          (proj) => renderProjectGroupHtml(
+            proj,
+            uiState,
+            nowMs,
+            snapshotReceivedAtMs,
+            showConsumerCountdowns
+          )
+        ).join("") : '<div class="pulse-quota-card" data-testid="fleet-empty"><p class="pulse-empty-note">\u5F53\u524D\u6682\u65E0\u6D3B\u8DC3\u6216\u8FD1\u671F Cascade \u4F1A\u8BDD\u6811\u3002</p></div>';
+        const burnersEmptyText = showConsumerCountdowns ? "5 \u5C0F\u65F6\u7A97\u53E3\u5185\u6682\u65E0\u663E\u8457\u914D\u989D\u6D88\u8017\u8BB0\u5F55" : "\u5F53\u524D\u7A97\u53E3\u6682\u65E0\u663E\u8457\u6D88\u8017\u8BB0\u5F55";
+        const burnersHtml = topBurners.length > 0 ? `<ol class="pulse-burner-list" data-testid="fleet-burner-list">${topBurners.map(
+          (entry, idx) => renderBurnerRowHtml(entry, idx + 1, showConsumerCountdowns, hasEstimatedPricing)
+        ).join("")}</ol>${hasEstimatedPricing ? '<p class="pulse-empty-note pulse-finops-footnote">* Claude / 3P \u6309\u516C\u5F00\u5217\u8868\u4EF7\u4F30\u7B97\uFF0C\u975E\u5B9E\u9645\u8D26\u5355</p>' : ""}` : `<div class="pulse-quota-card" data-testid="fleet-burners-empty"><p class="pulse-empty-note">${escapeHtml(burnersEmptyText)}</p></div>`;
+        const globalQuotaBodyHtml = showConsumerCountdowns ? `
+          <div class="pulse-fleet-quota-grid">
+            ${renderFleetQuotaBucketHtml("Gemini 5h", snapshot.quota.gemini5h)}
+            ${renderFleetQuotaBucketHtml("Gemini Weekly", snapshot.quota.geminiWeekly)}
+            ${renderFleetQuotaBucketHtml("Claude / 3P 5h", snapshot.quota.thirdParty5h)}
+            ${renderFleetQuotaBucketHtml("Claude / 3P Weekly", snapshot.quota.thirdPartyWeekly)}
+          </div>
+        ` : renderFleetBillingStatusCardHtml(billingRegime, snapshot);
         gridEl.innerHTML = `
         ${renderHeadlineHtml(snapshot)}
         <section class="pulse-fleet-col-projects" data-testid="fleet-projects">
@@ -374,9 +553,12 @@
         </section>
         <div class="pulse-fleet-col-sidebar">
           <section class="pulse-fleet-burners" data-testid="fleet-burners">
-            <div class="pulse-section-head">
-              <h2 class="pulse-section-title">Top 5 Quota Burners</h2>
-              <span class="pulse-empty-note">5h Window</span>
+            <div class="pulse-section-head pulse-fleet-burners-head">
+              <h2 class="pulse-section-title">Top 5 Burners</h2>
+              <div class="pulse-fleet-sort-group" role="group" aria-label="Burner sort mode" data-testid="fleet-burners-sort">
+                <button type="button" class="pulse-btn-compact" data-action="set-fleet-burner-sort" data-sort="quota" aria-pressed="${effectiveBurnerSort === "quota" ? "true" : "false"}"><span class="pulse-btn-label">\u0394Quota%</span></button>
+                <button type="button" class="pulse-btn-compact" data-action="set-fleet-burner-sort" data-sort="usd" aria-pressed="${effectiveBurnerSort === "usd" ? "true" : "false"}"><span class="pulse-btn-label">Shadow USD</span></button>
+              </div>
             </div>
             ${burnersHtml}
           </section>
@@ -384,12 +566,7 @@
             <div class="pulse-section-head">
               <h2 class="pulse-section-title">Global Quota</h2>
             </div>
-            <div class="pulse-fleet-quota-grid">
-              ${renderFleetQuotaBucketHtml("Gemini 5h", snapshot.quota.gemini5h)}
-              ${renderFleetQuotaBucketHtml("Gemini Weekly", snapshot.quota.geminiWeekly)}
-              ${renderFleetQuotaBucketHtml("Claude / 3P 5h", snapshot.quota.thirdParty5h)}
-              ${renderFleetQuotaBucketHtml("Claude / 3P Weekly", snapshot.quota.thirdPartyWeekly)}
-            </div>
+            ${globalQuotaBodyHtml}
           </section>
         </div>
       `;
@@ -432,6 +609,9 @@
       }
     };
   }
+
+  // src/core/finops-calculator.ts
+  var CACHE_POLICY_2027_EFFECTIVE_MS = Date.parse("2027-01-12T00:00:00Z");
 
   // src/core/model-catalog.ts
   var ARGON_DEPRECATION_INFO = {
@@ -760,8 +940,144 @@
     IDLE: 6
   };
   var VALID_TIERS2 = /* @__PURE__ */ new Set(["apex", "workhorse", "fast", "orchestrator", "alert"]);
+  var BILLING_BADGE_LABELS2 = {
+    consumer_metered: "Consumer",
+    byok_gemini_api: "BYOK",
+    workspace_shared_team: "Teams",
+    workspace_or_gcp_payg: "PAYG",
+    count_metered_or_trial: "Trial"
+  };
+  var BILLING_NOTICE_CLAUSES = {
+    byok_gemini_api: [
+      "\u76F4\u63A5\u6309 API Key \u8BA1\u8D39",
+      "\u4E0D\u6263\u51CF\u8BA1\u5212\u914D\u989D",
+      "\u65E0\u81EA\u52A8\u56DE\u9000\u81F3\u8BA1\u5212\u914D\u989D",
+      "\u7B2C\u4E09\u65B9 Claude \u4E0D\u53EF\u7528"
+    ],
+    workspace_shared_team: ["Google Workspace \u5171\u4EAB\u914D\u989D\u6C60\uFF08\u65E0\u6EDA\u52A8\u91CD\u7F6E\u5012\u8BA1\u65F6\uFF09"],
+    workspace_or_gcp_payg: ["PAYG / Vertex \u6309 Token \u5B9E\u8017\u8BA1\u8D39\uFF08\u4F30\u7B97 Shadow USD\uFF0C\u975E\u8D26\u5355\uFF09"],
+    count_metered_or_trial: ["\u8BA1\u6570\u578B/\u8BD5\u7528\u914D\u989D \u2014 \u6309\u5269\u4F59\u6B21\u6570\u72EC\u7ACB\u8FFD\u8E2A\uFF0C\u4E0D\u89C6\u4F5C\u914D\u989D\u8017\u5C3D"]
+  };
+  function renderBillingNoticeHtml(regime) {
+    const clauses = regime.regime !== "consumer_metered" ? BILLING_NOTICE_CLAUSES[regime.regime] : [regime.reason];
+    if (clauses.length === 1) {
+      return `<p class="pulse-billing-status-note">${escapeHtml(clauses[0])}</p>`;
+    }
+    return `<ul class="pulse-billing-clause-list" role="list">${clauses.map((clause) => `<li class="pulse-billing-clause">${escapeHtml(clause)}</li>`).join("")}</ul>`;
+  }
   function sanitizeTier2(tier) {
     return tier && VALID_TIERS2.has(tier) ? tier : "workhorse";
+  }
+  function formatUsdPlain2(value) {
+    const safe = Number.isFinite(value) ? Math.abs(value) : 0;
+    return `$${safe.toFixed(2)}`;
+  }
+  function formatUsdSigned(value) {
+    if (!Number.isFinite(value) || Math.abs(value) < 5e-3) {
+      return "$0.00";
+    }
+    return value < 0 ? `-$${Math.abs(value).toFixed(2)}` : `$${value.toFixed(2)}`;
+  }
+  function renderBillingBadgeHtml2(regime) {
+    const shortLabel = BILLING_BADGE_LABELS2[regime] ?? "Plan";
+    return `<span class="pulse-billing-badge" data-regime="${escapeHtml(regime)}">${escapeHtml(shortLabel)}</span>`;
+  }
+  function shouldShowConsumerCountdowns2(snapshot) {
+    return snapshot.quota.billingRegime ? snapshot.quota.billingRegime.showConsumerCountdowns : true;
+  }
+  function computeTreeTokensTotal(nodes) {
+    let total = 0;
+    for (const node of nodes) {
+      total += (Number.isFinite(node.tokens.inputTokens) ? node.tokens.inputTokens : 0) + (Number.isFinite(node.tokens.cacheReadTokens) ? node.tokens.cacheReadTokens : 0) + (Number.isFinite(node.tokens.outputTokens) ? node.tokens.outputTokens : 0);
+    }
+    return total;
+  }
+  function computeHudCacheHitPct(snapshot) {
+    if (snapshot.activeNode && Number.isFinite(snapshot.activeNode.cacheHitPct)) {
+      return snapshot.activeNode.cacheHitPct;
+    }
+    let inputTokens = 0;
+    let cacheReadTokens = 0;
+    for (const node of snapshot.treeNodes) {
+      inputTokens += Number.isFinite(node.tokens.inputTokens) ? node.tokens.inputTokens : 0;
+      cacheReadTokens += Number.isFinite(node.tokens.cacheReadTokens) ? node.tokens.cacheReadTokens : 0;
+    }
+    return computeCacheHitPct(inputTokens, cacheReadTokens);
+  }
+  function findFirstRemainingAmountLabel2(snapshot) {
+    for (const bucket of snapshot.quota.buckets) {
+      if (typeof bucket.remainingAmount === "number" && Number.isFinite(bucket.remainingAmount)) {
+        return `${bucket.remainingAmount} remaining`;
+      }
+    }
+    const regimeLabel = snapshot.quota.billingRegime?.label?.trim();
+    if (regimeLabel && /remaining|unavailable/i.test(regimeLabel)) {
+      return regimeLabel;
+    }
+    return "Quota info unavailable";
+  }
+  function aggregateHudTurnFinOps(snapshot, turns) {
+    let hasTurnsWithFinOps = false;
+    let totalShadowCostUsd = 0;
+    let totalCacheSavedUsd = 0;
+    let ttlColdRewriteCount = 0;
+    let prefixMutationBustCount = 0;
+    let overthinkingTurnCount = 0;
+    let estimatedHeliumSavingsUsd = 0;
+    let hasEstimatedPricing = false;
+    let has2027Turn = false;
+    let plannerShadowCostUsd = 0;
+    let executorShadowCostUsd = 0;
+    let hasSplitFinOps = false;
+    for (const turn of turns) {
+      const f = turn.turnFinOps;
+      if (!f) {
+        continue;
+      }
+      hasTurnsWithFinOps = true;
+      const shadow = Number.isFinite(f.shadowCostUsd) ? f.shadowCostUsd : 0;
+      const saved = Number.isFinite(f.cacheSavedUsd) ? f.cacheSavedUsd : 0;
+      totalShadowCostUsd += shadow;
+      totalCacheSavedUsd += saved;
+      if (f.cacheBustKind === "ttl_cold_rewrite") {
+        ttlColdRewriteCount += 1;
+      } else if (f.cacheBustKind === "prefix_mutation_bust") {
+        prefixMutationBustCount += 1;
+      }
+      if (f.isStrictApexOverthinking) {
+        overthinkingTurnCount += 1;
+        if (Number.isFinite(f.estimatedHeliumSavingsUsd) && f.estimatedHeliumSavingsUsd > 0) {
+          estimatedHeliumSavingsUsd += f.estimatedHeliumSavingsUsd;
+        }
+      }
+      if (f.pricingEstimated) {
+        hasEstimatedPricing = true;
+      }
+      if (f.cachePolicyApplied === "2027-01-12") {
+        has2027Turn = true;
+      }
+      if (turn.orchestratorRole === "planner") {
+        plannerShadowCostUsd += shadow;
+        hasSplitFinOps = true;
+      } else if (turn.orchestratorRole === "executor") {
+        executorShadowCostUsd += shadow;
+        hasSplitFinOps = true;
+      }
+    }
+    return {
+      hasTurnsWithFinOps,
+      totalShadowCostUsd,
+      totalCacheSavedUsd,
+      ttlColdRewriteCount,
+      prefixMutationBustCount,
+      overthinkingTurnCount,
+      estimatedHeliumSavingsUsd,
+      hasEstimatedPricing,
+      is2027Active: Boolean(snapshot.config.preview2027CachePricing) || has2027Turn,
+      plannerShadowCostUsd,
+      executorShadowCostUsd,
+      hasSplitFinOps
+    };
   }
   function mapPhaseToDotAttr2(phase) {
     switch (phase) {
@@ -1114,7 +1430,7 @@
     </div>
   `;
   }
-  function renderNodeCardHtml(node, sortMode, openPopoverNodeId, nowMs, snapshotReceivedAtMs) {
+  function renderNodeCardHtml(node, sortMode, openPopoverNodeId, nowMs, snapshotReceivedAtMs, showConsumerCountdowns) {
     const boundedDepth = sortMode === "topology-tree" ? Math.min(Math.max(0, node.depth), 3) : 0;
     const isSelectedPopover = openPopoverNodeId === node.cascadeId;
     const nodeTier = sanitizeTier2(node.servedModel.tier);
@@ -1151,15 +1467,18 @@
         <span>Steps: ${node.stepCount}</span>
         <span>In ${escapeHtml(formatTokensCompact(totalIn))} (Cache ${escapeHtml(formatPct(node.cacheHitPct, 0))})</span>
         <span>Out ${escapeHtml(formatTokensCompact(node.tokens.outputTokens))} (Think ${escapeHtml(formatTokensCompact(node.tokens.thinkingOutputTokens))})</span>
-        <span>\u0394Quota ${escapeHtml(formatDeltaQuotaPct(node.deltaQuota5hPct))}</span>
+        ${showConsumerCountdowns ? `<span>\u0394Quota ${escapeHtml(formatDeltaQuotaPct(node.deltaQuota5hPct))}</span>` : ""}
       </div>
     </article>
   `;
   }
   function renderOverviewPanelHtml(snapshot, uiState, nowMs, snapshotReceivedAtMs) {
+    const showConsumerCountdowns = shouldShowConsumerCountdowns2(snapshot);
+    const billingRegime = snapshot.quota.billingRegime;
+    const overviewBillingNoticeHtml = billingRegime && billingRegime.regime === "byok_gemini_api" ? `<aside class="pulse-banner pulse-tier-orchestrator pulse-billing-overview-banner" data-tier="orchestrator" data-testid="overview-billing-notice" role="status">${renderBillingBadgeHtml2("byok_gemini_api")}${renderBillingNoticeHtml(billingRegime)}</aside>` : "";
     const banner = snapshot.smartGovernanceBanner;
     const bannerTier = banner.gemini5hRemainingPct !== null && banner.gemini5hRemainingPct < 15 ? "alert" : "orchestrator";
-    const bannerHtml = banner.active ? `
+    const bannerHtml = showConsumerCountdowns && banner.active ? `
       <aside class="pulse-banner pulse-tier-${bannerTier}" data-tier="${bannerTier}" role="status" data-testid="smart-governance-banner">
         <strong>\u26A0 \u7B97\u529B\u6CBB\u7406\u89E3\u6790</strong> \xB7
         <span>${banner.heavyConcurrentCount} \u4E2A\u9AD8\u914D\u91CD\u8282\u70B9\u5E76\u53D1</span> \xB7
@@ -1174,7 +1493,14 @@
     const orderedActive = sortNodesForMode(activeOnly, sortMode, snapshot.activeConversationId);
     const orderedIdle = sortNodesForMode(idleOnly, sortMode, snapshot.activeConversationId);
     const activeCardsHtml = orderedActive.length > 0 ? `<div class="pulse-matrix" data-sort-mode="${escapeHtml(sortMode)}">${orderedActive.map(
-      (n) => renderNodeCardHtml(n, sortMode, uiState.openPopoverNodeId, nowMs, snapshotReceivedAtMs)
+      (n) => renderNodeCardHtml(
+        n,
+        sortMode,
+        uiState.openPopoverNodeId,
+        nowMs,
+        snapshotReceivedAtMs,
+        showConsumerCountdowns
+      )
     ).join("")}</div>` : snapshot.treeNodes.length === 0 ? '<p class="pulse-empty-note">\u5F53\u524D\u65E0\u6811\u8282\u70B9\u5FEB\u7167\u3002</p>' : '<p class="pulse-empty-note">\u5F53\u524D\u65E0\u6D3B\u8DC3\u4E2D\u8282\u70B9\uFF0C\u6811\u5185\u4F1A\u8BDD\u5904\u4E8E\u7A7A\u95F2\u72B6\u6001\u3002</p>';
     const idleDrawerHtml = orderedIdle.length > 0 ? `
         <div class="pulse-idle-drawer">
@@ -1191,7 +1517,8 @@
         sortMode,
         uiState.openPopoverNodeId,
         nowMs,
-        snapshotReceivedAtMs
+        snapshotReceivedAtMs,
+        showConsumerCountdowns
       )
     ).join("")}</div>` : ""}
         </div>
@@ -1199,6 +1526,7 @@
     const warningsHtml = !snapshot.hostConnected && snapshot.warnings.length > 0 ? `<p class="pulse-empty-note">${escapeHtml(snapshot.warnings[0])}</p>` : "";
     const toastHtml = uiState.statusMessage ? `<p class="pulse-empty-note" role="status">${escapeHtml(uiState.statusMessage)}</p>` : "";
     return `
+    ${overviewBillingNoticeHtml}
     ${bannerHtml}
     ${warningsHtml}
     ${toastHtml}
@@ -1237,7 +1565,7 @@
     const maxStep = Math.max(...finite);
     return minStep === maxStep ? `Step ${minStep}` : `Steps ${minStep}\u2013${maxStep}`;
   }
-  function renderTimelineTurnCardHtml(turn, maxTurnMs, effectiveScope, activeConversationId) {
+  function renderTimelineTurnCardHtml(turn, maxTurnMs, effectiveScope, activeConversationId, showConsumerCountdowns) {
     const turnTier = sanitizeTier2(turn.tier);
     const stepLabel = formatStepRangeLabel(turn.stepIndices);
     const ttftMs = Math.max(0, Number.isFinite(turn.ttftMs) ? turn.ttftMs : 0);
@@ -1274,6 +1602,9 @@
     const totalIn = turn.inputTokens + turn.cacheReadTokens;
     const ctxText = turn.contextMaxTokens > 0 ? `${Math.round(turn.contextPct)}%` : "\u2014";
     const deltaText = formatDeltaQuotaPct(turn.deltaQuota5hPct);
+    const finOps = turn.turnFinOps;
+    const bustPillHtml = finOps?.cacheBustKind === "ttl_cold_rewrite" ? ' <span class="pulse-pill pulse-tier-orchestrator" data-tier="orchestrator" data-testid="turn-cache-bust" data-bust="ttl_cold_rewrite">\u23F1 TTL \u51B7\u91CD\u5199</span>' : finOps?.cacheBustKind === "prefix_mutation_bust" ? ' <span class="pulse-pill pulse-tier-alert" data-tier="alert" data-testid="turn-cache-bust" data-bust="prefix_mutation_bust">\u26A0 \u524D\u7F00\u5931\u6548</span>' : "";
+    const finOpsChipHtml = finOps ? `<span class="pulse-turn-finops" data-slot="finops-turn-summary">Shadow ${escapeHtml(formatUsdPlain2(finOps.shadowCostUsd))}${finOps.pricingEstimated ? " est." : ""}${bustPillHtml}</span>` : "";
     return `
     <li class="pulse-timeline-item">
       <article class="pulse-timeline-card pulse-tier-${turnTier}" data-tier="${turnTier}" data-testid="timeline-turn-card" data-turn-index="${turn.turnIndex}">
@@ -1316,16 +1647,19 @@
           <span>Think ${escapeHtml(formatTokensCompact(turn.thinkingOutputTokens))} / ${escapeHtml(formatTokensCompact(turn.outputTokens))} (${Math.round(turn.thinkingRatioPct)}%)</span>
           <span>In ${escapeHtml(formatTokensCompact(totalIn))} \xB7 Cache ${escapeHtml(formatPct(turn.cacheHitPct, 1))}</span>
           <span>CTX ${escapeHtml(ctxText)}</span>
-          <span>\u03945h ${escapeHtml(deltaText)}</span>
+          ${showConsumerCountdowns ? `<span>\u03945h ${escapeHtml(deltaText)}</span>` : ""}
+          ${finOpsChipHtml}
         </div>
       </article>
     </li>
   `;
   }
   function renderTimelinePanelHtml(snapshot, uiState) {
+    const showConsumerCountdowns = shouldShowConsumerCountdowns2(snapshot);
     const effectiveScope = uiState.timelineScope ?? uiState.timelineSnapshot?.scope ?? snapshot.config.timelineScope ?? "tree";
     const timelineSnap = uiState.timelineSnapshot;
     const turns = timelineSnap?.turns ?? [];
+    const finOps = aggregateHudTurnFinOps(snapshot, turns);
     const maxTurnMs = Math.max(
       1,
       ...turns.map(
@@ -1341,15 +1675,17 @@
       const totalSplitMs = plannerMs + executorMs;
       const plannerTimePct = totalSplitMs > 0 ? Math.round(plannerMs / totalSplitMs * 100) : 0;
       const executorTimePct = totalSplitMs > 0 ? 100 - plannerTimePct : 0;
+      const plannerCostSpanHtml = finOps.hasSplitFinOps ? `<span data-slot="split-cost-planner"> \xB7 ${escapeHtml(formatUsdPlain2(finOps.plannerShadowCostUsd))}</span>` : "";
+      const executorCostSpanHtml = finOps.hasSplitFinOps ? `<span data-slot="split-cost-executor"> \xB7 ${escapeHtml(formatUsdPlain2(finOps.executorShadowCostUsd))}</span>` : "";
       splitLedgerHtml = `
       <div class="pulse-split-ledger tabular-nums" data-testid="timeline-split-ledger">
         <div class="pulse-split-ledger-row" data-slot="orchestrator-split">
           <span class="pulse-split-item" data-role="planner">
-            <strong>Plan</strong> ${split.plannerTurns}\u8F6E \xB7 ${plannerTimePct}%\u8017\u65F6 \xB7 ${escapeHtml(formatTokensCompact(split.plannerTokens))} tok
+            <strong>Plan</strong> ${split.plannerTurns}\u8F6E \xB7 ${plannerTimePct}%\u8017\u65F6 \xB7 ${escapeHtml(formatTokensCompact(split.plannerTokens))} tok${plannerCostSpanHtml}
           </span>
           <span class="pulse-split-sep" aria-hidden="true">|</span>
           <span class="pulse-split-item" data-role="executor">
-            <strong>Exec</strong> ${split.executorTurns}\u8F6E \xB7 ${executorTimePct}%\u8017\u65F6 \xB7 ${escapeHtml(formatTokensCompact(split.executorTokens))} tok
+            <strong>Exec</strong> ${split.executorTurns}\u8F6E \xB7 ${executorTimePct}%\u8017\u65F6 \xB7 ${escapeHtml(formatTokensCompact(split.executorTokens))} tok${executorCostSpanHtml}
           </span>
           <span class="pulse-split-meta">\u21C4 ${split.handoffCount} handoffs \xB7 ${split.reviewCount} reviews</span>
         </div>
@@ -1361,7 +1697,8 @@
         t,
         maxTurnMs,
         effectiveScope,
-        snapshot.activeConversationId
+        snapshot.activeConversationId,
+        showConsumerCountdowns
       )
     ).join("")}</ol>`;
     return `
@@ -1425,12 +1762,98 @@
     </div>
   `;
   }
+  function renderBillingStatusCardHtml(regime, snapshot, finOps) {
+    const treeTokens = computeTreeTokensTotal(snapshot.treeNodes);
+    const countBuckets = snapshot.quota.buckets.filter(
+      (b) => typeof b.remainingAmount === "number" && Number.isFinite(b.remainingAmount)
+    );
+    const countRowsHtml = regime.regime === "count_metered_or_trial" ? countBuckets.length > 0 ? countBuckets.map(
+      (b) => `<div class="pulse-health-meta tabular-nums"><span>${escapeHtml(b.displayName || b.bucketId)}</span><span>${escapeHtml(`${b.remainingAmount} remaining`)}</span></div>`
+    ).join("") : `<div class="pulse-health-meta tabular-nums"><span>\u914D\u989D\u72B6\u6001</span><span>Quota info unavailable</span></div>` : "";
+    return `
+    <div class="pulse-quota-card pulse-billing-status-card" data-testid="billing-notice-banner" data-regime="${escapeHtml(regime.regime)}">
+      <div class="pulse-billing-status-head">
+        ${renderBillingBadgeHtml2(regime.regime)}
+        <strong>${escapeHtml(regime.label)}</strong>
+      </div>
+      ${renderBillingNoticeHtml(regime)}
+      ${countRowsHtml}
+      <div class="pulse-health-meta tabular-nums">
+        <span>\u672C\u6811 Token \u603B\u91CF</span>
+        <span>${escapeHtml(formatTokensCompact(treeTokens))} tok</span>
+      </div>
+      ${finOps.hasTurnsWithFinOps ? `<div class="pulse-health-meta tabular-nums">
+              <span>Shadow USD \u4F30\u7B97</span>
+              <span>${escapeHtml(formatUsdPlain2(finOps.totalShadowCostUsd))}${finOps.hasEstimatedPricing ? " est." : ""}</span>
+            </div>` : ""}
+    </div>
+  `;
+  }
+  function renderFinOpsFoldHtml(snapshot, uiState, finOps) {
+    const isNegativeSaved = finOps.totalCacheSavedUsd <= -5e-3;
+    const summaryTitleText = finOps.hasTurnsWithFinOps ? `FinOps \u7CBE\u7B97 \xB7 Shadow ${formatUsdPlain2(finOps.totalShadowCostUsd)}` : "FinOps \u7CBE\u7B97";
+    const summaryCacheText = finOps.hasTurnsWithFinOps ? isNegativeSaved ? `Cache ${formatUsdSigned(finOps.totalCacheSavedUsd)} (\u51B7\u5199\u6EA2\u4EF7)` : `Cache \u7701 ${formatUsdPlain2(finOps.totalCacheSavedUsd)}` : "\u6682\u65E0\u5DF2\u843D\u8D26\u8C03\u7528";
+    const policyBadgeHtml = finOps.is2027Active ? '<span class="pulse-pill pulse-tier-orchestrator" data-tier="orchestrator">2027 1.25x</span>' : "";
+    const bodyStateHtml = uiState.timelineLoading && !uiState.timelineSnapshot ? '<p class="pulse-empty-note">\u6B63\u5728\u8BFB\u53D6\u8BA1\u8D39\u6001\u4E0E\u7CBE\u7B97\u6570\u636E\u2026</p>' : !finOps.hasTurnsWithFinOps ? '<p class="pulse-empty-note">\u5F53\u524D\u7A97\u53E3\u6682\u65E0\u5DF2\u843D\u8D26\u8C03\u7528</p>' : `
+          <div class="pulse-finops-grid">
+            <div class="pulse-finops-cell">
+              <span class="pulse-finops-cell-label">Shadow USD</span>
+              <span class="pulse-finops-cell-value">${escapeHtml(formatUsdPlain2(finOps.totalShadowCostUsd))}${finOps.hasEstimatedPricing ? " est." : ""}</span>
+            </div>
+            <div class="pulse-finops-cell">
+              <span class="pulse-finops-cell-label">\u51C0 Cache \u8282\u7701</span>
+              <span class="pulse-finops-cell-value${isNegativeSaved ? " pulse-cost-negative" : ""}">${escapeHtml(formatUsdSigned(finOps.totalCacheSavedUsd))}${isNegativeSaved ? " (\u51B7\u5199\u6EA2\u4EF7)" : ""}</span>
+            </div>
+            <div class="pulse-finops-cell">
+              <span class="pulse-finops-cell-label">\u23F1 TTL \u51B7\u91CD\u5199</span>
+              <span class="pulse-finops-cell-value">${finOps.ttlColdRewriteCount} \u6B21</span>
+            </div>
+            <div class="pulse-finops-cell">
+              <span class="pulse-finops-cell-label">\u26A0 \u524D\u7F00\u5931\u6548</span>
+              <span class="pulse-finops-cell-value">${finOps.prefixMutationBustCount} \u6B21</span>
+            </div>
+          </div>
+          <div class="pulse-health-meta pulse-finops-overthinking-row tabular-nums">
+            <span>Apex \u8FC7\u5EA6\u601D\u8003 (\u226580%)</span>
+            <span>${finOps.overthinkingTurnCount} \u6B21 \xB7 Helium \u9884\u8BA1\u7701 ${escapeHtml(formatUsdPlain2(finOps.estimatedHeliumSavingsUsd))}</span>
+          </div>
+          ${finOps.hasEstimatedPricing ? '<p class="pulse-empty-note pulse-finops-footnote">* Claude / 3P \u6309\u516C\u5F00\u5217\u8868\u4EF7\u4F30\u7B97\uFF0C\u975E\u5B9E\u9645\u8D26\u5355</p>' : ""}
+        `;
+    return `
+    <details class="pulse-finops-fold" data-testid="hud-finops-summary">
+      <summary class="pulse-finops-summary-head tabular-nums">
+        <span class="pulse-finops-summary-copy">
+          <span class="pulse-finops-summary-top">
+            <span class="pulse-finops-summary-title">${escapeHtml(summaryTitleText)}</span>
+            ${policyBadgeHtml}
+          </span>
+          <span class="pulse-finops-summary-cache${isNegativeSaved ? " pulse-cost-negative" : ""}">${escapeHtml(summaryCacheText)}</span>
+        </span>
+      </summary>
+      <div class="pulse-finops-fold-body tabular-nums">
+        ${bodyStateHtml}
+        <div class="pulse-health-meta pulse-finops-toggle-row">
+          <span>\u9884\u89C8 2027-01-12 \u7F13\u5B58\u8BA1\u4EF7 (1.25x)</span>
+          <button
+            type="button"
+            class="pulse-btn-compact"
+            data-action="toggle-2027-pricing"
+            data-testid="toggle-2027-pricing"
+            aria-pressed="${snapshot.config.preview2027CachePricing ? "true" : "false"}"
+          ><span class="pulse-btn-label">${snapshot.config.preview2027CachePricing ? "\u5DF2\u5F00\u542F 1.25x" : "\u672A\u5F00\u542F"}</span></button>
+        </div>
+      </div>
+    </details>
+  `;
+  }
   function renderQuotaPanelHtml(snapshot, uiState) {
     const q = snapshot.quota;
+    const billingRegime = q.billingRegime;
+    const showConsumerCountdowns = shouldShowConsumerCountdowns2(snapshot);
+    const finOps = aggregateHudTurnFinOps(snapshot, uiState.timelineSnapshot?.turns ?? []);
     const stampMode = snapshot.config.inlineStampMode;
     const burnText = q.burnRate5hPctPerMin !== null && Number.isFinite(q.burnRate5hPctPerMin) ? `${q.burnRate5hPctPerMin.toFixed(2)}%/min` : "\u2014";
-    return `
-    <section class="pulse-quota-grid" data-testid="quota-tab-panel">
+    const quotaCardsHtml = showConsumerCountdowns ? `
       ${renderQuotaBucketCardHtml("Gemini 5h", q.gemini5h)}
       ${renderQuotaBucketCardHtml("Gemini Weekly", q.geminiWeekly)}
       ${renderQuotaBucketCardHtml("Claude / 3P 5h", q.thirdParty5h)}
@@ -1445,6 +1868,11 @@
           <span>${escapeHtml(burnText)}</span>
         </div>
       </div>
+    ` : renderBillingStatusCardHtml(billingRegime, snapshot, finOps);
+    return `
+    <section class="pulse-quota-grid" data-testid="quota-tab-panel">
+      ${quotaCardsHtml}
+      ${renderFinOpsFoldHtml(snapshot, uiState, finOps)}
       <div class="pulse-quota-card" data-slot="stamp-settings">
         <div class="pulse-health-meta">
           <span>Inline Zero-Token Stamp \u6A21\u5F0F</span>
@@ -1470,8 +1898,55 @@
     </section>
   `;
   }
-  function renderFuelBarHtml(snapshot) {
+  function renderFuelBarHtml(snapshot, uiState) {
     const q = snapshot.quota;
+    const billingRegime = q.billingRegime;
+    const stampBtnHtml = `
+      <button
+        type="button"
+        class="pulse-btn-compact tabular-nums"
+        data-action="cycle-stamp"
+        data-testid="fuel-stamp-btn"
+        title="Cycle inline stamp mode (smart / every-turn / off)"
+      >Stamp: ${escapeHtml(snapshot.config.inlineStampMode)}</button>`;
+    if (billingRegime && !billingRegime.showConsumerCountdowns) {
+      const finOps = aggregateHudTurnFinOps(snapshot, uiState.timelineSnapshot?.turns ?? []);
+      const treeTokens = computeTreeTokensTotal(snapshot.treeNodes);
+      const cacheHitPct = computeHudCacheHitPct(snapshot);
+      const badgeHtml = renderBillingBadgeHtml2(billingRegime.regime);
+      let line1Html = "";
+      let line2Html = "";
+      switch (billingRegime.regime) {
+        case "byok_gemini_api":
+          line1Html = `${badgeHtml}<span>API Key \xB7 \u672C\u6811 ${escapeHtml(formatUsdPlain2(finOps.totalShadowCostUsd))}</span>`;
+          line2Html = `<span>Cache ${escapeHtml(formatPct(cacheHitPct, 1))}</span><span>\xB7 \u26A0 \u65E0\u8BA1\u5212\u56DE\u9000</span>`;
+          break;
+        case "workspace_shared_team":
+          line1Html = `${badgeHtml}<span>Gemini Teams Quota\uFF08\u5171\u4EAB\u914D\u989D\uFF09</span>`;
+          line2Html = `<span>\u672C\u6811 ${escapeHtml(formatUsdPlain2(finOps.totalShadowCostUsd))} / ${escapeHtml(formatTokensCompact(treeTokens))} tok</span>`;
+          break;
+        case "workspace_or_gcp_payg":
+          line1Html = `${badgeHtml}<span>\u6309\u91CF\u8BA1\u8D39 \xB7 \u672C\u6811\u9884\u4F30 ${escapeHtml(formatUsdPlain2(finOps.totalShadowCostUsd))}</span>`;
+          line2Html = `<span>Cache ${escapeHtml(formatPct(cacheHitPct, 1))}${finOps.is2027Active ? " \xB7 2027 1.25x" : ""}</span>`;
+          break;
+        case "count_metered_or_trial":
+        default: {
+          const trialLabel = findFirstRemainingAmountLabel2(snapshot);
+          line1Html = `${badgeHtml}<span>${escapeHtml(trialLabel)}</span>`;
+          line2Html = `<span>\u6309 Token \u8FFD\u8E2A \xB7 \u672C\u6811 ${escapeHtml(formatTokensCompact(treeTokens))} tok</span>`;
+          break;
+        }
+      }
+      return `
+      <footer class="pulse-fuel-bar" data-testid="fuel-bar" data-regime="${escapeHtml(billingRegime.regime)}">
+        <div class="pulse-fuel-lines tabular-nums">
+          <div class="pulse-fuel-line">${line1Html}</div>
+          <div class="pulse-fuel-line">${line2Html}</div>
+        </div>
+        ${stampBtnHtml}
+      </footer>
+    `;
+    }
     const g5Text = q.gemini5h ? `${formatPct(q.gemini5h.remainingPct, 1)} (${q.gemini5h.resetInLabel})` : "\u2014";
     const gwText = q.geminiWeekly ? formatPct(q.geminiWeekly.remainingPct, 1) : "\u2014";
     const tp5Text = q.thirdParty5h ? formatPct(q.thirdParty5h.remainingPct, 1) : "\u2014";
@@ -1488,13 +1963,7 @@
           <span>\xB7 \u672C\u6811 ${escapeHtml(formatDeltaQuotaPct(q.treeNetDelta5hPct))}</span>
         </div>
       </div>
-      <button
-        type="button"
-        class="pulse-btn-compact tabular-nums"
-        data-action="cycle-stamp"
-        data-testid="fuel-stamp-btn"
-        title="Cycle inline stamp mode (smart / every-turn / off)"
-      >Stamp: ${escapeHtml(snapshot.config.inlineStampMode)}</button>
+      ${stampBtnHtml}
     </footer>
   `;
   }
@@ -1742,6 +2211,9 @@
         case "toggle-handoff-stamp":
           bindings.onToggleHandoffStamp();
           break;
+        case "toggle-2027-pricing":
+          bindings.onToggle2027Pricing();
+          break;
         default:
           break;
       }
@@ -1849,7 +2321,7 @@
         );
         timelinePanel.innerHTML = renderTimelinePanelHtml(snapshot, uiState);
         quotaPanel.innerHTML = renderQuotaPanelHtml(snapshot, uiState);
-        fuelSlot.innerHTML = renderFuelBarHtml(snapshot);
+        fuelSlot.innerHTML = renderFuelBarHtml(snapshot, uiState);
         if (scrollEl) {
           scrollEl.scrollTop = prevScrollTop;
         }
@@ -2002,7 +2474,8 @@
       expandedTreeIds: /* @__PURE__ */ new Set(),
       activeWorkspaceUris: [],
       statusMessage: null,
-      isLoading: true
+      isLoading: true,
+      burnerSortMode: void 0
     };
     let view;
     const renderCurrent = () => {
@@ -2116,6 +2589,13 @@
           uiState.statusMessage = fallbackMsg;
           renderCurrent();
         });
+      },
+      onSetBurnerSortMode(mode) {
+        if (uiState.burnerSortMode === mode) {
+          return;
+        }
+        uiState.burnerSortMode = mode;
+        renderCurrent();
       }
     });
     if (typeof window.sidecar?.getWorkspaceUris === "function") {
@@ -2211,6 +2691,7 @@
         timelineAbort.abort();
         timelineAbort = null;
       }
+      uiState.timelineLoading = false;
       timelineEpoch += 1;
     };
     const clearTimers = () => {
@@ -2267,8 +2748,9 @@
     const resolveEffectiveTimelineScope = () => {
       return uiState.timelineScope ?? lastSnapshot?.config.timelineScope ?? null;
     };
-    const pollTimelineOnce = async () => {
-      if (disposed || paused || uiState.activeTab !== "timeline") {
+    const pollTimelineOnce = async (opts) => {
+      const forceOneShot = Boolean(opts?.forceOneShot);
+      if (disposed || paused || !forceOneShot && uiState.activeTab !== "timeline") {
         return;
       }
       if (timelineAbort) {
@@ -2300,14 +2782,14 @@
           method: "GET",
           signal: abortController.signal
         });
-        if (disposed || epoch !== timelineEpoch || uiState.activeTab !== "timeline") {
+        if (disposed || epoch !== timelineEpoch || !forceOneShot && uiState.activeTab !== "timeline") {
           return;
         }
         if (!response.ok) {
           throw new Error(`HTTP ${response.status}`);
         }
         const payload = await response.json();
-        if (disposed || epoch !== timelineEpoch || uiState.activeTab !== "timeline") {
+        if (disposed || epoch !== timelineEpoch || !forceOneShot && uiState.activeTab !== "timeline") {
           return;
         }
         if ("unchanged" in payload && payload.unchanged === true) {
@@ -2327,7 +2809,7 @@
         }
         renderCurrent();
       } catch (err) {
-        if (abortController.signal.aborted || disposed || epoch !== timelineEpoch || uiState.activeTab !== "timeline") {
+        if (abortController.signal.aborted || disposed || epoch !== timelineEpoch || !forceOneShot && uiState.activeTab !== "timeline") {
           return;
         }
         const msg = err instanceof Error ? err.message : String(err);
@@ -2338,7 +2820,9 @@
         if (timelineAbort === abortController) {
           timelineAbort = null;
         }
-        scheduleNextTimelinePoll();
+        if (!forceOneShot) {
+          scheduleNextTimelinePoll();
+        }
       }
     };
     const pollOnce = async () => {
@@ -2391,6 +2875,9 @@
             uiState.timelineLoading = true;
             void pollTimelineOnce();
           }
+        } else if (payload.quota.billingRegime && !payload.quota.billingRegime.showConsumerCountdowns && !uiState.timelineSnapshot && !uiState.timelineLoading) {
+          uiState.timelineLoading = true;
+          void pollTimelineOnce({ forceOneShot: true });
         }
       } catch (err) {
         if (abortController.signal.aborted || disposed) {
@@ -2425,6 +2912,9 @@
         };
       }
       currentEtag = null;
+      if ("preview2027CachePricing" in patch) {
+        timelineEtag = null;
+      }
       uiState.isUpdatingConfig = true;
       uiState.statusMessage = null;
       renderCurrent();
@@ -2452,6 +2942,9 @@
         uiState.isUpdatingConfig = false;
         renderCurrent();
         void pollOnce();
+        if ("preview2027CachePricing" in patch && !paused) {
+          void pollTimelineOnce({ forceOneShot: uiState.activeTab !== "timeline" });
+        }
       } catch (err) {
         if (disposed) {
           return;
@@ -2526,6 +3019,15 @@
             if (!paused) {
               void pollTimelineOnce();
             }
+          } else if (tab === "quota") {
+            clearTimelineTimerAndAbort();
+            if (!uiState.timelineSnapshot && !uiState.timelineLoading && !paused) {
+              uiState.timelineLoading = true;
+              renderCurrent();
+              void pollTimelineOnce({ forceOneShot: true });
+            } else {
+              renderCurrent();
+            }
           } else {
             clearTimelineTimerAndAbort();
             renderCurrent();
@@ -2569,6 +3071,10 @@
       onToggleHandoffStamp() {
         const current = Boolean(lastSnapshot?.config.stampOnOrchestratorHandoff);
         void applyConfigPatch({ stampOnOrchestratorHandoff: !current });
+      },
+      onToggle2027Pricing() {
+        const current = Boolean(lastSnapshot?.config.preview2027CachePricing);
+        void applyConfigPatch({ preview2027CachePricing: !current });
       }
     });
     const onVisibilityChange = () => {

@@ -1,4 +1,4 @@
-import type { InlineStampMode, PulseUserConfig } from '../types/telemetry';
+import type { InlineStampMode, ModelPricingEntry, PulseUserConfig } from '../types/telemetry';
 import { ensureStateDir, getStatePaths, readJsonSafe, writeJsonAtomic } from './state-dir';
 
 export class ConfigValidationError extends RangeError {
@@ -14,6 +14,8 @@ export interface PulseUserConfigPatch {
   hudSortMode?: PulseUserConfig['hudSortMode'];
   timelineScope?: PulseUserConfig['timelineScope'];
   stampOnOrchestratorHandoff?: boolean;
+  preview2027CachePricing?: boolean;
+  pricingOverrides?: Record<string, Partial<ModelPricingEntry>>;
   smartThresholds?: Partial<PulseUserConfig['smartThresholds']>;
   pollIntervalsMs?: Partial<PulseUserConfig['pollIntervalsMs']>;
 }
@@ -29,6 +31,7 @@ const VALID_TIMELINE_SCOPES = new Set<PulseUserConfig['timelineScope']>([
 ]);
 
 const PROTO_POLLUTION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const SAFE_MODEL_KEY_RE = /^[a-z0-9._-]{1,64}$/i;
 const ALLOWED_ROOT_KEYS = new Set([
   'version',
   'updatedAt',
@@ -36,8 +39,18 @@ const ALLOWED_ROOT_KEYS = new Set([
   'hudSortMode',
   'timelineScope',
   'stampOnOrchestratorHandoff',
+  'preview2027CachePricing',
+  'pricingOverrides',
   'smartThresholds',
   'pollIntervalsMs',
+]);
+const ALLOWED_PRICING_OVERRIDE_KEYS = new Set<keyof ModelPricingEntry>([
+  'inputUsdPer1M',
+  'outputUsdPer1M',
+  'cacheReadMultiplier',
+  'cacheWriteMultiplier',
+  'minCacheTtlMs',
+  'pricingEstimated',
 ]);
 const PCT_THRESHOLD_KEYS = new Set<keyof PulseUserConfig['smartThresholds']>([
   'contextWarnPct',
@@ -59,6 +72,8 @@ export const DEFAULT_PULSE_USER_CONFIG: PulseUserConfig = {
   hudSortMode: 'active-first',
   timelineScope: 'tree',
   stampOnOrchestratorHandoff: false,
+  preview2027CachePricing: false,
+  pricingOverrides: {},
   smartThresholds: {
     contextWarnPct: 70,
     contextCriticalPct: 85,
@@ -169,6 +184,84 @@ export function validateConfigPatch(patch: unknown): PulseUserConfigPatch {
     out.stampOnOrchestratorHandoff = patch.stampOnOrchestratorHandoff;
   }
 
+  if (
+    Object.hasOwn(patch, 'preview2027CachePricing') &&
+    patch.preview2027CachePricing !== undefined
+  ) {
+    if (typeof patch.preview2027CachePricing !== 'boolean') {
+      throw new ConfigValidationError('Invalid preview2027CachePricing: expected boolean');
+    }
+    out.preview2027CachePricing = patch.preview2027CachePricing;
+  }
+
+  if (Object.hasOwn(patch, 'pricingOverrides') && patch.pricingOverrides !== undefined) {
+    if (!isPlainRecord(patch.pricingOverrides)) {
+      throw new ConfigValidationError('pricingOverrides must be a plain JSON object');
+    }
+    const rawOverrides = patch.pricingOverrides;
+    const validatedOverrides: Record<string, Partial<ModelPricingEntry>> = {};
+    for (const modelKey of Object.getOwnPropertyNames(rawOverrides)) {
+      if (PROTO_POLLUTION_KEYS.has(modelKey)) {
+        continue;
+      }
+      if (!SAFE_MODEL_KEY_RE.test(modelKey)) {
+        throw new ConfigValidationError(`Invalid pricingOverrides model key: ${modelKey}`);
+      }
+      const rawEntry = rawOverrides[modelKey];
+      if (!isPlainRecord(rawEntry)) {
+        throw new ConfigValidationError(
+          `Invalid pricingOverrides.${modelKey}: expected plain object`
+        );
+      }
+      const validatedEntry: Partial<ModelPricingEntry> = {};
+      for (const field of Object.getOwnPropertyNames(rawEntry)) {
+        if (PROTO_POLLUTION_KEYS.has(field)) {
+          continue;
+        }
+        if (!ALLOWED_PRICING_OVERRIDE_KEYS.has(field as keyof ModelPricingEntry)) {
+          throw new ConfigValidationError(
+            `Unknown pricingOverrides.${modelKey} field: ${field}`
+          );
+        }
+        const rawVal = rawEntry[field];
+        if (rawVal === undefined) {
+          continue;
+        }
+        if (field === 'pricingEstimated') {
+          if (typeof rawVal !== 'boolean') {
+            throw new ConfigValidationError(
+              `Invalid pricingOverrides.${modelKey}.pricingEstimated: expected boolean`
+            );
+          }
+          validatedEntry.pricingEstimated = rawVal;
+        } else if (field === 'inputUsdPer1M' || field === 'outputUsdPer1M') {
+          if (typeof rawVal !== 'number' || !Number.isFinite(rawVal) || rawVal < 0) {
+            throw new ConfigValidationError(
+              `Invalid pricingOverrides.${modelKey}.${field}: expected finite non-negative number`
+            );
+          }
+          validatedEntry[field] = rawVal;
+        } else if (field === 'cacheReadMultiplier' || field === 'cacheWriteMultiplier') {
+          validatedEntry[field] = assertBoundedNumber(
+            rawVal,
+            `pricingOverrides.${modelKey}.${field}`,
+            0,
+            10
+          );
+        } else if (field === 'minCacheTtlMs') {
+          validatedEntry.minCacheTtlMs = assertBoundedNumber(
+            rawVal,
+            `pricingOverrides.${modelKey}.minCacheTtlMs`,
+            0,
+            86_400_000
+          );
+        }
+      }
+      validatedOverrides[modelKey] = validatedEntry;
+    }
+    out.pricingOverrides = validatedOverrides;
+  }
+
   if (Object.hasOwn(patch, 'smartThresholds') && patch.smartThresholds !== undefined) {
     if (!isPlainRecord(patch.smartThresholds)) {
       throw new ConfigValidationError('smartThresholds must be an object');
@@ -233,10 +326,38 @@ export function validateConfigPatch(patch: unknown): PulseUserConfigPatch {
   return out;
 }
 
+function clonePricingOverrides(
+  source: Record<string, Partial<ModelPricingEntry>> | undefined
+): Record<string, Partial<ModelPricingEntry>> {
+  const out: Record<string, Partial<ModelPricingEntry>> = {};
+  if (!source) {
+    return out;
+  }
+  for (const key of Object.getOwnPropertyNames(source)) {
+    if (PROTO_POLLUTION_KEYS.has(key)) {
+      continue;
+    }
+    out[key] = { ...source[key] };
+  }
+  return out;
+}
+
 export function mergeConfig(
   base: PulseUserConfig,
   patch: PulseUserConfigPatch
 ): PulseUserConfig {
+  const mergedOverrides = clonePricingOverrides(base.pricingOverrides);
+  if (patch.pricingOverrides) {
+    for (const key of Object.getOwnPropertyNames(patch.pricingOverrides)) {
+      if (PROTO_POLLUTION_KEYS.has(key)) {
+        continue;
+      }
+      mergedOverrides[key] = {
+        ...(mergedOverrides[key] ?? {}),
+        ...patch.pricingOverrides[key],
+      };
+    }
+  }
   return {
     version: 1,
     inlineStampMode: patch.inlineStampMode ?? base.inlineStampMode,
@@ -244,6 +365,9 @@ export function mergeConfig(
     timelineScope: patch.timelineScope ?? base.timelineScope,
     stampOnOrchestratorHandoff:
       patch.stampOnOrchestratorHandoff ?? base.stampOnOrchestratorHandoff,
+    preview2027CachePricing:
+      patch.preview2027CachePricing ?? base.preview2027CachePricing,
+    pricingOverrides: mergedOverrides,
     smartThresholds: {
       ...base.smartThresholds,
       ...(patch.smartThresholds ?? {}),
@@ -262,6 +386,7 @@ export function loadConfig(overrideDir?: string): PulseUserConfig {
   if (!isPlainRecord(raw)) {
     return {
       ...DEFAULT_PULSE_USER_CONFIG,
+      pricingOverrides: clonePricingOverrides(DEFAULT_PULSE_USER_CONFIG.pricingOverrides),
       smartThresholds: { ...DEFAULT_PULSE_USER_CONFIG.smartThresholds },
       pollIntervalsMs: { ...DEFAULT_PULSE_USER_CONFIG.pollIntervalsMs },
     };
@@ -276,6 +401,7 @@ export function loadConfig(overrideDir?: string): PulseUserConfig {
   } catch {
     return {
       ...DEFAULT_PULSE_USER_CONFIG,
+      pricingOverrides: clonePricingOverrides(DEFAULT_PULSE_USER_CONFIG.pricingOverrides),
       smartThresholds: { ...DEFAULT_PULSE_USER_CONFIG.smartThresholds },
       pollIntervalsMs: { ...DEFAULT_PULSE_USER_CONFIG.pollIntervalsMs },
     };

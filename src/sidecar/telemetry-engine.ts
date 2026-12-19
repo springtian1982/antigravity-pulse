@@ -9,15 +9,22 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { detectBillingRegime } from '../core/billing-regime';
 import {
-  computeHudSemanticEtag,
   computeDeterministicEtag,
+  computeHudSemanticEtag,
   isEtagMatch,
   makeUnchangedResponse,
+  stripQuotaVolatileFields,
 } from '../core/etag';
+import { computeTurnFinOpsMetrics } from '../core/finops-calculator';
 import { buildFleetSnapshot } from '../core/fleet-builder';
-import { toIntToken } from '../core/formatters';
-import { buildModelCatalog, type ModelCatalog } from '../core/model-catalog';
+import { parseDurationMs, toIntToken } from '../core/formatters';
+import { buildModelCatalog, type ModelCatalog, reconcileRequestedVsServed } from '../core/model-catalog';
+import {
+  detectOrchestratorSessionTurns,
+  type TurnBoundarySignalInput,
+} from '../core/orchestrator-detector';
 import {
   type CascadeActivitySignal,
   evaluateSmartGovernanceBanner,
@@ -25,10 +32,16 @@ import {
   type QuotaBurnSample,
 } from '../core/quota-calculator';
 import { buildTimelineTurns } from '../core/timeline-builder';
-import { buildBreadcrumb, buildTopologyGraph, type TopologyBuildOutput } from '../core/topology-builder';
+import {
+  buildBreadcrumb,
+  buildTopologyGraph,
+  extractWorkspaceBasename,
+  type TopologyBuildOutput,
+} from '../core/topology-builder';
 import { ReadOnlyLsClient } from '../rpc/ls-client';
 import { loadConfig, updateConfigPartial } from '../state/config-store';
 import {
+  appendFinopsLedgerLine,
   type CascadeQuotaBaseline,
   ensureStateDir,
   getStatePaths,
@@ -36,8 +49,10 @@ import {
   type LiveSnapshotFile,
   type ModelMapFile,
   type QuotaCacheFile,
+  readFinopsLedgerEntries,
   readJsonSafe,
   RING_MAX_BYTES,
+  rotateFinopsLedgerIfNeeded,
   rotateRingIfNeeded,
   type StateDirPaths,
   writeJsonAtomic,
@@ -54,6 +69,7 @@ import type {
 } from '../types/rpc';
 import type {
   CascadeNodeView,
+  FinOpsLedgerEntry,
   FleetSnapshotResponse,
   HookRingEvent,
   HudSnapshotResponse,
@@ -94,6 +110,7 @@ const BURN_SAMPLE_RETENTION_MS = 10 * 60 * 1000;
 const MAX_HOOKS_PER_CASCADE = 32;
 const FS_WATCH_DEBOUNCE_MS = 50;
 const MAX_CONCURRENT_META_RPCS = 6;
+const LEDGER_DEDUP_MAX_KEYS = 2048;
 
 async function runWithConcurrency<T>(
   items: T[],
@@ -118,7 +135,6 @@ async function runWithConcurrency<T>(
 function stripVolatileFleetFields(
   fleet: Omit<FleetSnapshotResponse, 'etag' | 'generatedAt' | 'unchanged'>
 ) {
-  const { fetchedAt: _ignoredFetchedAt, ...stableQuota } = fleet.quota;
   return {
     hostConnected: fleet.hostConnected,
     activeHeadline: fleet.activeHeadline,
@@ -136,7 +152,9 @@ function stripVolatileFleetFields(
       }),
     })),
     topQuotaBurners: fleet.topQuotaBurners,
-    quota: stableQuota,
+    ...(fleet.topCostBurners !== undefined ? { topCostBurners: fleet.topCostBurners } : {}),
+    ...(fleet.finOpsSummary !== undefined ? { finOpsSummary: fleet.finOpsSummary } : {}),
+    quota: stripQuotaVolatileFields(fleet.quota),
   };
 }
 
@@ -201,7 +219,10 @@ export class TelemetryEngine {
   private cachedGenMetaStepCount: Record<string, number> = {};
   private generatorMetadataByCascade: Record<string, GeneratorMetadataEntryRaw[]> = {};
   private stepsByCascade: Record<string, TrajectoryStepRaw[]> = {};
+  private stepOffsetByCascade: Record<string, number> = {};
   private prevTokensByCascade: Record<string, number> = {};
+  private ledgerDedupKeys: string[] = [];
+  private ledgerDedupSet = new Set<string>();
 
   private quotaCache: QuotaCacheFile;
   private lastQuotaAtMs = 0;
@@ -343,6 +364,268 @@ export class TelemetryEngine {
         quota: savedQuota.quota,
         cascadeBaselines: savedQuota.cascadeBaselines ?? {},
       };
+    }
+
+    const ledgerEntries = readFinopsLedgerEntries(this.statePaths.stateDir);
+    const tail = ledgerEntries.slice(-LEDGER_DEDUP_MAX_KEYS);
+    for (const entry of tail) {
+      this.recordLedgerKey(entry.turnKey);
+    }
+  }
+
+  private recordLedgerKey(turnKey: string): void {
+    if (this.ledgerDedupSet.has(turnKey)) {
+      const idx = this.ledgerDedupKeys.indexOf(turnKey);
+      if (idx !== -1) {
+        this.ledgerDedupKeys.splice(idx, 1);
+      }
+      this.ledgerDedupKeys.push(turnKey);
+      return;
+    }
+    this.ledgerDedupSet.add(turnKey);
+    this.ledgerDedupKeys.push(turnKey);
+    while (this.ledgerDedupKeys.length > LEDGER_DEDUP_MAX_KEYS) {
+      const evicted = this.ledgerDedupKeys.shift();
+      if (evicted !== undefined) {
+        this.ledgerDedupSet.delete(evicted);
+      }
+    }
+  }
+
+  private collectApiProviders(): string[] {
+    const providers = new Set<string>();
+    for (const entries of Object.values(this.generatorMetadataByCascade)) {
+      for (const entry of entries) {
+        const provider = entry?.chatModel?.usage?.apiProvider;
+        if (typeof provider === 'string' && provider.trim()) {
+          providers.add(provider.trim());
+        }
+      }
+    }
+    return Array.from(providers);
+  }
+
+  private resolveProjectMetaForCascade(cascadeId: string): {
+    projectKey: string;
+    projectName: string;
+  } {
+    const rootId = this.topology.rootByCascadeId[cascadeId] ?? cascadeId;
+    const workspaces =
+      this.trajectories[rootId]?.workspaces ?? this.trajectories[cascadeId]?.workspaces ?? [];
+    const uris: string[] = [];
+    const repoNames: string[] = [];
+    for (const ws of workspaces) {
+      const uri = ws.workspaceFolderAbsoluteUri?.trim() || ws.gitRootAbsoluteUri?.trim() || '';
+      if (uri && !uris.includes(uri)) {
+        uris.push(uri);
+      }
+      const repoName = ws.repository?.computedName?.trim() || '';
+      if (repoName && !repoNames.includes(repoName)) {
+        repoNames.push(repoName);
+      }
+    }
+    if (uris.length > 0) {
+      const normalized = Array.from(
+        new Set(uris.map((u) => u.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()))
+      ).sort();
+      return {
+        projectKey: normalized.join('|'),
+        projectName: extractWorkspaceBasename(uris[0]) || repoNames[0] || 'Workspace Unavailable',
+      };
+    }
+    if (repoNames.length > 0) {
+      return {
+        projectKey: `repo:${repoNames[0].toLowerCase()}`,
+        projectName: repoNames[0],
+      };
+    }
+    return {
+      projectKey: '__global__',
+      projectName: 'Workspace Unavailable',
+    };
+  }
+
+  private appendUnseenFinopsLedgerEntries(nowMs: number, candidateCascadeIds?: Set<string>): void {
+    const ids = candidateCascadeIds
+      ? Array.from(candidateCascadeIds)
+      : Object.keys(this.generatorMetadataByCascade);
+    let appendedAny = false;
+
+    for (const cid of ids) {
+      const entries = this.generatorMetadataByCascade[cid];
+      if (!Array.isArray(entries) || entries.length === 0) {
+        continue;
+      }
+      const node = this.topology.nodesByCascadeId[cid];
+      const projectMeta = this.resolveProjectMetaForCascade(cid);
+
+      const ordered = entries
+        .map((entry, entryIndex) => ({ entry, entryIndex }))
+        .filter((x) => Boolean(x.entry?.chatModel))
+        .sort((a, b) => {
+          const ac = a.entry.chatModel!;
+          const bc = b.entry.chatModel!;
+          const am =
+            Date.parse(ac.chatStartMetadata?.createdAt ?? ac.createdAt ?? ac.timestamp ?? '') || 0;
+          const bm =
+            Date.parse(bc.chatStartMetadata?.createdAt ?? bc.createdAt ?? bc.timestamp ?? '') || 0;
+          if (am !== bm) return am - bm;
+          const af =
+            Array.isArray(a.entry.stepIndices) && typeof a.entry.stepIndices[0] === 'number'
+              ? Math.trunc(a.entry.stepIndices[0])
+              : Number.MAX_SAFE_INTEGER;
+          const bf =
+            Array.isArray(b.entry.stepIndices) && typeof b.entry.stepIndices[0] === 'number'
+              ? Math.trunc(b.entry.stepIndices[0])
+              : Number.MAX_SAFE_INTEGER;
+          if (af !== bf) return af - bf;
+          return a.entryIndex - b.entryIndex;
+        });
+
+      if (ordered.length === 0) {
+        continue;
+      }
+
+      const parsed = ordered.map(({ entry, entryIndex }) => {
+        const cm = entry.chatModel!;
+        const stepIndices = Array.isArray(entry.stepIndices)
+          ? entry.stepIndices
+              .filter((idx): idx is number => typeof idx === 'number' && Number.isFinite(idx))
+              .map((idx) => Math.trunc(idx))
+          : [];
+        const firstStepKey = stepIndices.length > 0 ? String(stepIndices[0]) : `idx-${entryIndex}`;
+        const turnKey = `${cid}:${firstStepKey}`;
+        const rawTs = cm.chatStartMetadata?.createdAt ?? cm.createdAt ?? cm.timestamp ?? null;
+        const parsedMs = rawTs ? Date.parse(rawTs) : Number.NaN;
+        const tsMs = Number.isFinite(parsedMs) ? parsedMs : null;
+        const tsIso = tsMs !== null ? new Date(tsMs).toISOString() : new Date(nowMs).toISOString();
+
+        const reqRaw =
+          cm.customMetadata?.model_enum?.trim() ||
+          (node?.requestedModel?.raw && node.requestedModel.raw !== 'unknown'
+            ? node.requestedModel.raw
+            : null);
+        const routing = reconcileRequestedVsServed({
+          catalog: this.modelCatalog,
+          requestedModelRaw: reqRaw,
+          requestedSource: node?.requestedModel?.source,
+          latestGenMeta: entry,
+        });
+        const usage = cm.usage;
+        const inputTokens = toIntToken(usage?.inputTokens);
+        const cacheReadTokens = toIntToken(usage?.cacheReadTokens);
+        const outputTokens = toIntToken(usage?.outputTokens);
+        const thinkingOutputTokens = toIntToken(usage?.thinkingOutputTokens);
+        const responseOutputTokens =
+          toIntToken(usage?.responseOutputTokens) ||
+          Math.max(0, outputTokens - thinkingOutputTokens);
+        const thinkingRatioPct =
+          outputTokens > 0 ? Math.min(100, (thinkingOutputTokens / outputTokens) * 100) : 0;
+        const totalMs =
+          parseDurationMs(cm.timeToFirstToken) + parseDurationMs(cm.streamingDuration);
+        return {
+          hasUsage: Boolean(usage),
+          turnKey,
+          tsMs,
+          tsIso,
+          reqRaw,
+          routing,
+          inputTokens,
+          cacheReadTokens,
+          outputTokens,
+          thinkingOutputTokens,
+          responseOutputTokens,
+          thinkingRatioPct,
+          stepIndices,
+          totalMs,
+        };
+      });
+
+      const signals: TurnBoundarySignalInput[] = parsed.map((rec) => ({
+        cascadeId: cid,
+        requestedRaw: rec.reqRaw,
+        requestedDisplayName: rec.routing.requestedModel.displayName,
+        servedDisplayName: rec.routing.servedModel.displayName,
+        responseModel: rec.routing.servedModel.responseModel,
+        tier: rec.routing.servedModel.tier,
+        effortTier: rec.routing.servedModel.effortTier,
+        retryCount: rec.routing.retryCount,
+        routingStatus: rec.routing.routingStatus,
+        stepIndices: rec.stepIndices,
+        totalMs: rec.totalMs,
+        totalTokens: rec.inputTokens + rec.cacheReadTokens + rec.outputTokens,
+      }));
+      const detected = detectOrchestratorSessionTurns(signals);
+
+      let prevTsMs: number | null = null;
+      let prevCacheRead: number | null = null;
+      for (let i = 0; i < parsed.length; i += 1) {
+        const rec = parsed[i];
+        const finOps = computeTurnFinOpsMetrics({
+          responseModel: rec.routing.servedModel.responseModel,
+          modelDisplayName: rec.routing.servedModel.displayName,
+          tier: rec.routing.servedModel.tier,
+          inputTokens: rec.inputTokens,
+          cacheReadTokens: rec.cacheReadTokens,
+          outputTokens: rec.outputTokens,
+          thinkingOutputTokens: rec.thinkingOutputTokens,
+          responseOutputTokens: rec.responseOutputTokens,
+          thinkingRatioPct: rec.thinkingRatioPct,
+          tsMs: rec.tsMs,
+          prevTurnTsMs: prevTsMs,
+          prevTurnCacheReadTokens: prevCacheRead,
+          policyMode: 'auto',
+          preview2027CachePricing: this.config.preview2027CachePricing,
+          pricingOverrides: this.config.pricingOverrides,
+        });
+        prevTsMs = rec.tsMs;
+        prevCacheRead = rec.cacheReadTokens;
+
+        if (!rec.hasUsage || this.ledgerDedupSet.has(rec.turnKey)) {
+          continue;
+        }
+        const ledgerEntry: FinOpsLedgerEntry = {
+          turnKey: rec.turnKey,
+          ts: rec.tsIso,
+          cascadeId: cid,
+          projectKey: projectMeta.projectKey,
+          projectName: projectMeta.projectName,
+          modelKey: finOps.modelKey,
+          orchestratorRole: detected.perTurn[i]?.meta.orchestratorRole ?? 'standalone',
+          inputTokens: rec.inputTokens,
+          cacheReadTokens: rec.cacheReadTokens,
+          outputTokens: rec.outputTokens,
+          thinkingOutputTokens: rec.thinkingOutputTokens,
+          responseOutputTokens: rec.responseOutputTokens,
+          interTurnGapMs: finOps.interTurnGapMs,
+          cacheBustKind: finOps.cacheBustKind,
+          shadowCostUsd: finOps.shadowCostUsd,
+          cacheSavedUsd: finOps.cacheSavedUsd,
+          isStrictApexOverthinking: finOps.isStrictApexOverthinking,
+          estimatedHeliumSavingsUsd: finOps.estimatedHeliumSavingsUsd,
+          cachePolicyApplied: finOps.cachePolicyApplied,
+          pricingEstimated: finOps.pricingEstimated,
+        };
+        try {
+          appendFinopsLedgerLine(ledgerEntry, this.statePaths.stateDir);
+          this.recordLedgerKey(rec.turnKey);
+          appendedAny = true;
+        } catch (err) {
+          this.emitWarning(
+            `FinOps ledger write failed: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+    }
+
+    if (appendedAny) {
+      try {
+        rotateFinopsLedgerIfNeeded(this.statePaths.stateDir);
+      } catch (err) {
+        this.emitWarning(
+          `FinOps ledger rotate failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
     }
   }
 
@@ -572,6 +855,7 @@ export class TelemetryEngine {
     let anyRunningToIdle = false;
     const stepIncrementedCids = new Set<string>();
     const runningToIdleCids = new Set<string>();
+    const updatedMetaCids = new Set<string>();
     let modelConfigRefreshedThisCycle = false;
     let shouldRefreshQuotaNow = this.lastQuotaRaw === null ||
       nowMs - this.lastQuotaAtMs >= this.config.pollIntervalsMs.quota;
@@ -622,6 +906,7 @@ export class TelemetryEngine {
             cidsToFetchSteps.push({ cid, stepCount });
           } else {
             delete this.stepsByCascade[cid];
+            delete this.stepOffsetByCascade[cid];
           }
         }
 
@@ -629,6 +914,7 @@ export class TelemetryEngine {
         for (const cachedCid of Object.keys(this.stepsByCascade)) {
           if (!summaries[cachedCid]) {
             delete this.stepsByCascade[cachedCid];
+            delete this.stepOffsetByCascade[cachedCid];
           }
         }
 
@@ -642,12 +928,14 @@ export class TelemetryEngine {
         });
 
         let spottedUnseenModel = false;
+        const updatedMetaCids = new Set<string>();
         await runWithConcurrency(cidsToFetchMeta, MAX_CONCURRENT_META_RPCS, async (cid) => {
           try {
             const metaResp = await this.lsClient.getCascadeTrajectoryGeneratorMetadata(cid);
             const entries = metaResp.generatorMetadata ?? [];
             this.generatorMetadataByCascade[cid] = entries;
             this.cachedGenMetaStepCount[cid] = summaries[cid]?.stepCount ?? 0;
+            updatedMetaCids.add(cid);
             if (this.hasUnseenModelEnum(entries)) {
               spottedUnseenModel = true;
             }
@@ -673,6 +961,7 @@ export class TelemetryEngine {
             try {
               const stepsResp = await this.lsClient.getCascadeTrajectorySteps(cid, stepCount);
               this.stepsByCascade[cid] = stepsResp.steps ?? [];
+              this.stepOffsetByCascade[cid] = Math.max(0, stepCount - 4);
             } catch (err) {
               this.emitWarning(
                 `TrajectorySteps RPC failed for ${cid}: ${err instanceof Error ? err.message : String(err)}`
@@ -712,13 +1001,18 @@ export class TelemetryEngine {
             }
 
             const nowIso = new Date(nowMs).toISOString();
+            const billingInput = {
+              apiProviders: this.collectApiProviders(),
+              env: process.env,
+            };
             const preliminaryNormalized = normalizeQuotaSummary(
               quotaRaw,
               this.quotaCache,
               Object.keys(summaries),
               nowIso,
               this.burnSamples,
-              activeSignals
+              activeSignals,
+              billingInput
             );
             const g5Fraction = preliminaryNormalized.quota.gemini5h?.remainingFraction;
             if (typeof g5Fraction === 'number' && Number.isFinite(g5Fraction)) {
@@ -733,7 +1027,8 @@ export class TelemetryEngine {
               Object.keys(summaries),
               nowIso,
               this.burnSamples,
-              activeSignals
+              activeSignals,
+              billingInput
             );
             const prevBaselines = this.quotaCache.cascadeBaselines;
             for (const [cid, nextEntry] of Object.entries(finalNormalized.cascadeBaselines)) {
@@ -794,6 +1089,7 @@ export class TelemetryEngine {
       trajectories: this.trajectories,
       generatorMetadataByCascade: this.generatorMetadataByCascade,
       stepsByCascade: this.stepsByCascade,
+      stepOffsetByCascade: this.stepOffsetByCascade,
       recentHookEvents: this.collectRecentHookEvents(),
       modelCatalog: this.modelCatalog,
       quotaBaselines: this.quotaCache.cascadeBaselines,
@@ -808,6 +1104,7 @@ export class TelemetryEngine {
     }
 
     this.activeConversationId = this.resolveActiveConversationId(null, nowMs);
+    this.appendUnseenFinopsLedgerEntries(nowMs, updatedMetaCids);
     this.persistLiveSnapshot(nowMs);
   }
 
@@ -877,20 +1174,45 @@ export class TelemetryEngine {
         treeNetDelta5hPct = Math.round(sum * 1e8) / 1e8;
       }
     }
+    const billingRegime =
+      this.quotaCache.quota.billingRegime ??
+      detectBillingRegime({
+        quotaRaw: this.lastQuotaRaw,
+        quotaBuckets: this.quotaCache.quota.buckets,
+        apiProviders: this.collectApiProviders(),
+        env: process.env,
+      });
     return {
       ...this.quotaCache.quota,
+      billingRegime,
       treeNetDelta5hPct,
     };
   }
 
   private buildCurrentFleetSnapshot(nowMs: number): FleetSnapshotResponse {
+    const quota = this.quotaCache.quota.billingRegime
+      ? this.quotaCache.quota
+      : {
+          ...this.quotaCache.quota,
+          billingRegime: detectBillingRegime({
+            quotaRaw: this.lastQuotaRaw,
+            quotaBuckets: this.quotaCache.quota.buckets,
+            apiProviders: this.collectApiProviders(),
+            env: process.env,
+          }),
+        };
     const fleetCore = buildFleetSnapshot({
       nowMs,
       hostConnected: this.hostConnected,
       trajectories: this.trajectories,
       nodesByCascadeId: this.topology.nodesByCascadeId,
-      quota: this.quotaCache.quota,
+      quota,
       cascadeBaselines: this.quotaCache.cascadeBaselines,
+      generatorMetadataByCascade: this.generatorMetadataByCascade,
+      modelCatalog: this.modelCatalog,
+      preview2027CachePricing: this.config.preview2027CachePricing,
+      pricingOverrides: this.config.pricingOverrides,
+      cachePolicy: this.config.preview2027CachePricing ? '2027-01-12' : 'auto',
     });
     const etag = computeDeterministicEtag(stripVolatileFleetFields(fleetCore));
     return {
@@ -933,6 +1255,7 @@ export class TelemetryEngine {
       trajectories: this.trajectories,
       generatorMetadataByCascade: this.generatorMetadataByCascade,
       stepsByCascade: this.stepsByCascade,
+      stepOffsetByCascade: this.stepOffsetByCascade,
       recentHookEvents: this.collectRecentHookEvents(),
       modelCatalog: this.modelCatalog,
       quotaBaselines: this.quotaCache.cascadeBaselines,
@@ -1019,6 +1342,10 @@ export class TelemetryEngine {
       modelCatalog: this.modelCatalog,
       turnDeltaQuotaByKey: this.turnDeltaQuotaByKey,
       stepsByCascade: this.stepsByCascade,
+      stepOffsetByCascade: this.stepOffsetByCascade,
+      preview2027CachePricing: this.config.preview2027CachePricing,
+      pricingOverrides: this.config.pricingOverrides,
+      cachePolicy: this.config.preview2027CachePricing ? '2027-01-12' : 'auto',
     });
     const semanticPayload: Omit<TimelineSnapshotResponse, 'etag' | 'generatedAt' | 'unchanged'> = {
       rootCascadeId: result.rootCascadeId,

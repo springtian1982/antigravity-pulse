@@ -1,4 +1,5 @@
 import {
+  computeCacheHitPct,
   escapeHtml,
   formatDeltaQuotaPct,
   formatDurationCompact,
@@ -7,6 +8,8 @@ import {
 } from '../core/formatters';
 import { isOverthinkingTurn } from '../core/timeline-builder';
 import type {
+  BillingRegimeId,
+  BillingRegimeView,
   CascadeNodeView,
   EffortTier,
   HudSnapshotResponse,
@@ -42,6 +45,7 @@ export interface HudRenderBindings {
   onSetStampMode(mode: InlineStampMode): void;
   onSetTimelineScope(scope: 'conversation' | 'tree'): void;
   onToggleHandoffStamp(): void;
+  onToggle2027Pricing(): void;
 }
 
 export interface HudViewController {
@@ -79,8 +83,187 @@ const PHASE_PRIORITY: Record<LifecyclePhase, number> = {
 
 const VALID_TIERS = new Set<ModelTier>(['apex', 'workhorse', 'fast', 'orchestrator', 'alert']);
 
+const BILLING_BADGE_LABELS: Record<BillingRegimeId, string> = {
+  consumer_metered: 'Consumer',
+  byok_gemini_api: 'BYOK',
+  workspace_shared_team: 'Teams',
+  workspace_or_gcp_payg: 'PAYG',
+  count_metered_or_trial: 'Trial',
+};
+
+const BILLING_NOTICE_CLAUSES: Record<Exclude<BillingRegimeId, 'consumer_metered'>, readonly string[]> = {
+  byok_gemini_api: [
+    '直接按 API Key 计费',
+    '不扣减计划配额',
+    '无自动回退至计划配额',
+    '第三方 Claude 不可用',
+  ],
+  workspace_shared_team: ['Google Workspace 共享配额池（无滚动重置倒计时）'],
+  workspace_or_gcp_payg: ['PAYG / Vertex 按 Token 实耗计费（估算 Shadow USD，非账单）'],
+  count_metered_or_trial: ['计数型/试用配额 — 按剩余次数独立追踪，不视作配额耗尽'],
+};
+
+function renderBillingNoticeHtml(regime: BillingRegimeView): string {
+  const clauses =
+    regime.regime !== 'consumer_metered' ? BILLING_NOTICE_CLAUSES[regime.regime] : [regime.reason];
+  if (clauses.length === 1) {
+    return `<p class="pulse-billing-status-note">${escapeHtml(clauses[0])}</p>`;
+  }
+  return `<ul class="pulse-billing-clause-list" role="list">${clauses
+    .map((clause) => `<li class="pulse-billing-clause">${escapeHtml(clause)}</li>`)
+    .join('')}</ul>`;
+}
+
 function sanitizeTier(tier: string | undefined): ModelTier {
   return tier && VALID_TIERS.has(tier as ModelTier) ? (tier as ModelTier) : 'workhorse';
+}
+
+function formatUsdPlain(value: number): string {
+  const safe = Number.isFinite(value) ? Math.abs(value) : 0;
+  return `$${safe.toFixed(2)}`;
+}
+
+function formatUsdSigned(value: number): string {
+  if (!Number.isFinite(value) || Math.abs(value) < 0.005) {
+    return '$0.00';
+  }
+  return value < 0 ? `-$${Math.abs(value).toFixed(2)}` : `$${value.toFixed(2)}`;
+}
+
+function renderBillingBadgeHtml(regime: BillingRegimeId): string {
+  const shortLabel = BILLING_BADGE_LABELS[regime] ?? 'Plan';
+  return `<span class="pulse-billing-badge" data-regime="${escapeHtml(regime)}">${escapeHtml(shortLabel)}</span>`;
+}
+
+function shouldShowConsumerCountdowns(snapshot: HudSnapshotResponse): boolean {
+  return snapshot.quota.billingRegime ? snapshot.quota.billingRegime.showConsumerCountdowns : true;
+}
+
+function computeTreeTokensTotal(nodes: CascadeNodeView[]): number {
+  let total = 0;
+  for (const node of nodes) {
+    total +=
+      (Number.isFinite(node.tokens.inputTokens) ? node.tokens.inputTokens : 0) +
+      (Number.isFinite(node.tokens.cacheReadTokens) ? node.tokens.cacheReadTokens : 0) +
+      (Number.isFinite(node.tokens.outputTokens) ? node.tokens.outputTokens : 0);
+  }
+  return total;
+}
+
+function computeHudCacheHitPct(snapshot: HudSnapshotResponse): number {
+  if (snapshot.activeNode && Number.isFinite(snapshot.activeNode.cacheHitPct)) {
+    return snapshot.activeNode.cacheHitPct;
+  }
+  let inputTokens = 0;
+  let cacheReadTokens = 0;
+  for (const node of snapshot.treeNodes) {
+    inputTokens += Number.isFinite(node.tokens.inputTokens) ? node.tokens.inputTokens : 0;
+    cacheReadTokens += Number.isFinite(node.tokens.cacheReadTokens)
+      ? node.tokens.cacheReadTokens
+      : 0;
+  }
+  return computeCacheHitPct(inputTokens, cacheReadTokens);
+}
+
+function findFirstRemainingAmountLabel(snapshot: HudSnapshotResponse): string {
+  for (const bucket of snapshot.quota.buckets) {
+    if (typeof bucket.remainingAmount === 'number' && Number.isFinite(bucket.remainingAmount)) {
+      return `${bucket.remainingAmount} remaining`;
+    }
+  }
+  const regimeLabel = snapshot.quota.billingRegime?.label?.trim();
+  if (regimeLabel && /remaining|unavailable/i.test(regimeLabel)) {
+    return regimeLabel;
+  }
+  return 'Quota info unavailable';
+}
+
+interface HudFinOpsAggregate {
+  hasTurnsWithFinOps: boolean;
+  totalShadowCostUsd: number;
+  totalCacheSavedUsd: number;
+  ttlColdRewriteCount: number;
+  prefixMutationBustCount: number;
+  overthinkingTurnCount: number;
+  estimatedHeliumSavingsUsd: number;
+  hasEstimatedPricing: boolean;
+  is2027Active: boolean;
+  plannerShadowCostUsd: number;
+  executorShadowCostUsd: number;
+  hasSplitFinOps: boolean;
+}
+
+/**
+ * Pure display rollup of backend-computed turnFinOps fields.
+ * Zero token pricing math is performed in browser JS (D-014).
+ */
+function aggregateHudTurnFinOps(
+  snapshot: HudSnapshotResponse,
+  turns: TimelineTurnItem[]
+): HudFinOpsAggregate {
+  let hasTurnsWithFinOps = false;
+  let totalShadowCostUsd = 0;
+  let totalCacheSavedUsd = 0;
+  let ttlColdRewriteCount = 0;
+  let prefixMutationBustCount = 0;
+  let overthinkingTurnCount = 0;
+  let estimatedHeliumSavingsUsd = 0;
+  let hasEstimatedPricing = false;
+  let has2027Turn = false;
+  let plannerShadowCostUsd = 0;
+  let executorShadowCostUsd = 0;
+  let hasSplitFinOps = false;
+
+  for (const turn of turns) {
+    const f = turn.turnFinOps;
+    if (!f) {
+      continue;
+    }
+    hasTurnsWithFinOps = true;
+    const shadow = Number.isFinite(f.shadowCostUsd) ? f.shadowCostUsd : 0;
+    const saved = Number.isFinite(f.cacheSavedUsd) ? f.cacheSavedUsd : 0;
+    totalShadowCostUsd += shadow;
+    totalCacheSavedUsd += saved;
+    if (f.cacheBustKind === 'ttl_cold_rewrite') {
+      ttlColdRewriteCount += 1;
+    } else if (f.cacheBustKind === 'prefix_mutation_bust') {
+      prefixMutationBustCount += 1;
+    }
+    if (f.isStrictApexOverthinking) {
+      overthinkingTurnCount += 1;
+      if (Number.isFinite(f.estimatedHeliumSavingsUsd) && f.estimatedHeliumSavingsUsd > 0) {
+        estimatedHeliumSavingsUsd += f.estimatedHeliumSavingsUsd;
+      }
+    }
+    if (f.pricingEstimated) {
+      hasEstimatedPricing = true;
+    }
+    if (f.cachePolicyApplied === '2027-01-12') {
+      has2027Turn = true;
+    }
+    if (turn.orchestratorRole === 'planner') {
+      plannerShadowCostUsd += shadow;
+      hasSplitFinOps = true;
+    } else if (turn.orchestratorRole === 'executor') {
+      executorShadowCostUsd += shadow;
+      hasSplitFinOps = true;
+    }
+  }
+
+  return {
+    hasTurnsWithFinOps,
+    totalShadowCostUsd,
+    totalCacheSavedUsd,
+    ttlColdRewriteCount,
+    prefixMutationBustCount,
+    overthinkingTurnCount,
+    estimatedHeliumSavingsUsd,
+    hasEstimatedPricing,
+    is2027Active: Boolean(snapshot.config.preview2027CachePricing) || has2027Turn,
+    plannerShadowCostUsd,
+    executorShadowCostUsd,
+    hasSplitFinOps,
+  };
 }
 
 function mapPhaseToDotAttr(
@@ -592,7 +775,8 @@ function renderNodeCardHtml(
   sortMode: 'active-first' | 'topology-tree',
   openPopoverNodeId: string | null,
   nowMs: number,
-  snapshotReceivedAtMs: number
+  snapshotReceivedAtMs: number,
+  showConsumerCountdowns: boolean
 ): string {
   const boundedDepth = sortMode === 'topology-tree' ? Math.min(Math.max(0, node.depth), 3) : 0;
   const isSelectedPopover = openPopoverNodeId === node.cascadeId;
@@ -647,7 +831,7 @@ function renderNodeCardHtml(
         <span>Steps: ${node.stepCount}</span>
         <span>In ${escapeHtml(formatTokensCompact(totalIn))} (Cache ${escapeHtml(formatPct(node.cacheHitPct, 0))})</span>
         <span>Out ${escapeHtml(formatTokensCompact(node.tokens.outputTokens))} (Think ${escapeHtml(formatTokensCompact(node.tokens.thinkingOutputTokens))})</span>
-        <span>ΔQuota ${escapeHtml(formatDeltaQuotaPct(node.deltaQuota5hPct))}</span>
+        ${showConsumerCountdowns ? `<span>ΔQuota ${escapeHtml(formatDeltaQuotaPct(node.deltaQuota5hPct))}</span>` : ''}
       </div>
     </article>
   `;
@@ -659,13 +843,21 @@ function renderOverviewPanelHtml(
   nowMs: number,
   snapshotReceivedAtMs: number
 ): string {
+  const showConsumerCountdowns = shouldShowConsumerCountdowns(snapshot);
+  const billingRegime = snapshot.quota.billingRegime;
+  const overviewBillingNoticeHtml =
+    billingRegime && billingRegime.regime === 'byok_gemini_api'
+      ? `<aside class="pulse-banner pulse-tier-orchestrator pulse-billing-overview-banner" data-tier="orchestrator" data-testid="overview-billing-notice" role="status">${renderBillingBadgeHtml('byok_gemini_api')}${renderBillingNoticeHtml(billingRegime)}</aside>`
+      : '';
+
   const banner = snapshot.smartGovernanceBanner;
   const bannerTier: ModelTier =
     banner.gemini5hRemainingPct !== null && banner.gemini5hRemainingPct < 15
       ? 'alert'
       : 'orchestrator';
-  const bannerHtml = banner.active
-    ? `
+  const bannerHtml =
+    showConsumerCountdowns && banner.active
+      ? `
       <aside class="pulse-banner pulse-tier-${bannerTier}" data-tier="${bannerTier}" role="status" data-testid="smart-governance-banner">
         <strong>⚠ 算力治理解析</strong> ·
         <span>${banner.heavyConcurrentCount} 个高配重节点并发</span> ·
@@ -678,7 +870,7 @@ function renderOverviewPanelHtml(
         ${banner.message ? `<div>${escapeHtml(banner.message)}</div>` : ''}
       </aside>
     `
-    : '';
+      : '';
 
   const sortMode = snapshot.config.hudSortMode;
   const activeOnly = snapshot.treeNodes.filter((n) => n.phase !== 'IDLE');
@@ -691,7 +883,14 @@ function renderOverviewPanelHtml(
     orderedActive.length > 0
       ? `<div class="pulse-matrix" data-sort-mode="${escapeHtml(sortMode)}">${orderedActive
           .map((n) =>
-            renderNodeCardHtml(n, sortMode, uiState.openPopoverNodeId, nowMs, snapshotReceivedAtMs)
+            renderNodeCardHtml(
+              n,
+              sortMode,
+              uiState.openPopoverNodeId,
+              nowMs,
+              snapshotReceivedAtMs,
+              showConsumerCountdowns
+            )
           )
           .join('')}</div>`
       : snapshot.treeNodes.length === 0
@@ -718,7 +917,8 @@ function renderOverviewPanelHtml(
                       sortMode,
                       uiState.openPopoverNodeId,
                       nowMs,
-                      snapshotReceivedAtMs
+                      snapshotReceivedAtMs,
+                      showConsumerCountdowns
                     )
                   )
                   .join('')}</div>`
@@ -738,6 +938,7 @@ function renderOverviewPanelHtml(
     : '';
 
   return `
+    ${overviewBillingNoticeHtml}
     ${bannerHtml}
     ${warningsHtml}
     ${toastHtml}
@@ -782,7 +983,8 @@ function renderTimelineTurnCardHtml(
   turn: TimelineTurnItem,
   maxTurnMs: number,
   effectiveScope: 'conversation' | 'tree',
-  activeConversationId: string | null
+  activeConversationId: string | null,
+  showConsumerCountdowns: boolean
 ): string {
   const turnTier = sanitizeTier(turn.tier);
   const stepLabel = formatStepRangeLabel(turn.stepIndices);
@@ -872,6 +1074,17 @@ function renderTimelineTurnCardHtml(
   const ctxText = turn.contextMaxTokens > 0 ? `${Math.round(turn.contextPct)}%` : '—';
   const deltaText = formatDeltaQuotaPct(turn.deltaQuota5hPct);
 
+  const finOps = turn.turnFinOps;
+  const bustPillHtml =
+    finOps?.cacheBustKind === 'ttl_cold_rewrite'
+      ? ' <span class="pulse-pill pulse-tier-orchestrator" data-tier="orchestrator" data-testid="turn-cache-bust" data-bust="ttl_cold_rewrite">⏱ TTL 冷重写</span>'
+      : finOps?.cacheBustKind === 'prefix_mutation_bust'
+        ? ' <span class="pulse-pill pulse-tier-alert" data-tier="alert" data-testid="turn-cache-bust" data-bust="prefix_mutation_bust">⚠ 前缀失效</span>'
+        : '';
+  const finOpsChipHtml = finOps
+    ? `<span class="pulse-turn-finops" data-slot="finops-turn-summary">Shadow ${escapeHtml(formatUsdPlain(finOps.shadowCostUsd))}${finOps.pricingEstimated ? ' est.' : ''}${bustPillHtml}</span>`
+    : '';
+
   return `
     <li class="pulse-timeline-item">
       <article class="pulse-timeline-card pulse-tier-${turnTier}" data-tier="${turnTier}" data-testid="timeline-turn-card" data-turn-index="${turn.turnIndex}">
@@ -914,7 +1127,8 @@ function renderTimelineTurnCardHtml(
           <span>Think ${escapeHtml(formatTokensCompact(turn.thinkingOutputTokens))} / ${escapeHtml(formatTokensCompact(turn.outputTokens))} (${Math.round(turn.thinkingRatioPct)}%)</span>
           <span>In ${escapeHtml(formatTokensCompact(totalIn))} · Cache ${escapeHtml(formatPct(turn.cacheHitPct, 1))}</span>
           <span>CTX ${escapeHtml(ctxText)}</span>
-          <span>Δ5h ${escapeHtml(deltaText)}</span>
+          ${showConsumerCountdowns ? `<span>Δ5h ${escapeHtml(deltaText)}</span>` : ''}
+          ${finOpsChipHtml}
         </div>
       </article>
     </li>
@@ -925,11 +1139,13 @@ function renderTimelinePanelHtml(
   snapshot: HudSnapshotResponse,
   uiState: HudUiLocalState
 ): string {
+  const showConsumerCountdowns = shouldShowConsumerCountdowns(snapshot);
   const effectiveScope: 'conversation' | 'tree' =
     uiState.timelineScope ?? uiState.timelineSnapshot?.scope ?? snapshot.config.timelineScope ?? 'tree';
   const timelineSnap = uiState.timelineSnapshot;
   // Backend buildTimelineTurns already returns reverse-chronological turns (Turn #N -> Turn #1); do NOT double-reverse.
   const turns = timelineSnap?.turns ?? [];
+  const finOps = aggregateHudTurnFinOps(snapshot, turns);
   const maxTurnMs = Math.max(
     1,
     ...turns.map((t) =>
@@ -949,15 +1165,21 @@ function renderTimelinePanelHtml(
     const totalSplitMs = plannerMs + executorMs;
     const plannerTimePct = totalSplitMs > 0 ? Math.round((plannerMs / totalSplitMs) * 100) : 0;
     const executorTimePct = totalSplitMs > 0 ? 100 - plannerTimePct : 0;
+    const plannerCostSpanHtml = finOps.hasSplitFinOps
+      ? `<span data-slot="split-cost-planner"> · ${escapeHtml(formatUsdPlain(finOps.plannerShadowCostUsd))}</span>`
+      : '';
+    const executorCostSpanHtml = finOps.hasSplitFinOps
+      ? `<span data-slot="split-cost-executor"> · ${escapeHtml(formatUsdPlain(finOps.executorShadowCostUsd))}</span>`
+      : '';
     splitLedgerHtml = `
       <div class="pulse-split-ledger tabular-nums" data-testid="timeline-split-ledger">
         <div class="pulse-split-ledger-row" data-slot="orchestrator-split">
           <span class="pulse-split-item" data-role="planner">
-            <strong>Plan</strong> ${split.plannerTurns}轮 · ${plannerTimePct}%耗时 · ${escapeHtml(formatTokensCompact(split.plannerTokens))} tok
+            <strong>Plan</strong> ${split.plannerTurns}轮 · ${plannerTimePct}%耗时 · ${escapeHtml(formatTokensCompact(split.plannerTokens))} tok${plannerCostSpanHtml}
           </span>
           <span class="pulse-split-sep" aria-hidden="true">|</span>
           <span class="pulse-split-item" data-role="executor">
-            <strong>Exec</strong> ${split.executorTurns}轮 · ${executorTimePct}%耗时 · ${escapeHtml(formatTokensCompact(split.executorTokens))} tok
+            <strong>Exec</strong> ${split.executorTurns}轮 · ${executorTimePct}%耗时 · ${escapeHtml(formatTokensCompact(split.executorTokens))} tok${executorCostSpanHtml}
           </span>
           <span class="pulse-split-meta">⇄ ${split.handoffCount} handoffs · ${split.reviewCount} reviews</span>
         </div>
@@ -976,7 +1198,8 @@ function renderTimelinePanelHtml(
                 t,
                 maxTurnMs,
                 effectiveScope,
-                snapshot.activeConversationId
+                snapshot.activeConversationId,
+                showConsumerCountdowns
               )
             )
             .join('')}</ol>`;
@@ -1049,16 +1272,144 @@ function renderQuotaBucketCardHtml(label: string, bucket: QuotaBucketView | null
   `;
 }
 
+function renderBillingStatusCardHtml(
+  regime: BillingRegimeView,
+  snapshot: HudSnapshotResponse,
+  finOps: HudFinOpsAggregate
+): string {
+  const treeTokens = computeTreeTokensTotal(snapshot.treeNodes);
+  const countBuckets = snapshot.quota.buckets.filter(
+    (b) => typeof b.remainingAmount === 'number' && Number.isFinite(b.remainingAmount)
+  );
+  const countRowsHtml =
+    regime.regime === 'count_metered_or_trial'
+      ? countBuckets.length > 0
+        ? countBuckets
+            .map(
+              (b) =>
+                `<div class="pulse-health-meta tabular-nums"><span>${escapeHtml(b.displayName || b.bucketId)}</span><span>${escapeHtml(`${b.remainingAmount} remaining`)}</span></div>`
+            )
+            .join('')
+        : `<div class="pulse-health-meta tabular-nums"><span>配额状态</span><span>Quota info unavailable</span></div>`
+      : '';
+
+  return `
+    <div class="pulse-quota-card pulse-billing-status-card" data-testid="billing-notice-banner" data-regime="${escapeHtml(regime.regime)}">
+      <div class="pulse-billing-status-head">
+        ${renderBillingBadgeHtml(regime.regime)}
+        <strong>${escapeHtml(regime.label)}</strong>
+      </div>
+      ${renderBillingNoticeHtml(regime)}
+      ${countRowsHtml}
+      <div class="pulse-health-meta tabular-nums">
+        <span>本树 Token 总量</span>
+        <span>${escapeHtml(formatTokensCompact(treeTokens))} tok</span>
+      </div>
+      ${
+        finOps.hasTurnsWithFinOps
+          ? `<div class="pulse-health-meta tabular-nums">
+              <span>Shadow USD 估算</span>
+              <span>${escapeHtml(formatUsdPlain(finOps.totalShadowCostUsd))}${finOps.hasEstimatedPricing ? ' est.' : ''}</span>
+            </div>`
+          : ''
+      }
+    </div>
+  `;
+}
+
+function renderFinOpsFoldHtml(
+  snapshot: HudSnapshotResponse,
+  uiState: HudUiLocalState,
+  finOps: HudFinOpsAggregate
+): string {
+  const isNegativeSaved = finOps.totalCacheSavedUsd <= -0.005;
+  const summaryTitleText = finOps.hasTurnsWithFinOps
+    ? `FinOps 精算 · Shadow ${formatUsdPlain(finOps.totalShadowCostUsd)}`
+    : 'FinOps 精算';
+  const summaryCacheText = finOps.hasTurnsWithFinOps
+    ? isNegativeSaved
+      ? `Cache ${formatUsdSigned(finOps.totalCacheSavedUsd)} (冷写溢价)`
+      : `Cache 省 ${formatUsdPlain(finOps.totalCacheSavedUsd)}`
+    : '暂无已落账调用';
+  const policyBadgeHtml = finOps.is2027Active
+    ? '<span class="pulse-pill pulse-tier-orchestrator" data-tier="orchestrator">2027 1.25x</span>'
+    : '';
+  const bodyStateHtml =
+    uiState.timelineLoading && !uiState.timelineSnapshot
+      ? '<p class="pulse-empty-note">正在读取计费态与精算数据…</p>'
+      : !finOps.hasTurnsWithFinOps
+        ? '<p class="pulse-empty-note">当前窗口暂无已落账调用</p>'
+        : `
+          <div class="pulse-finops-grid">
+            <div class="pulse-finops-cell">
+              <span class="pulse-finops-cell-label">Shadow USD</span>
+              <span class="pulse-finops-cell-value">${escapeHtml(formatUsdPlain(finOps.totalShadowCostUsd))}${finOps.hasEstimatedPricing ? ' est.' : ''}</span>
+            </div>
+            <div class="pulse-finops-cell">
+              <span class="pulse-finops-cell-label">净 Cache 节省</span>
+              <span class="pulse-finops-cell-value${isNegativeSaved ? ' pulse-cost-negative' : ''}">${escapeHtml(formatUsdSigned(finOps.totalCacheSavedUsd))}${isNegativeSaved ? ' (冷写溢价)' : ''}</span>
+            </div>
+            <div class="pulse-finops-cell">
+              <span class="pulse-finops-cell-label">⏱ TTL 冷重写</span>
+              <span class="pulse-finops-cell-value">${finOps.ttlColdRewriteCount} 次</span>
+            </div>
+            <div class="pulse-finops-cell">
+              <span class="pulse-finops-cell-label">⚠ 前缀失效</span>
+              <span class="pulse-finops-cell-value">${finOps.prefixMutationBustCount} 次</span>
+            </div>
+          </div>
+          <div class="pulse-health-meta pulse-finops-overthinking-row tabular-nums">
+            <span>Apex 过度思考 (≥80%)</span>
+            <span>${finOps.overthinkingTurnCount} 次 · Helium 预计省 ${escapeHtml(formatUsdPlain(finOps.estimatedHeliumSavingsUsd))}</span>
+          </div>
+          ${
+            finOps.hasEstimatedPricing
+              ? '<p class="pulse-empty-note pulse-finops-footnote">* Claude / 3P 按公开列表价估算，非实际账单</p>'
+              : ''
+          }
+        `;
+
+  return `
+    <details class="pulse-finops-fold" data-testid="hud-finops-summary">
+      <summary class="pulse-finops-summary-head tabular-nums">
+        <span class="pulse-finops-summary-copy">
+          <span class="pulse-finops-summary-top">
+            <span class="pulse-finops-summary-title">${escapeHtml(summaryTitleText)}</span>
+            ${policyBadgeHtml}
+          </span>
+          <span class="pulse-finops-summary-cache${isNegativeSaved ? ' pulse-cost-negative' : ''}">${escapeHtml(summaryCacheText)}</span>
+        </span>
+      </summary>
+      <div class="pulse-finops-fold-body tabular-nums">
+        ${bodyStateHtml}
+        <div class="pulse-health-meta pulse-finops-toggle-row">
+          <span>预览 2027-01-12 缓存计价 (1.25x)</span>
+          <button
+            type="button"
+            class="pulse-btn-compact"
+            data-action="toggle-2027-pricing"
+            data-testid="toggle-2027-pricing"
+            aria-pressed="${snapshot.config.preview2027CachePricing ? 'true' : 'false'}"
+          ><span class="pulse-btn-label">${snapshot.config.preview2027CachePricing ? '已开启 1.25x' : '未开启'}</span></button>
+        </div>
+      </div>
+    </details>
+  `;
+}
+
 function renderQuotaPanelHtml(snapshot: HudSnapshotResponse, uiState: HudUiLocalState): string {
   const q = snapshot.quota;
+  const billingRegime = q.billingRegime;
+  const showConsumerCountdowns = shouldShowConsumerCountdowns(snapshot);
+  const finOps = aggregateHudTurnFinOps(snapshot, uiState.timelineSnapshot?.turns ?? []);
   const stampMode = snapshot.config.inlineStampMode;
   const burnText =
     q.burnRate5hPctPerMin !== null && Number.isFinite(q.burnRate5hPctPerMin)
       ? `${q.burnRate5hPctPerMin.toFixed(2)}%/min`
       : '—';
 
-  return `
-    <section class="pulse-quota-grid" data-testid="quota-tab-panel">
+  const quotaCardsHtml = showConsumerCountdowns
+    ? `
       ${renderQuotaBucketCardHtml('Gemini 5h', q.gemini5h)}
       ${renderQuotaBucketCardHtml('Gemini Weekly', q.geminiWeekly)}
       ${renderQuotaBucketCardHtml('Claude / 3P 5h', q.thirdParty5h)}
@@ -1073,6 +1424,13 @@ function renderQuotaPanelHtml(snapshot: HudSnapshotResponse, uiState: HudUiLocal
           <span>${escapeHtml(burnText)}</span>
         </div>
       </div>
+    `
+    : renderBillingStatusCardHtml(billingRegime!, snapshot, finOps);
+
+  return `
+    <section class="pulse-quota-grid" data-testid="quota-tab-panel">
+      ${quotaCardsHtml}
+      ${renderFinOpsFoldHtml(snapshot, uiState, finOps)}
       <div class="pulse-quota-card" data-slot="stamp-settings">
         <div class="pulse-health-meta">
           <span>Inline Zero-Token Stamp 模式</span>
@@ -1099,8 +1457,59 @@ function renderQuotaPanelHtml(snapshot: HudSnapshotResponse, uiState: HudUiLocal
   `;
 }
 
-function renderFuelBarHtml(snapshot: HudSnapshotResponse): string {
+function renderFuelBarHtml(snapshot: HudSnapshotResponse, uiState: HudUiLocalState): string {
   const q = snapshot.quota;
+  const billingRegime = q.billingRegime;
+  const stampBtnHtml = `
+      <button
+        type="button"
+        class="pulse-btn-compact tabular-nums"
+        data-action="cycle-stamp"
+        data-testid="fuel-stamp-btn"
+        title="Cycle inline stamp mode (smart / every-turn / off)"
+      >Stamp: ${escapeHtml(snapshot.config.inlineStampMode)}</button>`;
+
+  if (billingRegime && !billingRegime.showConsumerCountdowns) {
+    const finOps = aggregateHudTurnFinOps(snapshot, uiState.timelineSnapshot?.turns ?? []);
+    const treeTokens = computeTreeTokensTotal(snapshot.treeNodes);
+    const cacheHitPct = computeHudCacheHitPct(snapshot);
+    const badgeHtml = renderBillingBadgeHtml(billingRegime.regime);
+    let line1Html = '';
+    let line2Html = '';
+
+    switch (billingRegime.regime) {
+      case 'byok_gemini_api':
+        line1Html = `${badgeHtml}<span>API Key · 本树 ${escapeHtml(formatUsdPlain(finOps.totalShadowCostUsd))}</span>`;
+        line2Html = `<span>Cache ${escapeHtml(formatPct(cacheHitPct, 1))}</span><span>· ⚠ 无计划回退</span>`;
+        break;
+      case 'workspace_shared_team':
+        line1Html = `${badgeHtml}<span>Gemini Teams Quota（共享配额）</span>`;
+        line2Html = `<span>本树 ${escapeHtml(formatUsdPlain(finOps.totalShadowCostUsd))} / ${escapeHtml(formatTokensCompact(treeTokens))} tok</span>`;
+        break;
+      case 'workspace_or_gcp_payg':
+        line1Html = `${badgeHtml}<span>按量计费 · 本树预估 ${escapeHtml(formatUsdPlain(finOps.totalShadowCostUsd))}</span>`;
+        line2Html = `<span>Cache ${escapeHtml(formatPct(cacheHitPct, 1))}${finOps.is2027Active ? ' · 2027 1.25x' : ''}</span>`;
+        break;
+      case 'count_metered_or_trial':
+      default: {
+        const trialLabel = findFirstRemainingAmountLabel(snapshot);
+        line1Html = `${badgeHtml}<span>${escapeHtml(trialLabel)}</span>`;
+        line2Html = `<span>按 Token 追踪 · 本树 ${escapeHtml(formatTokensCompact(treeTokens))} tok</span>`;
+        break;
+      }
+    }
+
+    return `
+      <footer class="pulse-fuel-bar" data-testid="fuel-bar" data-regime="${escapeHtml(billingRegime.regime)}">
+        <div class="pulse-fuel-lines tabular-nums">
+          <div class="pulse-fuel-line">${line1Html}</div>
+          <div class="pulse-fuel-line">${line2Html}</div>
+        </div>
+        ${stampBtnHtml}
+      </footer>
+    `;
+  }
+
   const g5Text = q.gemini5h
     ? `${formatPct(q.gemini5h.remainingPct, 1)} (${q.gemini5h.resetInLabel})`
     : '—';
@@ -1120,13 +1529,7 @@ function renderFuelBarHtml(snapshot: HudSnapshotResponse): string {
           <span>· 本树 ${escapeHtml(formatDeltaQuotaPct(q.treeNetDelta5hPct))}</span>
         </div>
       </div>
-      <button
-        type="button"
-        class="pulse-btn-compact tabular-nums"
-        data-action="cycle-stamp"
-        data-testid="fuel-stamp-btn"
-        title="Cycle inline stamp mode (smart / every-turn / off)"
-      >Stamp: ${escapeHtml(snapshot.config.inlineStampMode)}</button>
+      ${stampBtnHtml}
     </footer>
   `;
 }
@@ -1409,6 +1812,9 @@ export function createHudView(
       case 'toggle-handoff-stamp':
         bindings.onToggleHandoffStamp();
         break;
+      case 'toggle-2027-pricing':
+        bindings.onToggle2027Pricing();
+        break;
       default:
         break;
     }
@@ -1527,7 +1933,7 @@ export function createHudView(
       );
       timelinePanel.innerHTML = renderTimelinePanelHtml(snapshot, uiState);
       quotaPanel.innerHTML = renderQuotaPanelHtml(snapshot, uiState);
-      fuelSlot.innerHTML = renderFuelBarHtml(snapshot);
+      fuelSlot.innerHTML = renderFuelBarHtml(snapshot, uiState);
       if (scrollEl) {
         scrollEl.scrollTop = prevScrollTop;
       }

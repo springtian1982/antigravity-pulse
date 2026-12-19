@@ -42,9 +42,9 @@ __export(main_exports, {
   runDoctorCommand: () => runDoctorCommand
 });
 module.exports = __toCommonJS(main_exports);
-var import_node_fs5 = require("node:fs");
-var import_node_os3 = require("node:os");
-var import_node_path4 = require("node:path");
+var import_node_fs6 = require("node:fs");
+var import_node_os4 = require("node:os");
+var import_node_path5 = require("node:path");
 
 // src/rpc/ls-client.ts
 var READONLY_LS_METHODS = /* @__PURE__ */ new Set([
@@ -211,6 +211,7 @@ var import_node_os = __toESM(require("node:os"), 1);
 var import_node_path = __toESM(require("node:path"), 1);
 var UUID_REGEX = /^[0-9a-f-]{36}$/i;
 var RING_MAX_BYTES = 512 * 1024;
+var FINOPS_LEDGER_MAX_BYTES = 1024 * 1024;
 var atomicTmpSeq = 0;
 function tryChmod(targetPath, mode) {
   if (process.platform === "win32") return;
@@ -242,6 +243,8 @@ function getStatePaths(overrideDir) {
     stateDir,
     eventsRing: import_node_path.default.join(stateDir, "events.ring.jsonl"),
     eventsRingPrev: import_node_path.default.join(stateDir, "events.ring.prev.jsonl"),
+    finopsLedger: import_node_path.default.join(stateDir, "finops-ledger.jsonl"),
+    finopsLedgerPrev: import_node_path.default.join(stateDir, "finops-ledger.prev.jsonl"),
     liveSnapshot: import_node_path.default.join(stateDir, "live-snapshot.json"),
     modelMap: import_node_path.default.join(stateDir, "model-map.json"),
     quotaCache: import_node_path.default.join(stateDir, "quota-cache.json"),
@@ -294,6 +297,38 @@ function readJsonSafe(filePath, fallback) {
     return fallback;
   }
 }
+function parseFinopsLedgerFile(filePath) {
+  if (!(0, import_node_fs.existsSync)(filePath)) {
+    return [];
+  }
+  let raw;
+  try {
+    raw = (0, import_node_fs.readFileSync)(filePath, "utf8");
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.turnKey === "string" && typeof parsed.ts === "string" && typeof parsed.cascadeId === "string" && typeof parsed.shadowCostUsd === "number" && Number.isFinite(parsed.shadowCostUsd)) {
+        out.push(parsed);
+      }
+    } catch {
+    }
+  }
+  return out;
+}
+function readFinopsLedgerEntries(overrideDir) {
+  const paths = getStatePaths(overrideDir);
+  const prevEntries = parseFinopsLedgerFile(paths.finopsLedgerPrev);
+  const currEntries = parseFinopsLedgerFile(paths.finopsLedger);
+  return [...prevEntries, ...currEntries];
+}
 
 // src/state/config-store.ts
 var ConfigValidationError = class extends RangeError {
@@ -312,6 +347,7 @@ var VALID_TIMELINE_SCOPES = /* @__PURE__ */ new Set([
   "tree"
 ]);
 var PROTO_POLLUTION_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+var SAFE_MODEL_KEY_RE = /^[a-z0-9._-]{1,64}$/i;
 var ALLOWED_ROOT_KEYS = /* @__PURE__ */ new Set([
   "version",
   "updatedAt",
@@ -319,8 +355,18 @@ var ALLOWED_ROOT_KEYS = /* @__PURE__ */ new Set([
   "hudSortMode",
   "timelineScope",
   "stampOnOrchestratorHandoff",
+  "preview2027CachePricing",
+  "pricingOverrides",
   "smartThresholds",
   "pollIntervalsMs"
+]);
+var ALLOWED_PRICING_OVERRIDE_KEYS = /* @__PURE__ */ new Set([
+  "inputUsdPer1M",
+  "outputUsdPer1M",
+  "cacheReadMultiplier",
+  "cacheWriteMultiplier",
+  "minCacheTtlMs",
+  "pricingEstimated"
 ]);
 var PCT_THRESHOLD_KEYS = /* @__PURE__ */ new Set([
   "contextWarnPct",
@@ -341,6 +387,8 @@ var DEFAULT_PULSE_USER_CONFIG = {
   hudSortMode: "active-first",
   timelineScope: "tree",
   stampOnOrchestratorHandoff: false,
+  preview2027CachePricing: false,
+  pricingOverrides: {},
   smartThresholds: {
     contextWarnPct: 70,
     contextCriticalPct: 85,
@@ -424,6 +472,79 @@ function validateConfigPatch(patch) {
     }
     out.stampOnOrchestratorHandoff = patch.stampOnOrchestratorHandoff;
   }
+  if (Object.hasOwn(patch, "preview2027CachePricing") && patch.preview2027CachePricing !== void 0) {
+    if (typeof patch.preview2027CachePricing !== "boolean") {
+      throw new ConfigValidationError("Invalid preview2027CachePricing: expected boolean");
+    }
+    out.preview2027CachePricing = patch.preview2027CachePricing;
+  }
+  if (Object.hasOwn(patch, "pricingOverrides") && patch.pricingOverrides !== void 0) {
+    if (!isPlainRecord(patch.pricingOverrides)) {
+      throw new ConfigValidationError("pricingOverrides must be a plain JSON object");
+    }
+    const rawOverrides = patch.pricingOverrides;
+    const validatedOverrides = {};
+    for (const modelKey of Object.getOwnPropertyNames(rawOverrides)) {
+      if (PROTO_POLLUTION_KEYS.has(modelKey)) {
+        continue;
+      }
+      if (!SAFE_MODEL_KEY_RE.test(modelKey)) {
+        throw new ConfigValidationError(`Invalid pricingOverrides model key: ${modelKey}`);
+      }
+      const rawEntry = rawOverrides[modelKey];
+      if (!isPlainRecord(rawEntry)) {
+        throw new ConfigValidationError(
+          `Invalid pricingOverrides.${modelKey}: expected plain object`
+        );
+      }
+      const validatedEntry = {};
+      for (const field of Object.getOwnPropertyNames(rawEntry)) {
+        if (PROTO_POLLUTION_KEYS.has(field)) {
+          continue;
+        }
+        if (!ALLOWED_PRICING_OVERRIDE_KEYS.has(field)) {
+          throw new ConfigValidationError(
+            `Unknown pricingOverrides.${modelKey} field: ${field}`
+          );
+        }
+        const rawVal = rawEntry[field];
+        if (rawVal === void 0) {
+          continue;
+        }
+        if (field === "pricingEstimated") {
+          if (typeof rawVal !== "boolean") {
+            throw new ConfigValidationError(
+              `Invalid pricingOverrides.${modelKey}.pricingEstimated: expected boolean`
+            );
+          }
+          validatedEntry.pricingEstimated = rawVal;
+        } else if (field === "inputUsdPer1M" || field === "outputUsdPer1M") {
+          if (typeof rawVal !== "number" || !Number.isFinite(rawVal) || rawVal < 0) {
+            throw new ConfigValidationError(
+              `Invalid pricingOverrides.${modelKey}.${field}: expected finite non-negative number`
+            );
+          }
+          validatedEntry[field] = rawVal;
+        } else if (field === "cacheReadMultiplier" || field === "cacheWriteMultiplier") {
+          validatedEntry[field] = assertBoundedNumber(
+            rawVal,
+            `pricingOverrides.${modelKey}.${field}`,
+            0,
+            10
+          );
+        } else if (field === "minCacheTtlMs") {
+          validatedEntry.minCacheTtlMs = assertBoundedNumber(
+            rawVal,
+            `pricingOverrides.${modelKey}.minCacheTtlMs`,
+            0,
+            864e5
+          );
+        }
+      }
+      validatedOverrides[modelKey] = validatedEntry;
+    }
+    out.pricingOverrides = validatedOverrides;
+  }
   if (Object.hasOwn(patch, "smartThresholds") && patch.smartThresholds !== void 0) {
     if (!isPlainRecord(patch.smartThresholds)) {
       throw new ConfigValidationError("smartThresholds must be an object");
@@ -482,13 +603,40 @@ function validateConfigPatch(patch) {
   }
   return out;
 }
+function clonePricingOverrides(source) {
+  const out = {};
+  if (!source) {
+    return out;
+  }
+  for (const key of Object.getOwnPropertyNames(source)) {
+    if (PROTO_POLLUTION_KEYS.has(key)) {
+      continue;
+    }
+    out[key] = { ...source[key] };
+  }
+  return out;
+}
 function mergeConfig(base, patch) {
+  const mergedOverrides = clonePricingOverrides(base.pricingOverrides);
+  if (patch.pricingOverrides) {
+    for (const key of Object.getOwnPropertyNames(patch.pricingOverrides)) {
+      if (PROTO_POLLUTION_KEYS.has(key)) {
+        continue;
+      }
+      mergedOverrides[key] = {
+        ...mergedOverrides[key] ?? {},
+        ...patch.pricingOverrides[key]
+      };
+    }
+  }
   return {
     version: 1,
     inlineStampMode: patch.inlineStampMode ?? base.inlineStampMode,
     hudSortMode: patch.hudSortMode ?? base.hudSortMode,
     timelineScope: patch.timelineScope ?? base.timelineScope,
     stampOnOrchestratorHandoff: patch.stampOnOrchestratorHandoff ?? base.stampOnOrchestratorHandoff,
+    preview2027CachePricing: patch.preview2027CachePricing ?? base.preview2027CachePricing,
+    pricingOverrides: mergedOverrides,
     smartThresholds: {
       ...base.smartThresholds,
       ...patch.smartThresholds ?? {}
@@ -506,6 +654,7 @@ function loadConfig(overrideDir) {
   if (!isPlainRecord(raw)) {
     return {
       ...DEFAULT_PULSE_USER_CONFIG,
+      pricingOverrides: clonePricingOverrides(DEFAULT_PULSE_USER_CONFIG.pricingOverrides),
       smartThresholds: { ...DEFAULT_PULSE_USER_CONFIG.smartThresholds },
       pollIntervalsMs: { ...DEFAULT_PULSE_USER_CONFIG.pollIntervalsMs }
     };
@@ -520,6 +669,7 @@ function loadConfig(overrideDir) {
   } catch {
     return {
       ...DEFAULT_PULSE_USER_CONFIG,
+      pricingOverrides: clonePricingOverrides(DEFAULT_PULSE_USER_CONFIG.pricingOverrides),
       smartThresholds: { ...DEFAULT_PULSE_USER_CONFIG.smartThresholds },
       pollIntervalsMs: { ...DEFAULT_PULSE_USER_CONFIG.pollIntervalsMs }
     };
@@ -542,13 +692,6 @@ function updateConfigPartial(patch, overrideDir) {
   writeJsonAtomic(configPath, next);
   return next;
 }
-
-// src/cli/status-formatter.ts
-var import_node_fs4 = require("node:fs");
-
-// src/core/topology-builder.ts
-var import_node_fs2 = require("node:fs");
-var import_node_path2 = __toESM(require("node:path"), 1);
 
 // src/core/formatters.ts
 function toIntToken(v) {
@@ -669,6 +812,330 @@ function formatDeltaQuotaPct(consumedPct) {
   const formatted = consumedPct.toFixed(2);
   return formatted === "0.00" ? "0.00%" : `-${formatted}%`;
 }
+function escapeMarkdown(raw) {
+  const str = raw === null || raw === void 0 ? "" : String(raw);
+  return str.replace(/\r?\n/g, " ").replace(/([\\`*_[\]<>|])/g, "\\$1").trim();
+}
+
+// src/core/finops-calculator.ts
+var CACHE_POLICY_2027_EFFECTIVE_MS = Date.parse("2027-01-12T00:00:00Z");
+var MIN_CACHE_TTL_MS = 3e5;
+var CACHE_BUST_DROP_RATIO = 0.5;
+var CACHE_BUST_MIN_INPUT_TOKENS = 8e3;
+var STRICT_APEX_THINKING_RATIO_PCT = 80;
+var STRICT_APEX_MAX_RESPONSE_TOKENS = 500;
+var LEGACY_CACHE_WRITE_MULTIPLIER = 1;
+var POLICY_2027_CACHE_WRITE_MULTIPLIER = 1.25;
+var PROTO_POLLUTION_KEYS2 = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+var BASELINE_MODEL_PRICING = {
+  "gemini-4-carbon": {
+    modelKey: "gemini-4-carbon",
+    inputUsdPer1M: 4,
+    outputUsdPer1M: 20,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: false
+  },
+  "gemini-4-neon": {
+    modelKey: "gemini-4-neon",
+    inputUsdPer1M: 3,
+    outputUsdPer1M: 15,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: false
+  },
+  "gemini-helium": {
+    modelKey: "gemini-helium",
+    inputUsdPer1M: 1.5,
+    outputUsdPer1M: 7.5,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: false
+  },
+  "gemini-4-hydrogen": {
+    modelKey: "gemini-4-hydrogen",
+    inputUsdPer1M: 1.5,
+    outputUsdPer1M: 7.5,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: false
+  },
+  "gemini-3.5-flash-lite": {
+    modelKey: "gemini-3.5-flash-lite",
+    inputUsdPer1M: 0.25,
+    outputUsdPer1M: 1.5,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: true
+  },
+  "gemini-3.1-flash-lite": {
+    modelKey: "gemini-3.1-flash-lite",
+    inputUsdPer1M: 0.25,
+    outputUsdPer1M: 1.5,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: true
+  },
+  "claude-opus-5-5": {
+    modelKey: "claude-opus-5-5",
+    inputUsdPer1M: 15,
+    outputUsdPer1M: 75,
+    cacheReadMultiplier: 0.1,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: true
+  },
+  "claude-sonnet-5-5": {
+    modelKey: "claude-sonnet-5-5",
+    inputUsdPer1M: 3,
+    outputUsdPer1M: 15,
+    cacheReadMultiplier: 0.1,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: true
+  }
+};
+function roundUsd(value) {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  const rounded = Math.round(value * 1e8) / 1e8;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+function safeNonNegative(value) {
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+function isSafeOverrideKey(key) {
+  return Boolean(key) && !PROTO_POLLUTION_KEYS2.has(key);
+}
+function canonicalizePricingKey(rawModel) {
+  const cleaned = rawModel.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  if (!cleaned) {
+    return { modelKey: "gemini-helium", unknownFallback: true };
+  }
+  if (/\bargon\b/.test(cleaned) || /argon/.test(cleaned)) {
+    return { modelKey: "gemini-4-carbon", unknownFallback: false };
+  }
+  if (/carbon/.test(cleaned)) {
+    return { modelKey: "gemini-4-carbon", unknownFallback: false };
+  }
+  if (/neon/.test(cleaned)) {
+    return { modelKey: "gemini-4-neon", unknownFallback: false };
+  }
+  if (/helium/.test(cleaned)) {
+    return { modelKey: "gemini-helium", unknownFallback: false };
+  }
+  if (/hydrogen/.test(cleaned)) {
+    return { modelKey: "gemini-4-hydrogen", unknownFallback: false };
+  }
+  if (/claude/.test(cleaned) || /opus/.test(cleaned) || /sonnet/.test(cleaned)) {
+    if (/opus/.test(cleaned)) {
+      return { modelKey: "claude-opus-5-5", unknownFallback: false };
+    }
+    if (/sonnet/.test(cleaned)) {
+      return { modelKey: "claude-sonnet-5-5", unknownFallback: false };
+    }
+  }
+  if (/3[.-]1/.test(cleaned) && /flash/.test(cleaned)) {
+    return { modelKey: "gemini-3.1-flash-lite", unknownFallback: false };
+  }
+  if (/3[.-]5/.test(cleaned) && /flash/.test(cleaned)) {
+    return { modelKey: "gemini-3.5-flash-lite", unknownFallback: false };
+  }
+  if (/flash/.test(cleaned)) {
+    return { modelKey: "gemini-3.5-flash-lite", unknownFallback: false };
+  }
+  return { modelKey: "gemini-helium", unknownFallback: true };
+}
+function getSafeOverride(overrides, key) {
+  if (!overrides || !isSafeOverrideKey(key) || !Object.hasOwn(overrides, key)) {
+    return void 0;
+  }
+  const entry = overrides[key];
+  return entry && typeof entry === "object" && !Array.isArray(entry) ? entry : void 0;
+}
+function applyPricingOverride(base, override) {
+  if (!override) {
+    return { ...base };
+  }
+  const out = { ...base };
+  if (typeof override.inputUsdPer1M === "number" && Number.isFinite(override.inputUsdPer1M) && override.inputUsdPer1M >= 0) {
+    out.inputUsdPer1M = override.inputUsdPer1M;
+  }
+  if (typeof override.outputUsdPer1M === "number" && Number.isFinite(override.outputUsdPer1M) && override.outputUsdPer1M >= 0) {
+    out.outputUsdPer1M = override.outputUsdPer1M;
+  }
+  if (typeof override.cacheReadMultiplier === "number" && Number.isFinite(override.cacheReadMultiplier) && override.cacheReadMultiplier >= 0 && override.cacheReadMultiplier <= 10) {
+    out.cacheReadMultiplier = override.cacheReadMultiplier;
+  }
+  if (typeof override.cacheWriteMultiplier === "number" && Number.isFinite(override.cacheWriteMultiplier) && override.cacheWriteMultiplier >= 0 && override.cacheWriteMultiplier <= 10) {
+    out.cacheWriteMultiplier = override.cacheWriteMultiplier;
+  }
+  if (typeof override.minCacheTtlMs === "number" && Number.isFinite(override.minCacheTtlMs) && override.minCacheTtlMs >= 0 && override.minCacheTtlMs <= 864e5) {
+    out.minCacheTtlMs = override.minCacheTtlMs;
+  }
+  if (typeof override.pricingEstimated === "boolean") {
+    out.pricingEstimated = override.pricingEstimated;
+  }
+  return out;
+}
+function hasExplicitWriteMultiplierOverride(rawModel, canonicalKey, overrides) {
+  const candidates = [rawModel.trim(), rawModel.trim().toLowerCase(), canonicalKey];
+  for (const key of candidates) {
+    const ov = getSafeOverride(overrides, key);
+    if (ov && typeof ov.cacheWriteMultiplier === "number" && Number.isFinite(ov.cacheWriteMultiplier) && ov.cacheWriteMultiplier >= 0 && ov.cacheWriteMultiplier <= 10) {
+      return true;
+    }
+  }
+  return false;
+}
+function resolveEffectiveCachePolicy(tsMs, policyMode, preview2027CachePricing) {
+  if (policyMode === "legacy") {
+    return "legacy";
+  }
+  if (policyMode === "2027-01-12") {
+    return "2027-01-12";
+  }
+  if (preview2027CachePricing === true) {
+    return "2027-01-12";
+  }
+  return Number.isFinite(tsMs) && tsMs >= CACHE_POLICY_2027_EFFECTIVE_MS ? "2027-01-12" : "legacy";
+}
+function resolveModelPricing(rawModel, overrides) {
+  const trimmed = rawModel.trim();
+  const lower = trimmed.toLowerCase();
+  const { modelKey, unknownFallback } = canonicalizePricingKey(trimmed);
+  const baseTemplate = BASELINE_MODEL_PRICING[modelKey] ?? BASELINE_MODEL_PRICING["gemini-helium"];
+  const base = {
+    ...baseTemplate,
+    pricingEstimated: unknownFallback ? true : baseTemplate.pricingEstimated
+  };
+  const canonicalOverride = getSafeOverride(overrides, modelKey);
+  const lowerOverride = lower !== modelKey ? getSafeOverride(overrides, lower) : void 0;
+  const exactOverride = trimmed !== modelKey && trimmed !== lower ? getSafeOverride(overrides, trimmed) : void 0;
+  let resolved = applyPricingOverride(base, canonicalOverride);
+  resolved = applyPricingOverride(resolved, lowerOverride);
+  resolved = applyPricingOverride(resolved, exactOverride);
+  return resolved;
+}
+function computeTurnFinOpsMetrics(input) {
+  const lookupName = input.responseModel?.trim() || input.modelDisplayName?.trim() || "";
+  const pricing = resolveModelPricing(lookupName, input.pricingOverrides);
+  const policyMode = input.policyMode ?? "auto";
+  const effectiveTsMs = input.tsMs !== null && Number.isFinite(input.tsMs) ? input.tsMs : Number.NaN;
+  const cachePolicyApplied = resolveEffectiveCachePolicy(
+    effectiveTsMs,
+    policyMode,
+    input.preview2027CachePricing
+  );
+  const inputTokens = safeNonNegative(input.inputTokens);
+  const cacheReadTokens = safeNonNegative(input.cacheReadTokens);
+  const outputTokens = safeNonNegative(input.outputTokens);
+  const responseOutputTokens = safeNonNegative(input.responseOutputTokens);
+  const explicitWriteMult = hasExplicitWriteMultiplierOverride(
+    lookupName,
+    pricing.modelKey,
+    input.pricingOverrides
+  );
+  const effectiveWriteMult = explicitWriteMult ? pricing.cacheWriteMultiplier : cachePolicyApplied === "2027-01-12" ? POLICY_2027_CACHE_WRITE_MULTIPLIER : LEGACY_CACHE_WRITE_MULTIPLIER;
+  const writeCostUsd = inputTokens / 1e6 * pricing.inputUsdPer1M * effectiveWriteMult;
+  const readCostUsd = cacheReadTokens / 1e6 * pricing.inputUsdPer1M * pricing.cacheReadMultiplier;
+  const outputCostUsd = outputTokens / 1e6 * pricing.outputUsdPer1M;
+  const shadowCostUsd = writeCostUsd + readCostUsd + outputCostUsd;
+  const noCacheBaselineUsd = (inputTokens + cacheReadTokens) / 1e6 * pricing.inputUsdPer1M;
+  const cacheSavedUsd = noCacheBaselineUsd - (writeCostUsd + readCostUsd);
+  const interTurnGapMs = input.tsMs !== null && input.prevTurnTsMs !== null && Number.isFinite(input.tsMs) && Number.isFinite(input.prevTurnTsMs) && input.tsMs >= input.prevTurnTsMs ? input.tsMs - input.prevTurnTsMs : null;
+  let cacheBustKind = "none";
+  if (input.prevTurnCacheReadTokens !== null && Number.isFinite(input.prevTurnCacheReadTokens) && input.prevTurnCacheReadTokens > 0 && cacheReadTokens < input.prevTurnCacheReadTokens * CACHE_BUST_DROP_RATIO && inputTokens > CACHE_BUST_MIN_INPUT_TOKENS) {
+    const ttlMs = pricing.minCacheTtlMs || MIN_CACHE_TTL_MS;
+    cacheBustKind = interTurnGapMs !== null && interTurnGapMs > ttlMs ? "ttl_cold_rewrite" : "prefix_mutation_bust";
+  }
+  const isStrictApexOverthinking = input.tier === "apex" && Number.isFinite(input.thinkingRatioPct) && input.thinkingRatioPct >= STRICT_APEX_THINKING_RATIO_PCT && responseOutputTokens <= STRICT_APEX_MAX_RESPONSE_TOKENS && outputTokens > 0;
+  let estimatedHeliumSavingsUsd = 0;
+  if (isStrictApexOverthinking) {
+    const heliumPricing = resolveModelPricing("gemini-helium", input.pricingOverrides);
+    const heliumExplicitWrite = hasExplicitWriteMultiplierOverride(
+      "gemini-helium",
+      heliumPricing.modelKey,
+      input.pricingOverrides
+    );
+    const heliumWriteMult = heliumExplicitWrite ? heliumPricing.cacheWriteMultiplier : cachePolicyApplied === "2027-01-12" ? POLICY_2027_CACHE_WRITE_MULTIPLIER : LEGACY_CACHE_WRITE_MULTIPLIER;
+    const heliumCostUsd = inputTokens / 1e6 * heliumPricing.inputUsdPer1M * heliumWriteMult + cacheReadTokens / 1e6 * heliumPricing.inputUsdPer1M * heliumPricing.cacheReadMultiplier + outputTokens / 1e6 * heliumPricing.outputUsdPer1M;
+    estimatedHeliumSavingsUsd = Math.max(0, shadowCostUsd - heliumCostUsd);
+  }
+  return {
+    modelKey: pricing.modelKey,
+    cachePolicyApplied,
+    writeCostUsd: roundUsd(writeCostUsd),
+    readCostUsd: roundUsd(readCostUsd),
+    outputCostUsd: roundUsd(outputCostUsd),
+    shadowCostUsd: roundUsd(shadowCostUsd),
+    cacheSavedUsd: roundUsd(cacheSavedUsd),
+    interTurnGapMs,
+    cacheBustKind,
+    isStrictApexOverthinking,
+    estimatedHeliumSavingsUsd: roundUsd(estimatedHeliumSavingsUsd),
+    pricingEstimated: Boolean(pricing.pricingEstimated)
+  };
+}
+function aggregateFinOpsSummary(entries, windowLabel, cachePolicy) {
+  let totalInputTokens = 0;
+  let totalCacheReadTokens = 0;
+  let totalShadowCostUsd = 0;
+  let totalCacheSavedUsd = 0;
+  let ttlColdRewriteCount = 0;
+  let prefixMutationBustCount = 0;
+  let overthinkingTurnCount = 0;
+  let estimatedHeliumSavingsUsd = 0;
+  let plannerShadowCostUsd = 0;
+  let executorShadowCostUsd = 0;
+  let hasEstimatedPricing = false;
+  for (const entry of entries) {
+    totalInputTokens += safeNonNegative(entry.inputTokens);
+    totalCacheReadTokens += safeNonNegative(entry.cacheReadTokens);
+    const shadow = Number.isFinite(entry.shadowCostUsd) ? entry.shadowCostUsd : 0;
+    const saved = Number.isFinite(entry.cacheSavedUsd) ? entry.cacheSavedUsd : 0;
+    totalShadowCostUsd += shadow;
+    totalCacheSavedUsd += saved;
+    if (entry.cacheBustKind === "ttl_cold_rewrite") {
+      ttlColdRewriteCount += 1;
+    } else if (entry.cacheBustKind === "prefix_mutation_bust") {
+      prefixMutationBustCount += 1;
+    }
+    if (entry.isStrictApexOverthinking) {
+      overthinkingTurnCount += 1;
+      estimatedHeliumSavingsUsd += safeNonNegative(entry.estimatedHeliumSavingsUsd);
+    }
+    if (entry.orchestratorRole === "planner") {
+      plannerShadowCostUsd += shadow;
+    } else if (entry.orchestratorRole === "executor") {
+      executorShadowCostUsd += shadow;
+    }
+    if (entry.pricingEstimated) {
+      hasEstimatedPricing = true;
+    }
+  }
+  return {
+    windowLabel,
+    cachePolicy,
+    totalShadowCostUsd: roundUsd(totalShadowCostUsd),
+    totalCacheSavedUsd: roundUsd(totalCacheSavedUsd),
+    avgCacheHitPct: computeCacheHitPct(totalInputTokens, totalCacheReadTokens),
+    ttlColdRewriteCount,
+    prefixMutationBustCount,
+    overthinkingTurnCount,
+    estimatedHeliumSavingsUsd: roundUsd(estimatedHeliumSavingsUsd),
+    plannerShadowCostUsd: roundUsd(plannerShadowCostUsd),
+    executorShadowCostUsd: roundUsd(executorShadowCostUsd),
+    hasEstimatedPricing
+  };
+}
 
 // src/core/orchestrator-detector.ts
 var ORCHESTRATOR_MODEL_ENUMS = /* @__PURE__ */ new Set([
@@ -681,6 +1148,24 @@ var ORCHESTRATOR_MODEL_ENUMS = /* @__PURE__ */ new Set([
   "MODEL_PLACEHOLDER_M681"
   // Orchestrator (Argon, legacy)
 ]);
+var PLAN_REVIEW_RE = /\[plan review due\]/i;
+var EFFORT_RANK = {
+  xhigh: 4,
+  high: 3,
+  medium: 2,
+  low: 1,
+  minimal: 0,
+  flash: 0,
+  auto: 0,
+  unknown: 0
+};
+var TIER_RANK = {
+  apex: 3,
+  orchestrator: 2,
+  workhorse: 2,
+  fast: 1,
+  alert: 0
+};
 function isOrchestratorRequestedModel(rawOrLabel) {
   if (!rawOrLabel || typeof rawOrLabel !== "string") {
     return false;
@@ -690,6 +1175,354 @@ function isOrchestratorRequestedModel(rawOrLabel) {
     return false;
   }
   return ORCHESTRATOR_MODEL_ENUMS.has(trimmed) || ORCHESTRATOR_MODEL_ENUMS.has(trimmed.toUpperCase()) || /orchestrator/i.test(trimmed);
+}
+function stepContainsPlanReviewHint(step) {
+  if (typeof step.metadata?.toolCall?.argumentsJson === "string") {
+    if (PLAN_REVIEW_RE.test(step.metadata.toolCall.argumentsJson)) {
+      return true;
+    }
+  }
+  if (typeof step.type === "string" && PLAN_REVIEW_RE.test(step.type)) {
+    return true;
+  }
+  const record = step;
+  for (const field of ["text", "content", "summary", "message", "prompt", "userInput", "plannerResponse"]) {
+    const val = record[field];
+    if (typeof val === "string" && PLAN_REVIEW_RE.test(val)) {
+      return true;
+    }
+  }
+  return false;
+}
+function extractTurnStepSignals(steps, stepIndices) {
+  if (!Array.isArray(steps) || steps.length === 0 || !Array.isArray(stepIndices) || stepIndices.length === 0) {
+    return { toolNames: [], hasPlanReviewHint: false };
+  }
+  const seenTools = /* @__PURE__ */ new Set();
+  const toolNames = [];
+  let hasPlanReviewHint = false;
+  for (const rawIdx of stepIndices) {
+    if (typeof rawIdx !== "number" || !Number.isFinite(rawIdx)) {
+      continue;
+    }
+    const idx = Math.trunc(rawIdx);
+    if (idx < 0 || idx >= steps.length) {
+      continue;
+    }
+    const step = steps[idx];
+    if (!step || typeof step !== "object") {
+      continue;
+    }
+    const toolName = step.metadata?.toolCall?.name;
+    if (typeof toolName === "string") {
+      const normalized = toolName.trim().toLowerCase();
+      if (normalized && !seenTools.has(normalized)) {
+        seenTools.add(normalized);
+        toolNames.push(normalized);
+      }
+    }
+    if (!hasPlanReviewHint && stepContainsPlanReviewHint(step)) {
+      hasPlanReviewHint = true;
+    }
+  }
+  return { toolNames, hasPlanReviewHint };
+}
+function getModelFamilyWeight(turn) {
+  const normalized = `${turn.servedDisplayName} ${turn.responseModel}`.toLowerCase().replace(/[\s._-]+/g, " ");
+  if (/\bcarbon\b/.test(normalized)) return 4;
+  if (/\bneon\b/.test(normalized)) return 3;
+  if (/\bopus\b/.test(normalized)) return 3;
+  if (/\bargon\b/.test(normalized)) return 3;
+  if (/\bhydrogen\b/.test(normalized)) return 2;
+  if (/\bhelium\b/.test(normalized)) return 2;
+  if (/\bsonnet\b/.test(normalized)) return 2;
+  if (/\bhaiku\b/.test(normalized)) return 1;
+  if (/\bflash\b/.test(normalized)) return 1;
+  return 0;
+}
+function getTurnModelKey(turn) {
+  const label = turn.servedDisplayName?.trim() || "";
+  const resp = turn.responseModel?.trim() || "";
+  return (label || resp || "unknown").toLowerCase();
+}
+function getTurnModelDisplay(turn) {
+  const label = turn.servedDisplayName?.trim() || "";
+  const resp = turn.responseModel?.trim() || "";
+  return label || resp || null;
+}
+function normalizeToolNames(names) {
+  if (!Array.isArray(names) || names.length === 0) {
+    return [];
+  }
+  const out = [];
+  for (const name of names) {
+    if (typeof name === "string") {
+      const normalized = name.trim().toLowerCase();
+      if (normalized) {
+        out.push(normalized);
+      }
+    }
+  }
+  return out;
+}
+function compareRankDesc(a, b) {
+  if (a.modelWeight !== b.modelWeight) {
+    return b.modelWeight - a.modelWeight;
+  }
+  if (a.effortWeight !== b.effortWeight) {
+    return b.effortWeight - a.effortWeight;
+  }
+  if (a.tierWeight !== b.tierWeight) {
+    return b.tierWeight - a.tierWeight;
+  }
+  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+}
+function safeNonNegative2(value) {
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+function makeEmptySplitSummary() {
+  return {
+    isOrchestratorSession: false,
+    activeRole: "standalone",
+    plannerModel: null,
+    executorModel: null,
+    plannerTurns: 0,
+    executorTurns: 0,
+    plannerMs: 0,
+    executorMs: 0,
+    plannerTokens: 0,
+    executorTokens: 0,
+    handoffCount: 0,
+    reviewCount: 0
+  };
+}
+function detectSingleCascadeGroup(turns) {
+  let isOrchestratorSession = false;
+  const modelRanks = /* @__PURE__ */ new Map();
+  for (let i = 0; i < turns.length; i += 1) {
+    const turn = turns[i];
+    const prevSteps = normalizeToolNames(turn.prevTurnStepNames);
+    const currSteps = normalizeToolNames(turn.currTurnStepNames);
+    const hasHint = typeof turn.currTurnTextHint === "string" && PLAN_REVIEW_RE.test(turn.currTurnTextHint);
+    if (isOrchestratorRequestedModel(turn.requestedRaw) || isOrchestratorRequestedModel(turn.requestedDisplayName) || prevSteps.includes("exit_plan_mode") || prevSteps.includes("enter_plan_mode") || currSteps.includes("exit_plan_mode") || currSteps.includes("enter_plan_mode") || hasHint) {
+      isOrchestratorSession = true;
+    }
+    const key = getTurnModelKey(turn);
+    const label = getTurnModelDisplay(turn) ?? key;
+    const modelWeight = getModelFamilyWeight(turn);
+    const effortWeight = EFFORT_RANK[turn.effortTier] ?? 0;
+    const tierWeight = TIER_RANK[turn.tier] ?? 0;
+    const existing = modelRanks.get(key);
+    if (existing) {
+      existing.count += 1;
+      existing.lastIndex = i;
+      if (modelWeight > existing.modelWeight) existing.modelWeight = modelWeight;
+      if (effortWeight > existing.effortWeight) existing.effortWeight = effortWeight;
+      if (tierWeight > existing.tierWeight) existing.tierWeight = tierWeight;
+    } else {
+      modelRanks.set(key, {
+        key,
+        label,
+        modelWeight,
+        effortWeight,
+        tierWeight,
+        count: 1,
+        lastIndex: i
+      });
+    }
+  }
+  const rankedModels = Array.from(modelRanks.values()).sort(compareRankDesc);
+  const hasDualModelPair = isOrchestratorSession && rankedModels.length >= 2;
+  const highestModelKey = hasDualModelPair ? rankedModels[0].key : null;
+  const assignedRoles = new Array(turns.length);
+  const assignedTransitions = new Array(turns.length);
+  let prevRole = null;
+  let prevModelKey = null;
+  for (let i = 0; i < turns.length; i += 1) {
+    const turn = turns[i];
+    const prevTurn = i > 0 ? turns[i - 1] : null;
+    const prevSteps = normalizeToolNames(turn.prevTurnStepNames ?? prevTurn?.currTurnStepNames);
+    const currSteps = normalizeToolNames(turn.currTurnStepNames);
+    const hasEnterPlan = currSteps.includes("enter_plan_mode");
+    const hasPlanReviewHint = typeof turn.currTurnTextHint === "string" && PLAN_REVIEW_RE.test(turn.currTurnTextHint);
+    const hasExitPlanPrev = prevSteps.includes("exit_plan_mode");
+    const hasExitPlanCurr = currSteps.includes("exit_plan_mode");
+    const isDowngradeOrRetry = turn.retryCount > 0 || turn.routingStatus === "retrying" || turn.routingStatus === "mismatch_or_fallback";
+    const currModelKey = getTurnModelKey(turn);
+    const modelSwitched = prevModelKey !== null && currModelKey !== prevModelKey;
+    let role;
+    let transitionKind;
+    if (hasEnterPlan || hasPlanReviewHint) {
+      role = "planner";
+      transitionKind = isDowngradeOrRetry ? "fallback_downgrade" : "orchestrator_review";
+    } else if (hasExitPlanPrev) {
+      role = "executor";
+      transitionKind = isDowngradeOrRetry ? "fallback_downgrade" : "orchestrator_handoff";
+    } else if (isOrchestratorSession) {
+      if (hasDualModelPair) {
+        role = currModelKey === highestModelKey ? "planner" : "executor";
+      } else if (hasExitPlanCurr) {
+        role = "planner";
+      } else {
+        role = "standalone";
+      }
+      if (isDowngradeOrRetry) {
+        transitionKind = "fallback_downgrade";
+      } else if (prevRole === "planner" && role === "executor") {
+        transitionKind = "orchestrator_handoff";
+      } else if (prevRole === "executor" && role === "planner") {
+        transitionKind = "orchestrator_review";
+      } else if (role === "standalone" && modelSwitched) {
+        transitionKind = "manual_or_auto_switch";
+      } else {
+        transitionKind = "none";
+      }
+    } else {
+      role = "standalone";
+      if (isDowngradeOrRetry) {
+        transitionKind = "fallback_downgrade";
+      } else if (modelSwitched) {
+        transitionKind = "manual_or_auto_switch";
+      } else {
+        transitionKind = "none";
+      }
+    }
+    assignedRoles[i] = role;
+    assignedTransitions[i] = transitionKind;
+    prevRole = role;
+    prevModelKey = currModelKey;
+  }
+  let plannerModelLabel = null;
+  let executorModelLabel = null;
+  if (isOrchestratorSession) {
+    if (hasDualModelPair) {
+      plannerModelLabel = rankedModels[0].label;
+      const executorCandidates = rankedModels.slice(1).sort((a, b) => {
+        if (a.count !== b.count) return b.count - a.count;
+        if (a.lastIndex !== b.lastIndex) return b.lastIndex - a.lastIndex;
+        return compareRankDesc(a, b);
+      });
+      executorModelLabel = executorCandidates[0]?.label ?? null;
+    }
+    if (!plannerModelLabel) {
+      for (let i = turns.length - 1; i >= 0; i -= 1) {
+        if (assignedRoles[i] === "planner") {
+          plannerModelLabel = getTurnModelDisplay(turns[i]);
+          if (plannerModelLabel) break;
+        }
+      }
+    }
+    if (!executorModelLabel) {
+      for (let i = turns.length - 1; i >= 0; i -= 1) {
+        if (assignedRoles[i] === "executor") {
+          executorModelLabel = getTurnModelDisplay(turns[i]);
+          if (executorModelLabel) break;
+        }
+      }
+    }
+  }
+  const out = new Array(turns.length);
+  for (let i = 0; i < turns.length; i += 1) {
+    out[i] = {
+      isOrchestratorSession,
+      meta: {
+        orchestratorRole: assignedRoles[i],
+        transitionKind: assignedTransitions[i],
+        plannerModelLabel,
+        executorModelLabel
+      }
+    };
+  }
+  return out;
+}
+function detectOrchestratorSessionTurns(chronologicalTurns) {
+  if (!Array.isArray(chronologicalTurns) || chronologicalTurns.length === 0) {
+    return {
+      perTurn: [],
+      splitSummary: makeEmptySplitSummary()
+    };
+  }
+  const indicesByCascade = /* @__PURE__ */ new Map();
+  for (let i = 0; i < chronologicalTurns.length; i += 1) {
+    const cid = chronologicalTurns[i].cascadeId;
+    const list = indicesByCascade.get(cid);
+    if (list) {
+      list.push(i);
+    } else {
+      indicesByCascade.set(cid, [i]);
+    }
+  }
+  const perTurn = new Array(chronologicalTurns.length);
+  for (const indices of indicesByCascade.values()) {
+    const groupTurns = indices.map((idx) => chronologicalTurns[idx]);
+    const groupResults = detectSingleCascadeGroup(groupTurns);
+    for (let j = 0; j < indices.length; j += 1) {
+      perTurn[indices[j]] = groupResults[j];
+    }
+  }
+  let isOrchestratorSession = false;
+  let plannerModel = null;
+  let executorModel = null;
+  let plannerTurns = 0;
+  let executorTurns = 0;
+  let plannerMs = 0;
+  let executorMs = 0;
+  let plannerTokens = 0;
+  let executorTokens = 0;
+  let handoffCount = 0;
+  let reviewCount = 0;
+  for (let i = 0; i < chronologicalTurns.length; i += 1) {
+    const turn = chronologicalTurns[i];
+    const attr = perTurn[i];
+    if (attr.isOrchestratorSession) {
+      isOrchestratorSession = true;
+    }
+    if (!plannerModel && attr.meta.plannerModelLabel) {
+      plannerModel = attr.meta.plannerModelLabel;
+    }
+    if (!executorModel && attr.meta.executorModelLabel) {
+      executorModel = attr.meta.executorModelLabel;
+    }
+    if (attr.meta.orchestratorRole === "planner") {
+      plannerTurns += 1;
+      plannerMs += safeNonNegative2(turn.totalMs);
+      plannerTokens += safeNonNegative2(turn.totalTokens);
+    } else if (attr.meta.orchestratorRole === "executor") {
+      executorTurns += 1;
+      executorMs += safeNonNegative2(turn.totalMs);
+      executorTokens += safeNonNegative2(turn.totalTokens);
+    }
+    if (attr.meta.transitionKind === "orchestrator_handoff") {
+      handoffCount += 1;
+    } else if (attr.meta.transitionKind === "orchestrator_review") {
+      reviewCount += 1;
+    }
+  }
+  const lastMeta = perTurn[perTurn.length - 1].meta;
+  const activeRole = lastMeta.orchestratorRole;
+  if (lastMeta.plannerModelLabel) {
+    plannerModel = lastMeta.plannerModelLabel;
+  }
+  if (lastMeta.executorModelLabel) {
+    executorModel = lastMeta.executorModelLabel;
+  }
+  return {
+    perTurn,
+    splitSummary: {
+      isOrchestratorSession,
+      activeRole,
+      plannerModel: isOrchestratorSession ? plannerModel : null,
+      executorModel: isOrchestratorSession ? executorModel : null,
+      plannerTurns,
+      executorTurns,
+      plannerMs,
+      executorMs,
+      plannerTokens,
+      executorTokens,
+      handoffCount,
+      reviewCount
+    }
+  };
 }
 
 // src/core/model-catalog.ts
@@ -1300,6 +2133,10 @@ function reconcileRequestedVsServed(params) {
     retryCount
   };
 }
+
+// src/core/topology-builder.ts
+var import_node_fs2 = require("node:fs");
+var import_node_path2 = __toESM(require("node:path"), 1);
 
 // src/core/state-machine.ts
 var ERROR_REASON_RE = /RESOURCE_EXHAUSTED|429|QUOTA|ERROR|FAILED/i;
@@ -2120,6 +2957,59 @@ function buildTopologyGraph(input) {
       if (aSpawn !== bSpawn) return aSpawn - bSpawn;
       return a < b ? -1 : a > b ? 1 : 0;
     });
+    let orchestratorMeta;
+    const genEntriesWithChat = genMetas.map((entry, entryIndex) => ({ entry, entryIndex })).filter((item) => Boolean(item.entry?.chatModel));
+    if (genEntriesWithChat.length > 0) {
+      const rawOffset = input.stepOffsetByCascade?.[cid];
+      const stepOffset = typeof rawOffset === "number" && Number.isFinite(rawOffset) && rawOffset > 0 ? Math.trunc(rawOffset) : 0;
+      const orderedGenEntries = [...genEntriesWithChat].sort((a, b) => {
+        const aChat = a.entry.chatModel;
+        const bChat = b.entry.chatModel;
+        const aMs = Date.parse(aChat.chatStartMetadata?.createdAt ?? aChat.createdAt ?? aChat.timestamp ?? "") || 0;
+        const bMs = Date.parse(bChat.chatStartMetadata?.createdAt ?? bChat.createdAt ?? bChat.timestamp ?? "") || 0;
+        if (aMs !== bMs) return aMs - bMs;
+        const aFirst = Array.isArray(a.entry.stepIndices) && typeof a.entry.stepIndices[0] === "number" ? Math.trunc(a.entry.stepIndices[0]) : Number.MAX_SAFE_INTEGER;
+        const bFirst = Array.isArray(b.entry.stepIndices) && typeof b.entry.stepIndices[0] === "number" ? Math.trunc(b.entry.stepIndices[0]) : Number.MAX_SAFE_INTEGER;
+        if (aFirst !== bFirst) return aFirst - bFirst;
+        return a.entryIndex - b.entryIndex;
+      });
+      const turnSignals = orderedGenEntries.map(({ entry }) => {
+        const cm = entry.chatModel;
+        const stepIndices = Array.isArray(entry.stepIndices) ? entry.stepIndices.filter((idx) => typeof idx === "number" && Number.isFinite(idx)).map((idx) => Math.trunc(idx)) : [];
+        const localIndices = stepOffset > 0 ? stepIndices.map((idx) => idx - stepOffset) : stepIndices;
+        const stepSig = extractTurnStepSignals(tailSteps, localIndices);
+        const turnReqRaw = cm.customMetadata?.model_enum?.trim() || (rec.requestedModelRaw && rec.requestedModelRaw !== "unknown" ? rec.requestedModelRaw : null);
+        const turnRouting = reconcileRequestedVsServed({
+          catalog: input.modelCatalog,
+          requestedModelRaw: turnReqRaw,
+          requestedSource,
+          latestGenMeta: entry
+        });
+        const usage = cm.usage;
+        const totalTokens = toIntToken(usage?.inputTokens) + toIntToken(usage?.cacheReadTokens) + toIntToken(usage?.outputTokens);
+        const totalMs = parseDurationMs(cm.timeToFirstToken) + parseDurationMs(cm.streamingDuration);
+        return {
+          cascadeId: cid,
+          requestedRaw: turnReqRaw,
+          requestedDisplayName: turnRouting.requestedModel.displayName,
+          servedDisplayName: turnRouting.servedModel.displayName,
+          responseModel: turnRouting.servedModel.responseModel,
+          tier: turnRouting.servedModel.tier,
+          effortTier: turnRouting.servedModel.effortTier,
+          retryCount: turnRouting.retryCount,
+          routingStatus: turnRouting.routingStatus,
+          stepIndices,
+          totalMs,
+          totalTokens,
+          currTurnStepNames: stepSig.toolNames,
+          currTurnTextHint: stepSig.hasPlanReviewHint ? "[plan review due]" : null
+        };
+      });
+      const detected = detectOrchestratorSessionTurns(turnSignals);
+      if (detected.splitSummary.isOrchestratorSession && detected.perTurn.length > 0) {
+        orchestratorMeta = detected.perTurn[detected.perTurn.length - 1].meta;
+      }
+    }
     const node = {
       cascadeId: cid,
       rootCascadeId: rootByCascadeId[cid] ?? cid,
@@ -2156,6 +3046,7 @@ function buildTopologyGraph(input) {
       lastModifiedTime,
       spawnStepIndex: rec.spawnStepIndex,
       ...rec.swarmState ? { swarmState: rec.swarmState } : {},
+      ...orchestratorMeta ? { orchestratorMeta } : {},
       childrenIds: sortedChildren
     };
     nodesByCascadeId[cid] = node;
@@ -2209,7 +3100,8 @@ var EFFORT_SHORT_MAP = {
   high: "(H)",
   medium: "(M)",
   med: "(M)",
-  low: "(L)"
+  low: "(L)",
+  minimal: "(Min)"
 };
 function compareStringAsc(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -2243,12 +3135,15 @@ function compactModelLabel(servedModel) {
     label = pendingStripped;
   }
   let effortSuffix = "";
-  const effortMatch = /\s*\((xhigh|high|medium|med|low)\)\s*$/i.exec(label);
+  const effortMatch = /\s*\((xhigh|high|medium|med|low|minimal)\)\s*$/i.exec(label);
   if (effortMatch?.[1]) {
     effortSuffix = EFFORT_SHORT_MAP[effortMatch[1].toLowerCase()] ?? "";
     label = label.slice(0, effortMatch.index).trim();
   }
-  label = label.replace(/^(?:Gemini|Claude)\s+(?:\d+(?:\.\d+)*\s+)?/i, "").replace(/^OpenAI\s+/i, "").replace(/^(Opus|Sonnet|Haiku|Carbon|Argon|Hydrogen|Flash(?:\s+Lite)?)\s+\d+(?:\.\d+)*$/i, "$1").trim();
+  label = label.replace(/^(?:Gemini|Claude)\s+(?:\d+(?:\.\d+)*\s+)?/i, "").replace(/^OpenAI\s+/i, "").replace(
+    /^(Opus|Sonnet|Haiku|Carbon|Neon|Helium|Argon|Hydrogen|Flash(?:\s+Lite)?)\s+\d+(?:\.\d+)*$/i,
+    "$1"
+  ).trim();
   if (!label) {
     label = "Unknown";
   }
@@ -2364,12 +3259,126 @@ function selectDominantNode(treeNodes, rootCascadeId) {
   }
   return best;
 }
+function computeCascadeFinOpsEntries(cascadeId, node, entries, modelCatalog, policyMode, preview2027CachePricing, pricingOverrides) {
+  const ordered = entries.map((entry, entryIndex) => ({ entry, entryIndex })).filter((x) => Boolean(x.entry?.chatModel)).sort((a, b) => {
+    const ac = a.entry.chatModel;
+    const bc = b.entry.chatModel;
+    const am = Date.parse(ac.chatStartMetadata?.createdAt ?? ac.createdAt ?? ac.timestamp ?? "") || 0;
+    const bm = Date.parse(bc.chatStartMetadata?.createdAt ?? bc.createdAt ?? bc.timestamp ?? "") || 0;
+    if (am !== bm) return am - bm;
+    const af = Array.isArray(a.entry.stepIndices) && typeof a.entry.stepIndices[0] === "number" ? Math.trunc(a.entry.stepIndices[0]) : Number.MAX_SAFE_INTEGER;
+    const bf = Array.isArray(b.entry.stepIndices) && typeof b.entry.stepIndices[0] === "number" ? Math.trunc(b.entry.stepIndices[0]) : Number.MAX_SAFE_INTEGER;
+    if (af !== bf) return af - bf;
+    return a.entryIndex - b.entryIndex;
+  });
+  if (ordered.length === 0) {
+    return { items: [], shadowCostUsd: 0, cacheSavedUsd: 0 };
+  }
+  const parsedRecords = ordered.map(({ entry }) => {
+    const cm = entry.chatModel;
+    const reqRaw = cm.customMetadata?.model_enum?.trim() || (node?.requestedModel?.raw && node.requestedModel.raw !== "unknown" ? node.requestedModel.raw : null);
+    const routing = reconcileRequestedVsServed({
+      catalog: modelCatalog,
+      requestedModelRaw: reqRaw,
+      requestedSource: node?.requestedModel?.source,
+      latestGenMeta: entry
+    });
+    const usage = cm.usage;
+    const inputTokens = toIntToken(usage?.inputTokens);
+    const cacheReadTokens = toIntToken(usage?.cacheReadTokens);
+    const outputTokens = toIntToken(usage?.outputTokens);
+    const thinkingOutputTokens = toIntToken(usage?.thinkingOutputTokens);
+    const responseOutputTokens = toIntToken(usage?.responseOutputTokens) || Math.max(0, outputTokens - thinkingOutputTokens);
+    const thinkingRatioPct = outputTokens > 0 ? Math.min(100, thinkingOutputTokens / outputTokens * 100) : 0;
+    const rawTs = cm.chatStartMetadata?.createdAt ?? cm.createdAt ?? cm.timestamp ?? null;
+    const parsedMs = rawTs ? Date.parse(rawTs) : Number.NaN;
+    const tsMs = Number.isFinite(parsedMs) ? parsedMs : null;
+    const stepIndices = Array.isArray(entry.stepIndices) ? entry.stepIndices.filter((idx) => typeof idx === "number" && Number.isFinite(idx)).map((idx) => Math.trunc(idx)) : [];
+    const totalMs = parseDurationMs(cm.timeToFirstToken) + parseDurationMs(cm.streamingDuration);
+    return {
+      reqRaw,
+      routing,
+      inputTokens,
+      cacheReadTokens,
+      outputTokens,
+      thinkingOutputTokens,
+      responseOutputTokens,
+      thinkingRatioPct,
+      tsMs,
+      stepIndices,
+      totalMs
+    };
+  });
+  const signals = parsedRecords.map((rec) => ({
+    cascadeId,
+    requestedRaw: rec.reqRaw,
+    requestedDisplayName: rec.routing.requestedModel.displayName,
+    servedDisplayName: rec.routing.servedModel.displayName,
+    responseModel: rec.routing.servedModel.responseModel,
+    tier: rec.routing.servedModel.tier,
+    effortTier: rec.routing.servedModel.effortTier,
+    retryCount: rec.routing.retryCount,
+    routingStatus: rec.routing.routingStatus,
+    stepIndices: rec.stepIndices,
+    totalMs: rec.totalMs,
+    totalTokens: rec.inputTokens + rec.cacheReadTokens + rec.outputTokens
+  }));
+  const detected = detectOrchestratorSessionTurns(signals);
+  const items = [];
+  let prevTsMs = null;
+  let prevCacheRead = null;
+  let shadowCostUsd = 0;
+  let cacheSavedUsd = 0;
+  for (let i = 0; i < parsedRecords.length; i += 1) {
+    const rec = parsedRecords[i];
+    const metrics = computeTurnFinOpsMetrics({
+      responseModel: rec.routing.servedModel.responseModel,
+      modelDisplayName: rec.routing.servedModel.displayName,
+      tier: rec.routing.servedModel.tier,
+      inputTokens: rec.inputTokens,
+      cacheReadTokens: rec.cacheReadTokens,
+      outputTokens: rec.outputTokens,
+      thinkingOutputTokens: rec.thinkingOutputTokens,
+      responseOutputTokens: rec.responseOutputTokens,
+      thinkingRatioPct: rec.thinkingRatioPct,
+      tsMs: rec.tsMs,
+      prevTurnTsMs: prevTsMs,
+      prevTurnCacheReadTokens: prevCacheRead,
+      policyMode,
+      preview2027CachePricing,
+      pricingOverrides
+    });
+    prevTsMs = rec.tsMs;
+    prevCacheRead = rec.cacheReadTokens;
+    shadowCostUsd += metrics.shadowCostUsd;
+    cacheSavedUsd += metrics.cacheSavedUsd;
+    items.push({
+      inputTokens: rec.inputTokens,
+      cacheReadTokens: rec.cacheReadTokens,
+      cacheBustKind: metrics.cacheBustKind,
+      shadowCostUsd: metrics.shadowCostUsd,
+      cacheSavedUsd: metrics.cacheSavedUsd,
+      isStrictApexOverthinking: metrics.isStrictApexOverthinking,
+      estimatedHeliumSavingsUsd: metrics.estimatedHeliumSavingsUsd,
+      orchestratorRole: detected.perTurn[i]?.meta.orchestratorRole ?? "standalone",
+      pricingEstimated: metrics.pricingEstimated
+    });
+  }
+  return {
+    items,
+    shadowCostUsd: round8(shadowCostUsd),
+    cacheSavedUsd: round8(cacheSavedUsd)
+  };
+}
 function buildFleetSnapshot(input) {
   const nowMs = input.nowMs ?? Date.now();
   const generatedAt = new Date(nowMs).toISOString();
   const recentIdleWindowMs = input.recentIdleWindowMs ?? ROLLING_5H_WINDOW_MS;
   const maxIdleTreesPerProject = input.maxIdleTreesPerProject ?? 5;
   const allNodes = Object.values(input.nodesByCascadeId);
+  const hasFinOpsSource = input.generatorMetadataByCascade !== void 0;
+  const effectivePolicyMode = input.cachePolicy ?? (input.preview2027CachePricing ? "2027-01-12" : "auto");
+  const effectiveCatalog = input.modelCatalog ?? buildModelCatalog(null);
   if (allNodes.length === 0) {
     return {
       generatedAt,
@@ -2382,6 +3391,10 @@ function buildFleetSnapshot(input) {
       },
       projects: [],
       topQuotaBurners: [],
+      ...hasFinOpsSource ? {
+        topCostBurners: [],
+        finOpsSummary: aggregateFinOpsSummary([], "5h Window", effectivePolicyMode)
+      } : {},
       quota: input.quota
     };
   }
@@ -2493,6 +3506,31 @@ function buildFleetSnapshot(input) {
       rawTreeNodes,
       input.trajectories
     );
+    let treeShadowCostUsd = 0;
+    let treeCacheSavedUsd = 0;
+    const treeFinOpsEntries = [];
+    if (hasFinOpsSource && input.generatorMetadataByCascade) {
+      for (const node of rawTreeNodes) {
+        const genEntries = input.generatorMetadataByCascade[node.cascadeId];
+        if (!Array.isArray(genEntries) || genEntries.length === 0) {
+          continue;
+        }
+        const computed = computeCascadeFinOpsEntries(
+          node.cascadeId,
+          node,
+          genEntries,
+          effectiveCatalog,
+          effectivePolicyMode,
+          input.preview2027CachePricing,
+          input.pricingOverrides
+        );
+        treeShadowCostUsd += computed.shadowCostUsd;
+        treeCacheSavedUsd += computed.cacheSavedUsd;
+        treeFinOpsEntries.push(...computed.items);
+      }
+      treeShadowCostUsd = round8(treeShadowCostUsd);
+      treeCacheSavedUsd = round8(treeCacheSavedUsd);
+    }
     treeRecords.push({
       summary: {
         rootCascadeId,
@@ -2503,7 +3541,11 @@ function buildFleetSnapshot(input) {
         elapsedMs,
         modelMix,
         nodes: sortedNodes,
-        treeDeltaQuota5hPct
+        treeDeltaQuota5hPct,
+        ...hasFinOpsSource ? {
+          shadowCostUsd: treeShadowCostUsd,
+          cacheSavedUsd: treeCacheSavedUsd
+        } : {}
       },
       projectIdentity,
       maxLastModifiedMs,
@@ -2511,7 +3553,10 @@ function buildFleetSnapshot(input) {
       positiveConsumed5hPct: positiveConsumedPct,
       totalTokens,
       dominantModel: compactModelLabel(dominantNode.servedModel),
-      dominantTier: dominantNode.servedModel.tier
+      dominantTier: dominantNode.servedModel.tier,
+      shadowCostUsd: treeShadowCostUsd,
+      cacheSavedUsd: treeCacheSavedUsd,
+      finOpsEntries: treeFinOpsEntries
     });
   }
   const idleCutoffMs = nowMs - recentIdleWindowMs;
@@ -2579,13 +3624,23 @@ function buildFleetSnapshot(input) {
       (sum, t) => sum + t.summary.activeNodeCount,
       0
     );
+    const projectShadowCostUsd = round8(
+      combinedTrees.reduce((sum, t) => sum + t.shadowCostUsd, 0)
+    );
+    const projectCacheSavedUsd = round8(
+      combinedTrees.reduce((sum, t) => sum + t.cacheSavedUsd, 0)
+    );
     projectsWithMeta.push({
       group: {
         projectKey: bucket.projectKey,
         projectName: bucket.projectName,
         workspaceUris: Array.from(bucket.workspaceUris),
         runningCount,
-        trees: combinedTrees.map((t) => t.summary)
+        trees: combinedTrees.map((t) => t.summary),
+        ...hasFinOpsSource ? {
+          shadowCostUsd: projectShadowCostUsd,
+          cacheSavedUsd: projectCacheSavedUsd
+        } : {}
       },
       maxLastModifiedMs: bucket.maxLastModifiedMs
     });
@@ -2639,8 +3694,51 @@ function buildFleetSnapshot(input) {
     delta5hPct: rec.positiveConsumed5hPct,
     totalTokens: rec.totalTokens,
     lastActiveAt: rec.maxLastModifiedIso,
-    isRunning: rec.summary.activeNodeCount > 0
+    isRunning: rec.summary.activeNodeCount > 0,
+    ...hasFinOpsSource ? {
+      shadowCostUsd: rec.shadowCostUsd,
+      cacheSavedUsd: rec.cacheSavedUsd
+    } : {}
   }));
+  let topCostBurners;
+  let finOpsSummary;
+  if (hasFinOpsSource) {
+    const windowEntries = [];
+    for (const rec of treeRecords) {
+      const in5hWindow = rec.summary.activeNodeCount > 0 || rec.maxLastModifiedMs >= rollingCutoffMs;
+      if (in5hWindow) {
+        windowEntries.push(...rec.finOpsEntries);
+      }
+    }
+    finOpsSummary = aggregateFinOpsSummary(windowEntries, "5h Window", effectivePolicyMode);
+    const costCandidates = [...burnerCandidates].sort((a, b) => {
+      if (b.shadowCostUsd !== a.shadowCostUsd) {
+        return b.shadowCostUsd - a.shadowCostUsd;
+      }
+      if (b.totalTokens !== a.totalTokens) {
+        return b.totalTokens - a.totalTokens;
+      }
+      if (b.maxLastModifiedMs !== a.maxLastModifiedMs) {
+        return b.maxLastModifiedMs - a.maxLastModifiedMs;
+      }
+      return compareStringAsc(a.summary.rootCascadeId, b.summary.rootCascadeId);
+    });
+    topCostBurners = costCandidates.slice(0, 5).map((rec, idx) => ({
+      rank: idx + 1,
+      rootCascadeId: rec.summary.rootCascadeId,
+      title: rec.summary.rootTitle,
+      projectName: rec.projectIdentity.projectName,
+      dominantModel: rec.dominantModel,
+      dominantTier: rec.dominantTier,
+      consumed5hPct: rec.positiveConsumed5hPct,
+      delta5hPct: rec.positiveConsumed5hPct,
+      totalTokens: rec.totalTokens,
+      lastActiveAt: rec.maxLastModifiedIso,
+      isRunning: rec.summary.activeNodeCount > 0,
+      shadowCostUsd: rec.shadowCostUsd,
+      cacheSavedUsd: rec.cacheSavedUsd
+    }));
+  }
   return {
     generatedAt,
     hostConnected: input.hostConnected,
@@ -2652,14 +3750,216 @@ function buildFleetSnapshot(input) {
     },
     projects: projectsWithMeta.map((p) => p.group),
     topQuotaBurners,
+    ...topCostBurners !== void 0 ? { topCostBurners } : {},
+    ...finOpsSummary !== void 0 ? { finOpsSummary } : {},
     quota: input.quota
   };
 }
 
 // src/cli/snapshot-reader.ts
+var import_node_fs4 = require("node:fs");
+var import_node_os3 = __toESM(require("node:os"), 1);
+var import_node_path4 = __toESM(require("node:path"), 1);
+
+// src/core/billing-regime.ts
 var import_node_fs3 = require("node:fs");
 var import_node_os2 = __toESM(require("node:os"), 1);
 var import_node_path3 = __toESM(require("node:path"), 1);
+var BYOK_PROVIDER_RE = /gemini[-_ ]?(?:api|direct|byok)/i;
+var PAYG_LABEL_RE = /\b(?:payg|pay[-_ ]?as[-_ ]?you[-_ ]?go|vertex|workspace\s+ai\s+credits)\b/i;
+var TEAM_LABEL_RE = /\b(?:teams?|business|enterprise|shared[-_ ]?quota)\b/i;
+var ROLLING_WINDOW_RE = /(?:5h|week(?:ly)?)/i;
+var UNDECREMENTED_THRESHOLD = 0.999999;
+function getByokSecretsPath(homeDir) {
+  const baseHome = homeDir?.trim() || import_node_os2.default.homedir();
+  return import_node_path3.default.join(baseHome, ".config", "antigravity", "byok-secrets.json");
+}
+function isTruthyEnvFlag(raw) {
+  if (typeof raw !== "string") {
+    return false;
+  }
+  const normalized = raw.trim().toLowerCase();
+  return normalized.length > 0 && normalized !== "0" && normalized !== "false";
+}
+function parseRemainingAmount(raw) {
+  if (raw === null || raw === void 0) {
+    return null;
+  }
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 ? raw : null;
+  }
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const parsed = Number(raw.trim());
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  }
+  return null;
+}
+function probeByokSecretsMetadata(input) {
+  const secretsPath = getByokSecretsPath(input.homeDir);
+  try {
+    if (input.fileExists && input.fileStat) {
+      if (!input.fileExists(secretsPath)) {
+        return { exists: false, sizeBytes: null };
+      }
+      const st2 = input.fileStat(secretsPath);
+      return st2 !== null ? { exists: true, sizeBytes: st2.size } : { exists: false, sizeBytes: null };
+    }
+    if (input.fileExists) {
+      return { exists: input.fileExists(secretsPath), sizeBytes: null };
+    }
+    if (input.fileStat) {
+      const st2 = input.fileStat(secretsPath);
+      return st2 !== null ? { exists: true, sizeBytes: st2.size } : { exists: false, sizeBytes: null };
+    }
+    if (!(0, import_node_fs3.existsSync)(secretsPath)) {
+      return { exists: false, sizeBytes: null };
+    }
+    const st = (0, import_node_fs3.statSync)(secretsPath);
+    if (!st.isFile()) {
+      return { exists: false, sizeBytes: null };
+    }
+    return { exists: true, sizeBytes: st.size };
+  } catch {
+    return { exists: false, sizeBytes: null };
+  }
+}
+function collectBucketSignals(quotaRaw, quotaBuckets) {
+  const bucketSignals = [];
+  const labelTexts = [];
+  const groups = quotaRaw?.response?.groups ?? quotaRaw?.groups ?? [];
+  const hasRawBuckets = groups.some((g) => Array.isArray(g.buckets) && g.buckets.length > 0);
+  for (const group of groups) {
+    const groupText = `${group.groupId ?? ""} ${group.displayName ?? ""}`.trim();
+    if (groupText) {
+      labelTexts.push(groupText);
+    }
+    for (const rawBucket of group.buckets ?? []) {
+      const b = rawBucket;
+      const bucketText = `${b.bucketId ?? ""} ${b.displayName ?? ""}`.trim();
+      const combined = `${groupText} ${bucketText}`.trim();
+      if (bucketText) {
+        labelTexts.push(bucketText);
+      }
+      const hasNumericFraction = typeof b.remainingFraction === "number" && Number.isFinite(b.remainingFraction);
+      const hasRemainingAmount = b.remainingAmount !== void 0;
+      bucketSignals.push({
+        labelText: combined,
+        windowText: `${b.window ?? ""} ${b.bucketId ?? ""} ${b.displayName ?? ""}`,
+        hasNumericFraction,
+        remainingFraction: hasNumericFraction ? Math.min(1, Math.max(0, b.remainingFraction)) : null,
+        hasRemainingAmount,
+        remainingAmount: parseRemainingAmount(b.remainingAmount),
+        isTeamOrPayg: PAYG_LABEL_RE.test(combined) || TEAM_LABEL_RE.test(combined)
+      });
+    }
+  }
+  if (!hasRawBuckets && Array.isArray(quotaBuckets)) {
+    for (const b of quotaBuckets) {
+      const combined = `${b.groupId ?? ""} ${b.bucketId ?? ""} ${b.displayName ?? ""}`.trim();
+      if (combined) {
+        labelTexts.push(combined);
+      }
+      const hasRemainingAmount = b.remainingAmount !== void 0;
+      const hasNumericFraction = !hasRemainingAmount && typeof b.remainingFraction === "number" && Number.isFinite(b.remainingFraction);
+      bucketSignals.push({
+        labelText: combined,
+        windowText: `${b.window ?? ""} ${b.bucketId ?? ""} ${b.displayName ?? ""}`,
+        hasNumericFraction,
+        remainingFraction: hasNumericFraction ? Math.min(1, Math.max(0, b.remainingFraction)) : null,
+        hasRemainingAmount,
+        remainingAmount: parseRemainingAmount(b.remainingAmount),
+        isTeamOrPayg: PAYG_LABEL_RE.test(combined) || TEAM_LABEL_RE.test(combined)
+      });
+    }
+  }
+  return { bucketSignals, labelTexts };
+}
+function detectBillingRegime(input) {
+  const env = input.env ?? process.env;
+  const { bucketSignals, labelTexts } = collectBucketSignals(input.quotaRaw, input.quotaBuckets);
+  const consumerRollingBuckets = bucketSignals.filter(
+    (b) => b.hasNumericFraction && !b.isTeamOrPayg && ROLLING_WINDOW_RE.test(b.windowText)
+  );
+  const hasConsumerRolling = consumerRollingBuckets.length > 0;
+  const allConsumerUndecremented = !hasConsumerRolling || consumerRollingBuckets.every(
+    (b) => b.remainingFraction !== null && b.remainingFraction >= UNDECREMENTED_THRESHOLD
+  );
+  const hasGeminiApiKeyEnv = Boolean(env.GEMINI_API_KEY?.trim());
+  const hasByokProvider = (input.apiProviders ?? []).some(
+    (p) => typeof p === "string" && BYOK_PROVIDER_RE.test(p)
+  );
+  const secretsMeta = probeByokSecretsMetadata(input);
+  if ((hasGeminiApiKeyEnv || hasByokProvider || secretsMeta.exists) && allConsumerUndecremented) {
+    const signals = [];
+    if (hasGeminiApiKeyEnv) signals.push("GEMINI_API_KEY env present");
+    if (hasByokProvider) signals.push("BYOK/Direct API provider detected");
+    if (secretsMeta.exists) {
+      signals.push(
+        secretsMeta.sizeBytes !== null ? `byok-secrets.json present (${secretsMeta.sizeBytes}B metadata only)` : "byok-secrets.json present (metadata only)"
+      );
+    }
+    return {
+      regime: "byok_gemini_api",
+      label: "BYOK Gemini API Key",
+      showConsumerCountdowns: false,
+      showCreditsUpsell: false,
+      thirdPartyAvailable: false,
+      noQuotaFallbackWarning: true,
+      reason: signals.join("; ")
+    };
+  }
+  const hasAdcAuth = isTruthyEnvFlag(env.AGY_ADC_AUTH);
+  const hasPaygLabel = labelTexts.some((text) => PAYG_LABEL_RE.test(text));
+  if ((hasAdcAuth || hasPaygLabel) && !hasConsumerRolling) {
+    const reasons = [];
+    if (hasAdcAuth) reasons.push("AGY_ADC_AUTH enabled");
+    if (hasPaygLabel) reasons.push("PAYG/Vertex quota group label matched");
+    return {
+      regime: "workspace_or_gcp_payg",
+      label: "PAYG \u6309\u91CF\u8BA1\u8D39",
+      showConsumerCountdowns: false,
+      showCreditsUpsell: false,
+      thirdPartyAvailable: true,
+      noQuotaFallbackWarning: false,
+      reason: reasons.join("; ")
+    };
+  }
+  const hasTeamLabel = labelTexts.some((text) => TEAM_LABEL_RE.test(text));
+  if (hasTeamLabel && !hasConsumerRolling) {
+    return {
+      regime: "workspace_shared_team",
+      label: "Gemini Teams Quota\uFF08\u5171\u4EAB\u914D\u989D\uFF09",
+      showConsumerCountdowns: false,
+      showCreditsUpsell: false,
+      thirdPartyAvailable: true,
+      noQuotaFallbackWarning: false,
+      reason: "Workspace shared team quota group detected"
+    };
+  }
+  const countBuckets = bucketSignals.filter((b) => b.hasRemainingAmount && !b.hasNumericFraction);
+  if (countBuckets.length > 0 || bucketSignals.length === 0) {
+    const firstAmount = countBuckets.find((b) => b.remainingAmount !== null)?.remainingAmount ?? null;
+    const label = firstAmount !== null ? `${firstAmount} remaining` : "Quota info unavailable";
+    return {
+      regime: "count_metered_or_trial",
+      label,
+      showConsumerCountdowns: false,
+      showCreditsUpsell: false,
+      thirdPartyAvailable: true,
+      noQuotaFallbackWarning: false,
+      reason: countBuckets.length > 0 ? "Count-metered remainingAmount bucket without fraction" : "No quota buckets reported"
+    };
+  }
+  return {
+    regime: "consumer_metered",
+    label: "Consumer Plan (5h / Weekly)",
+    showConsumerCountdowns: true,
+    showCreditsUpsell: false,
+    thirdPartyAvailable: true,
+    noQuotaFallbackWarning: false,
+    reason: "Consumer rolling quota buckets with remainingFraction"
+  };
+}
 
 // src/core/quota-calculator.ts
 var FIVE_MIN_MS = 5 * 60 * 1e3;
@@ -2815,9 +4115,19 @@ function updateCascadeQuotaBaselines(input) {
 function toBucketView(rawBucket, groupId, nowMs) {
   const bucketId = (rawBucket.bucketId ?? "").trim();
   const displayName = (rawBucket.displayName ?? bucketId) || "Quota";
-  const rawFraction = typeof rawBucket.remainingFraction === "number" && Number.isFinite(rawBucket.remainingFraction) ? rawBucket.remainingFraction : 0;
+  const hasNumericFraction = typeof rawBucket.remainingFraction === "number" && Number.isFinite(rawBucket.remainingFraction);
+  const rawFraction = hasNumericFraction ? rawBucket.remainingFraction : 0;
   const remainingFraction = Math.min(1, Math.max(0, rawFraction));
   const remainingPct = remainingFraction * 100;
+  let remainingAmount;
+  let hasAmountWithoutFraction = false;
+  if (rawBucket.remainingAmount !== void 0) {
+    const parsedAmount = typeof rawBucket.remainingAmount === "number" ? rawBucket.remainingAmount : typeof rawBucket.remainingAmount === "string" && rawBucket.remainingAmount.trim() !== "" ? Number(rawBucket.remainingAmount.trim()) : Number.NaN;
+    remainingAmount = Number.isFinite(parsedAmount) && parsedAmount >= 0 ? parsedAmount : null;
+    if (!hasNumericFraction) {
+      hasAmountWithoutFraction = true;
+    }
+  }
   const resetTime = rawBucket.resetTime ?? null;
   const { resetInSeconds, resetInLabel } = formatResetCountdown(resetTime, nowMs);
   const inferredWindow = rawBucket.window?.trim() || (/week/i.test(`${bucketId} ${displayName}`) ? "weekly" : "5h");
@@ -2827,14 +4137,15 @@ function toBucketView(rawBucket, groupId, nowMs) {
     displayName,
     window: inferredWindow,
     remainingFraction,
+    ...remainingAmount !== void 0 ? { remainingAmount } : {},
     remainingPct,
     resetTime,
     resetInSeconds,
     resetInLabel,
-    isLowAlert: remainingPct < 15
+    isLowAlert: hasAmountWithoutFraction ? false : remainingPct < 15
   };
 }
-function normalizeQuotaSummary(raw, prevCache, activeTreeNodeIds = [], fetchedAt = (/* @__PURE__ */ new Date()).toISOString(), burnSamples = [], activeCascades) {
+function normalizeQuotaSummary(raw, prevCache, activeTreeNodeIds = [], fetchedAt = (/* @__PURE__ */ new Date()).toISOString(), burnSamples = [], activeCascades, billingInput) {
   const parsedMs = Date.parse(fetchedAt);
   const nowMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
   const groups = raw?.response?.groups ?? raw?.groups ?? [];
@@ -2880,6 +4191,11 @@ function normalizeQuotaSummary(raw, prevCache, activeTreeNodeIds = [], fetchedAt
     }
   }
   const burnRate5hPctPerMin = computeBurnRate5hPctPerMin(burnSamples, nowMs);
+  const billingRegime = detectBillingRegime({
+    quotaRaw: raw,
+    quotaBuckets: buckets,
+    ...billingInput ?? {}
+  });
   return {
     quota: {
       fetchedAt,
@@ -2889,7 +4205,8 @@ function normalizeQuotaSummary(raw, prevCache, activeTreeNodeIds = [], fetchedAt
       thirdParty5h,
       thirdPartyWeekly,
       treeNetDelta5hPct,
-      burnRate5hPctPerMin
+      burnRate5hPctPerMin,
+      billingRegime
     },
     cascadeBaselines
   };
@@ -2911,7 +4228,7 @@ function evaluateSmartGovernanceBanner(treeNodes, gemini5hRemainingPct, burnRate
       message: null
     };
   }
-  const burnSuffix = burnRatePctPerMin !== null && Number.isFinite(burnRatePctPerMin) && burnRatePctPerMin > 0 ? `\u9884\u8BA1\u6BCF\u5206\u949F\u6D88\u8017 ~${burnRatePctPerMin.toFixed(1)}% 5h \u914D\u989D` : "\u5EFA\u8BAE\u5C06\u63A2\u7D22\u7C7B\u5B50\u4EE3\u7406\u5207\u6362\u4E3A Argon / Flash";
+  const burnSuffix = burnRatePctPerMin !== null && Number.isFinite(burnRatePctPerMin) && burnRatePctPerMin > 0 ? `\u9884\u8BA1\u6BCF\u5206\u949F\u6D88\u8017 ~${burnRatePctPerMin.toFixed(1)}% 5h \u914D\u989D` : "\u5EFA\u8BAE\u5C06\u63A2\u7D22\u7C7B\u5B50\u4EE3\u7406\u5207\u6362\u4E3A Helium / Flash";
   return {
     active: true,
     heavyConcurrentCount,
@@ -3207,7 +4524,7 @@ async function loadCliTelemetry(options = {}) {
   const lsCsrf = (options.lsEnv?.csrfToken ?? process.env.ANTIGRAVITY_CSRF_TOKEN ?? "").trim();
   const envCidRaw = (options.lsEnv?.conversationId ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? "").trim();
   const validEnvCid = isValidUuid(envCidRaw) ? envCidRaw : null;
-  const antigravityDataDir = options.lsEnv?.antigravityDataDir?.trim() || process.env.ANTIGRAVITY_DATA_DIR?.trim() || import_node_path3.default.join(import_node_os2.default.homedir(), ".gemini", "antigravity");
+  const antigravityDataDir = options.lsEnv?.antigravityDataDir?.trim() || process.env.ANTIGRAVITY_DATA_DIR?.trim() || import_node_path4.default.join(import_node_os3.default.homedir(), ".gemini", "antigravity");
   const warnings = [];
   let liveResult = null;
   const shouldTryLiveLs = lsAddress.length > 0 && lsCsrf.length > 0 && (options.live === true || snapshotNeedsRefresh);
@@ -3304,7 +4621,7 @@ async function loadCliTelemetry(options = {}) {
     config
   );
   if (snapshot === null && !liveResult) {
-    if (!(0, import_node_fs3.existsSync)(paths.stateDir)) {
+    if (!(0, import_node_fs4.existsSync)(paths.stateDir)) {
       warnings.push(`State directory does not exist yet: ${paths.stateDir}`);
     } else {
       warnings.push(`No live-snapshot.json found in ${paths.stateDir}`);
@@ -3348,473 +4665,6 @@ async function loadCliTelemetry(options = {}) {
     config,
     warnings
   };
-}
-
-// src/cli/status-formatter.ts
-var VALID_FORMATS = /* @__PURE__ */ new Set(["waybar", "tmux", "json", "text"]);
-var WATCHED_FILES = /* @__PURE__ */ new Set([
-  "live-snapshot.json",
-  "quota-cache.json",
-  "config.json",
-  "model-map.json"
-]);
-var WATCH_DEBOUNCE_MS = 50;
-var MIN_WATCH_INTERVAL_MS = 200;
-var TMUX_TIER_COLOR = {
-  apex: "#8b7ec8",
-  workhorse: "#4385be",
-  fast: "#3aa99f",
-  orchestrator: "#d0a215",
-  alert: "#d14d41"
-};
-function sanitizeSingleLine(raw) {
-  return raw.replace(/[\r\n]+/g, " ").trim();
-}
-function sanitizeTmuxText(raw) {
-  return sanitizeSingleLine(raw).replace(/[#[\]]/g, "");
-}
-function formatWaybarText(view) {
-  const pct5h = view.quota?.gemini5h ? Math.round(view.quota.gemini5h.remainingPct) : null;
-  if (view.statusClass === "disconnected") {
-    return pct5h !== null ? `\u26A0 Pulse: Offline \xB7 ${pct5h}%` : "\u26A0 Pulse: Offline";
-  }
-  const node = view.activeNode;
-  if (!node) {
-    return pct5h !== null ? `\u26AA Pulse: Ready \xB7 ${pct5h}%` : "\u26AA Pulse: Ready";
-  }
-  const shortModel = sanitizeSingleLine(compactModelLabel(node.servedModel));
-  const sub = view.activeSubagentCount > 0 ? ` +${view.activeSubagentCount} sub` : "";
-  const pctSuffix = pct5h !== null ? ` \xB7 ${pct5h}%` : "";
-  if (node.retryCount > 0 || node.routingStatus === "retrying") {
-    return `\u26A0 Retry \xD7${Math.max(1, node.retryCount)} \xB7 ${shortModel}${sub}${pctSuffix}`;
-  }
-  if (node.phase === "ERROR_OR_QUOTA") {
-    return `\u26A0 Error \xB7 ${shortModel}${sub}${pctSuffix}`;
-  }
-  if (node.routingStatus === "mismatch_or_fallback") {
-    return `\u26A0 Fallback \xB7 ${shortModel}${sub}${pctSuffix}`;
-  }
-  if (node.phase === "BLOCKED_APPROVAL") {
-    return `\u23F8\uFE0F Blocked \xB7 ${shortModel}${sub}${pctSuffix}`;
-  }
-  if (node.phase === "TOOL_RUNNING") {
-    const toolName = sanitizeSingleLine(node.lastTool?.name || "tool");
-    return `\u{1F527} Tool: ${toolName} \xB7 ${shortModel}${sub}${pctSuffix}`;
-  }
-  if (node.phase === "STREAMING") {
-    return `\u26A1 ${shortModel}${sub}${pctSuffix}`;
-  }
-  if (node.phase === "THINKING" || node.phase === "PRE_FLIGHT") {
-    return `\u{1F9E0} ${shortModel}${sub}${pctSuffix}`;
-  }
-  return `\u26AA ${shortModel}${sub}${pctSuffix}`;
-}
-function formatStatusWaybar(view) {
-  const rawPct = view.quota?.gemini5h?.remainingPct;
-  const percentage = typeof rawPct === "number" && Number.isFinite(rawPct) ? Math.max(0, Math.min(100, Math.round(rawPct))) : 0;
-  const lines = [];
-  const node = view.activeNode;
-  if (node) {
-    lines.push(
-      `${sanitizeSingleLine(node.title)} | ${sanitizeSingleLine(node.requestedModel.displayName)} \u2794 ${sanitizeSingleLine(node.servedModel.displayName)} (${node.servedModel.effortTier})`
-    );
-    const phaseParts = [`Phase: ${node.phase}`];
-    if (node.phaseElapsedMs > 0 && node.phase !== "IDLE") {
-      phaseParts.push(formatDurationCompact(node.phaseElapsedMs));
-    }
-    if (node.streamingTokPerSec !== null && Number.isFinite(node.streamingTokPerSec)) {
-      phaseParts.push(`${node.streamingTokPerSec.toFixed(1)} tok/s`);
-    }
-    if (node.lastTool) {
-      const summary = node.lastTool.summary ? ` (${sanitizeSingleLine(node.lastTool.summary)})` : "";
-      phaseParts.push(`Tool: ${sanitizeSingleLine(node.lastTool.name)}${summary}`);
-    }
-    lines.push(phaseParts.join(" \xB7 "));
-    const ctxUsed = formatTokensCompact(node.contextWindow.estimatedTokensUsed);
-    const ctxMax = node.contextWindow.maxContextTokens > 0 ? formatTokensCompact(node.contextWindow.maxContextTokens) : "\u2014";
-    const ctxPct = node.contextWindow.maxContextTokens > 0 ? formatPct(node.contextWindow.pct, 1) : "\u2014";
-    lines.push(
-      `CTX: ${ctxUsed}/${ctxMax} (${ctxPct}) | Cache Hit: ${formatPct(node.cacheHitPct, 1)}`
-    );
-    const subnodes = view.treeNodes.filter((n) => n.cascadeId !== node.cascadeId && n.kind !== "root");
-    if (subnodes.length > 0) {
-      lines.push("Subagents:");
-      for (const sub of subnodes.slice(0, 6)) {
-        const label = sanitizeSingleLine(sub.role || sub.title);
-        lines.push(`  - ${label} | ${sanitizeSingleLine(sub.servedModel.displayName)} | ${sub.phase}`);
-      }
-    }
-  } else {
-    lines.push(`Model Pulse: No active conversation (${view.stateDir})`);
-  }
-  const g5h = view.quota?.gemini5h;
-  const gWk = view.quota?.geminiWeekly;
-  const tp5h = view.quota?.thirdParty5h;
-  lines.push(
-    `Gemini 5h: ${formatPct(g5h?.remainingPct, 1)} (reset ${g5h?.resetInLabel ?? "\u2014"}) | Weekly: ${formatPct(gWk?.remainingPct, 1)} | 3P 5h: ${formatPct(tp5h?.remainingPct, 1)}`
-  );
-  if (view.stale || !view.hostConnected) {
-    const ageLabel = view.staleAgeMs !== null ? `${formatDurationCompact(view.staleAgeMs)} ago` : "no live snapshot";
-    lines.push(`Stale: ${ageLabel}${view.snapshotUpdatedAt ? ` (${view.snapshotUpdatedAt})` : ""}`);
-  }
-  return {
-    text: formatWaybarText(view),
-    tooltip: lines.join("\n"),
-    class: view.statusClass,
-    percentage
-  };
-}
-function formatStatusTmux(view) {
-  if (view.statusClass === "disconnected") {
-    return "#[fg=#878580]Pulse: offline#[default]";
-  }
-  const node = view.activeNode;
-  const g5h = view.quota?.gemini5h;
-  const quotaStr = g5h ? `5h:${Math.round(g5h.remainingPct)}%` : "5h:\u2014";
-  if (!node) {
-    return `#[fg=#878580]\u26AA Pulse: idle#[default] #[fg=#cecdc3]${quotaStr}#[default]`;
-  }
-  let icon = "\u26AA";
-  switch (node.phase) {
-    case "PRE_FLIGHT":
-    case "THINKING":
-      icon = "\u{1F9E0}";
-      break;
-    case "STREAMING":
-      icon = "\u26A1";
-      break;
-    case "TOOL_RUNNING":
-      icon = "\u{1F527}";
-      break;
-    case "BLOCKED_APPROVAL":
-      icon = "\u23F8\uFE0F";
-      break;
-    case "ERROR_OR_QUOTA":
-      icon = "\u26A0";
-      break;
-    case "IDLE":
-    default:
-      icon = "\u26AA";
-      break;
-  }
-  const tierColor = TMUX_TIER_COLOR[node.servedModel.tier] ?? "#4385be";
-  const shortModel = sanitizeTmuxText(compactModelLabel(node.servedModel));
-  const parts = [`#[fg=${tierColor},bold]${icon} ${shortModel}#[default]`];
-  if (view.activeSubagentCount > 0) {
-    parts.push(`#[fg=#3aa99f]+${view.activeSubagentCount}sub#[default]`);
-  }
-  if (view.statusClass === "alert") {
-    const alertLabel = node.retryCount > 0 ? `\u26A0Retry\xD7${node.retryCount}` : node.routingStatus === "mismatch_or_fallback" ? "\u26A0Fallback" : node.phase === "ERROR_OR_QUOTA" ? "\u26A0Error" : node.contextWindow.level === "critical_85" ? `\u26A0CTX:${Math.round(node.contextWindow.pct)}%` : `\u26A0${quotaStr}`;
-    parts.push(`#[fg=#d14d41,bold]${alertLabel}#[default]`);
-    if (!alertLabel.includes("5h:")) {
-      parts.push(`#[fg=#cecdc3]${quotaStr}#[default]`);
-    }
-  } else if (view.statusClass === "warning") {
-    const warnLabel = node.phase === "BLOCKED_APPROVAL" ? "\u23F8Blocked" : node.contextWindow.level === "warn_70" ? `CTX:${Math.round(node.contextWindow.pct)}%` : quotaStr;
-    parts.push(`#[fg=#d0a215,bold]${warnLabel}#[default]`);
-    if (!warnLabel.includes("5h:")) {
-      parts.push(`#[fg=#cecdc3]${quotaStr}#[default]`);
-    }
-  } else if (view.statusClass === "idle") {
-    parts.push(`#[fg=#878580]${quotaStr}#[default]`);
-  } else {
-    parts.push(`#[fg=#cecdc3]${quotaStr}#[default]`);
-  }
-  return parts.join(" ");
-}
-function buildStatusJsonPayload(view) {
-  return {
-    schemaVersion: 1,
-    generatedAt: view.generatedAt,
-    hostConnected: view.hostConnected,
-    stale: view.stale,
-    staleAgeMs: view.staleAgeMs,
-    statusClass: view.statusClass,
-    activeConversationId: view.activeConversationId,
-    activeNode: view.activeNode,
-    activeSubagentCount: view.activeSubagentCount,
-    treeNodes: view.treeNodes,
-    fleetHeadline: view.fleetHeadline,
-    quota: view.quota,
-    warnings: view.warnings
-  };
-}
-function formatStatusJson(view, pretty = true) {
-  const payload = buildStatusJsonPayload(view);
-  return pretty ? JSON.stringify(payload, null, 2) : JSON.stringify(payload);
-}
-function formatStatusText(view) {
-  const g5h = view.quota?.gemini5h;
-  if (view.statusClass === "disconnected") {
-    const age = view.staleAgeMs !== null ? ` (stale ${formatDurationCompact(view.staleAgeMs)})` : "";
-    const cached = g5h ? ` | Cached Gemini 5h: ${formatPct(g5h.remainingPct, 1)} (${g5h.resetInLabel})` : "";
-    return `[Model Pulse] OFFLINE${age}${cached}`;
-  }
-  const node = view.activeNode;
-  if (!node) {
-    const quotaText2 = g5h ? `Gemini 5h: ${formatPct(g5h.remainingPct, 1)} (${g5h.resetInLabel})` : "Gemini 5h: \u2014";
-    return `[Model Pulse] IDLE | No active conversation | ${quotaText2}`;
-  }
-  let phaseLabel = node.phase;
-  if (node.phase === "STREAMING" && node.streamingTokPerSec !== null) {
-    phaseLabel = `${node.phase} ${node.streamingTokPerSec.toFixed(1)}t/s`;
-  } else if (node.phase !== "IDLE" && node.phase !== "ERROR_OR_QUOTA" && node.phaseElapsedMs > 0) {
-    phaseLabel = `${node.phase} ${formatDurationCompact(node.phaseElapsedMs)}`;
-  }
-  const modelIdTag = node.servedModel.responseModel || node.servedModel.modelEnum;
-  const ctxText = node.contextWindow.maxContextTokens > 0 ? formatPct(node.contextWindow.pct, 1) : "\u2014";
-  const quotaText = g5h ? `${formatPct(g5h.remainingPct, 1)} (${g5h.resetInLabel})` : "\u2014";
-  return `[Model Pulse] ${phaseLabel} | ${sanitizeSingleLine(node.servedModel.displayName)} [${sanitizeSingleLine(modelIdTag)}] | Subagents: ${view.activeSubagentCount} active | CTX ${ctxText} | Cache ${formatPct(node.cacheHitPct, 1)} | Gemini 5h: ${quotaText}`;
-}
-function formatStatusOutput(view, format, options = {}) {
-  switch (format) {
-    case "waybar":
-      return JSON.stringify(formatStatusWaybar(view));
-    case "tmux":
-      return formatStatusTmux(view);
-    case "json":
-      return formatStatusJson(view, !options.watch);
-    case "text":
-    default:
-      return formatStatusText(view);
-  }
-}
-function buildWatchDedupSignature(view, formatted, format) {
-  if (format !== "json") {
-    return formatted;
-  }
-  const payload = buildStatusJsonPayload(view);
-  return JSON.stringify({
-    ...payload,
-    generatedAt: "",
-    staleAgeMs: payload.stale ? "stale" : "fresh"
-  });
-}
-function parseStatusArgs(args) {
-  const opts = {
-    format: "text",
-    watch: false,
-    intervalMs: 1e3,
-    live: false
-  };
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === "--help" || arg === "-h") {
-      opts.help = true;
-      continue;
-    }
-    if (arg === "--watch" || arg === "-w") {
-      opts.watch = true;
-      continue;
-    }
-    if (arg === "--live") {
-      opts.live = true;
-      continue;
-    }
-    if (arg === "--format" || arg.startsWith("--format=")) {
-      const val = arg === "--format" ? args[++i] : arg.slice("--format=".length);
-      if (!val || !VALID_FORMATS.has(val)) {
-        throw new Error(`Invalid --format "${val ?? ""}". Expected waybar | tmux | json | text.`);
-      }
-      opts.format = val;
-      continue;
-    }
-    if (arg === "--interval" || arg.startsWith("--interval=")) {
-      const raw = arg === "--interval" ? args[++i] : arg.slice("--interval=".length);
-      const parsed = Number(raw);
-      if (!raw || !Number.isFinite(parsed) || parsed <= 0) {
-        throw new Error(`Invalid --interval "${raw ?? ""}". Expected positive milliseconds.`);
-      }
-      opts.intervalMs = Math.max(MIN_WATCH_INTERVAL_MS, Math.trunc(parsed));
-      continue;
-    }
-    if (arg === "--conversation" || arg.startsWith("--conversation=")) {
-      const cid = arg === "--conversation" ? args[++i] : arg.slice("--conversation=".length);
-      if (!cid || !isValidUuid(cid)) {
-        throw new Error(`Invalid --conversation "${cid ?? ""}". Expected 36-character UUID.`);
-      }
-      opts.conversationId = cid;
-      continue;
-    }
-    if (arg === "--state-dir" || arg.startsWith("--state-dir=")) {
-      const dir = arg === "--state-dir" ? args[++i] : arg.slice("--state-dir=".length);
-      if (!dir) {
-        throw new Error("Missing path after --state-dir.");
-      }
-      opts.stateDir = dir;
-      continue;
-    }
-    throw new Error(`Unknown status option: ${arg}`);
-  }
-  return opts;
-}
-function getStatusHelpText() {
-  return [
-    "Usage: agy-pulse status [options]",
-    "",
-    "Options:",
-    "  --format <waybar|tmux|json|text>  Output format (default: text)",
-    "  --watch                           Stream deduplicated updates on state changes",
-    "  --interval <ms>                   Poll fallback interval in ms (default: 1000, min: 200)",
-    "  --conversation <uuid>             Target conversation UUID",
-    "  --live                            Force live read-only LS RPC refresh if env vars exist",
-    "  -h, --help                        Show this help message",
-    ""
-  ].join("\n");
-}
-async function runStatusCommand(args, io = {}) {
-  const stdout = io.stdout ?? process.stdout;
-  const stderr = io.stderr ?? process.stderr;
-  let opts;
-  try {
-    opts = parseStatusArgs(args);
-  } catch (err) {
-    stderr.write(`${err instanceof Error ? err.message : String(err)}
-`);
-    stderr.write(getStatusHelpText());
-    return 2;
-  }
-  if (opts.help) {
-    stdout.write(getStatusHelpText());
-    return 0;
-  }
-  const effectiveStateDir = opts.stateDir ?? io.stateDir;
-  const loadOnce = () => loadCliTelemetry({
-    conversationId: opts.conversationId,
-    live: opts.live,
-    stateDir: effectiveStateDir,
-    lsEnv: io.lsEnv,
-    fetchFn: io.fetchFn
-  });
-  if (!opts.watch) {
-    const view = await loadOnce();
-    const out = formatStatusOutput(view, opts.format, { watch: false });
-    stdout.write(`${out}
-`);
-    return 0;
-  }
-  const paths = getStatePaths(effectiveStateDir);
-  let lastEmittedSig = null;
-  let closed = false;
-  let watcher = null;
-  let pollTimer = null;
-  let debounceTimer = null;
-  let inFlight = false;
-  let pendingRefresh = false;
-  const emitIfChanged = async () => {
-    if (closed) return;
-    if (inFlight) {
-      pendingRefresh = true;
-      return;
-    }
-    inFlight = true;
-    try {
-      const view = await loadOnce();
-      if (closed) return;
-      const line = formatStatusOutput(view, opts.format, { watch: true });
-      const sig = buildWatchDedupSignature(view, line, opts.format);
-      if (sig !== lastEmittedSig) {
-        lastEmittedSig = sig;
-        stdout.write(`${line}
-`);
-      }
-      if (!watcher && (0, import_node_fs4.existsSync)(paths.stateDir)) {
-        attachWatcher();
-      }
-    } catch {
-    } finally {
-      inFlight = false;
-      if (pendingRefresh && !closed) {
-        pendingRefresh = false;
-        void emitIfChanged();
-      }
-    }
-  };
-  let onFinish = null;
-  const cleanup = () => {
-    if (closed) return;
-    closed = true;
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
-    }
-    if (pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-    }
-    if (watcher) {
-      try {
-        watcher.close();
-      } catch {
-      }
-      watcher = null;
-    }
-    if (io.registerProcessSignals !== false) {
-      process.off("SIGINT", handleSignal);
-      process.off("SIGTERM", handleSignal);
-    }
-    io.signal?.removeEventListener("abort", handleSignal);
-    stdout.off("error", handleStdoutError);
-    onFinish?.();
-  };
-  const handleSignal = () => {
-    cleanup();
-  };
-  const handleStdoutError = (err) => {
-    if (err.code === "EPIPE") {
-      cleanup();
-    }
-  };
-  const scheduleDebouncedEmit = () => {
-    if (closed) return;
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-    }
-    debounceTimer = setTimeout(() => {
-      debounceTimer = null;
-      void emitIfChanged();
-    }, WATCH_DEBOUNCE_MS);
-  };
-  const attachWatcher = () => {
-    if (closed || watcher || !(0, import_node_fs4.existsSync)(paths.stateDir)) {
-      return;
-    }
-    try {
-      watcher = (0, import_node_fs4.watch)(paths.stateDir, { persistent: true }, (_eventType, filename) => {
-        const name = filename ? String(filename) : "";
-        if (name && !WATCHED_FILES.has(name)) {
-          return;
-        }
-        scheduleDebouncedEmit();
-      });
-      watcher.on("error", () => {
-        try {
-          watcher?.close();
-        } catch {
-        }
-        watcher = null;
-      });
-    } catch {
-      watcher = null;
-    }
-  };
-  if (io.signal?.aborted) {
-    return 0;
-  }
-  await emitIfChanged();
-  attachWatcher();
-  return await new Promise((resolve2) => {
-    onFinish = () => resolve2(0);
-    pollTimer = setInterval(() => {
-      void emitIfChanged();
-    }, opts.intervalMs);
-    if (io.registerProcessSignals !== false) {
-      process.on("SIGINT", handleSignal);
-      process.on("SIGTERM", handleSignal);
-    }
-    io.signal?.addEventListener("abort", handleSignal, { once: true });
-    stdout.on("error", handleStdoutError);
-  });
 }
 
 // src/cli/top-tui.ts
@@ -4431,6 +5281,1141 @@ async function runTopCommand(args, io = {}) {
     cleanup();
   }
   return 0;
+}
+
+// src/cli/report.ts
+var VALID_WINDOWS = /* @__PURE__ */ new Set(["5h", "24h", "7d", "30d"]);
+var VALID_GROUP_BYS = /* @__PURE__ */ new Set(["project", "model", "cascade", "day"]);
+var VALID_FORMATS = /* @__PURE__ */ new Set(["text", "json", "markdown"]);
+var VALID_CACHE_POLICIES = /* @__PURE__ */ new Set(["auto", "legacy", "2027-01-12"]);
+var WINDOW_MS = {
+  "5h": 5 * 36e5,
+  "24h": 24 * 36e5,
+  "7d": 7 * 864e5,
+  "30d": 30 * 864e5
+};
+var WINDOW_LABEL = {
+  "5h": "5h Window",
+  "24h": "24h Window",
+  "7d": "7d Window",
+  "30d": "30d Window"
+};
+var GROUP_HEADER_LABEL = {
+  project: "PROJECT",
+  model: "MODEL",
+  cascade: "CASCADE",
+  day: "DAY"
+};
+var ESTIMATED_PRICING_DISCLAIMER = "* Estimated pricing applied for Claude / 3P or unmapped models (public list estimates, not actual billing).";
+var TTL_BUST_HINT = "TTL cold rewrites (> 5m idle) expire implicit cache prefixes \u2014 keep follow-ups within the 5m TTL window or compact context before pausing.";
+var PREFIX_BUST_HINT = "Prefix mutation busts (<= 5m) point to changing system instructions, tools, or early prompt blocks \u2014 keep static context pinned at the prefix.";
+var NO_BUST_HINT = "No cache bust anomalies detected in this window.";
+function roundUsd2(value) {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  const rounded = Math.round(value * 1e8) / 1e8;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+function roundPct(value) {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  const rounded = Math.round(value * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+function safeNonNegative3(value) {
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+function formatUsd(value) {
+  const safe = Number.isFinite(value) ? value : 0;
+  if (safe === 0) {
+    return "$0.00";
+  }
+  const abs = Math.abs(safe);
+  const digits = abs < 0.01 ? 4 : 2;
+  const formatted = abs.toFixed(digits);
+  return safe < 0 ? `-$${formatted}` : `$${formatted}`;
+}
+function formatSavedUsdCell(value) {
+  return formatUsd(value);
+}
+function formatHeadlineSavedUsd(value) {
+  const formatted = formatUsd(value);
+  return value < 0 ? `${formatted} (cold-write premium)` : formatted;
+}
+function formatPctOneDec(value) {
+  return `${(Number.isFinite(value) ? value : 0).toFixed(1)}%`;
+}
+function truncateByWidth(input, maxCols) {
+  if (maxCols <= 0) return "";
+  const clean = input.replace(/[\r\n]+/g, " ");
+  if (displayWidth(clean) <= maxCols) return clean;
+  if (maxCols === 1) return "\u2026";
+  const limit = maxCols - 1;
+  let usedCols = 0;
+  let out = "";
+  for (const ch of clean) {
+    const cp = ch.codePointAt(0);
+    if (cp === void 0) continue;
+    const chWidth = codePointDisplayWidth(cp);
+    if (chWidth > 0 && usedCols + chWidth > limit) {
+      break;
+    }
+    out += ch;
+    usedCols += chWidth;
+  }
+  return `${out}\u2026`;
+}
+function padRightByWidth(input, width) {
+  const truncated = truncateByWidth(input, width);
+  const pad = Math.max(0, width - displayWidth(truncated));
+  return `${truncated}${" ".repeat(pad)}`;
+}
+function padLeftByWidth(input, width) {
+  const truncated = truncateByWidth(input, width);
+  const pad = Math.max(0, width - displayWidth(truncated));
+  return `${" ".repeat(pad)}${truncated}`;
+}
+function sanitizeMdCell(raw, escapeSpecials = true) {
+  if (escapeSpecials) {
+    return escapeMarkdown(raw);
+  }
+  return raw.replace(/[\r\n]+/g, " ").replace(/\|/g, "\\|").trim();
+}
+function getReportHelpText() {
+  return [
+    "Usage: agy-pulse report [options]",
+    "",
+    "Options:",
+    "  --window <5h|24h|7d|30d>                  Rolling window (default: 24h)",
+    "  --group-by <project|model|cascade|day>    Group breakdown dimension (default: project)",
+    "  --format <text|json|markdown>             Output format (default: text)",
+    "  --cache-policy <auto|legacy|2027-01-12>   Pricing policy simulation (default: auto)",
+    "  --state-dir <path>                        Override $PULSE_STATE_DIR",
+    "  -h, --help                                Show this help message",
+    ""
+  ].join("\n");
+}
+function readFlagValue(args, index, flagName) {
+  const arg = args[index];
+  if (arg === flagName) {
+    const next = args[index + 1];
+    if (next === void 0 || next === "") {
+      throw new Error(`Missing value after ${flagName}.`);
+    }
+    return { value: next, nextIndex: index + 1 };
+  }
+  const value = arg.slice(flagName.length + 1);
+  if (!value) {
+    throw new Error(`Missing value after ${flagName}.`);
+  }
+  return { value, nextIndex: index };
+}
+function parseReportArgs(args) {
+  const opts = {
+    window: "24h",
+    groupBy: "project",
+    format: "text",
+    cachePolicy: "auto"
+  };
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--help" || arg === "-h") {
+      opts.help = true;
+      continue;
+    }
+    if (arg === "--window" || arg.startsWith("--window=")) {
+      const { value, nextIndex } = readFlagValue(args, i, "--window");
+      i = nextIndex;
+      if (!VALID_WINDOWS.has(value)) {
+        throw new Error(`Invalid --window "${value}". Expected 5h | 24h | 7d | 30d.`);
+      }
+      opts.window = value;
+      continue;
+    }
+    if (arg === "--group-by" || arg.startsWith("--group-by=")) {
+      const { value, nextIndex } = readFlagValue(args, i, "--group-by");
+      i = nextIndex;
+      if (!VALID_GROUP_BYS.has(value)) {
+        throw new Error(
+          `Invalid --group-by "${value}". Expected project | model | cascade | day.`
+        );
+      }
+      opts.groupBy = value;
+      continue;
+    }
+    if (arg === "--format" || arg.startsWith("--format=")) {
+      const { value, nextIndex } = readFlagValue(args, i, "--format");
+      i = nextIndex;
+      if (!VALID_FORMATS.has(value)) {
+        throw new Error(`Invalid --format "${value}". Expected text | json | markdown.`);
+      }
+      opts.format = value;
+      continue;
+    }
+    if (arg === "--cache-policy" || arg.startsWith("--cache-policy=")) {
+      const { value, nextIndex } = readFlagValue(args, i, "--cache-policy");
+      i = nextIndex;
+      if (!VALID_CACHE_POLICIES.has(value)) {
+        throw new Error(
+          `Invalid --cache-policy "${value}". Expected auto | legacy | 2027-01-12.`
+        );
+      }
+      opts.cachePolicy = value;
+      continue;
+    }
+    if (arg === "--state-dir" || arg.startsWith("--state-dir=")) {
+      const { value, nextIndex } = readFlagValue(args, i, "--state-dir");
+      i = nextIndex;
+      opts.stateDir = value;
+      continue;
+    }
+    throw new Error(`Unknown report option: ${arg}`);
+  }
+  return opts;
+}
+function loadCascadeTitles(stateDir) {
+  const paths = getStatePaths(stateDir);
+  const snapshot = readJsonSafe(paths.liveSnapshot, null);
+  const titles = {};
+  if (!snapshot || !snapshot.nodesByCascadeId) {
+    return titles;
+  }
+  for (const [cid, node] of Object.entries(snapshot.nodesByCascadeId)) {
+    if (node && typeof node.title === "string" && node.title.trim()) {
+      titles[cid] = node.title.trim();
+    }
+  }
+  return titles;
+}
+function buildBustDiagnostics(ttlColdRewriteCount, prefixMutationBustCount) {
+  const hints = [];
+  if (ttlColdRewriteCount > 0) {
+    hints.push(TTL_BUST_HINT);
+  }
+  if (prefixMutationBustCount > 0) {
+    hints.push(PREFIX_BUST_HINT);
+  }
+  if (hints.length === 0) {
+    hints.push(NO_BUST_HINT);
+  }
+  return {
+    ttlColdRewriteCount,
+    prefixMutationBustCount,
+    totalBustCount: ttlColdRewriteCount + prefixMutationBustCount,
+    hints
+  };
+}
+function dedupeEntries(entries) {
+  const byTurnKey = /* @__PURE__ */ new Map();
+  for (const entry of entries) {
+    byTurnKey.set(entry.turnKey, entry);
+  }
+  return Array.from(byTurnKey.values());
+}
+function buildFinOpsReport(options = {}) {
+  const window = options.window ?? "24h";
+  const groupBy = options.groupBy ?? "project";
+  const cachePolicy = options.cachePolicy ?? "auto";
+  const nowMs = typeof options.nowMs === "number" && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const paths = getStatePaths(options.stateDir);
+  const config = loadConfig(options.stateDir);
+  const titlesByCascade = loadCascadeTitles(paths.stateDir);
+  const windowLabel = WINDOW_LABEL[window];
+  const cutoffMs = nowMs - WINDOW_MS[window];
+  const rawEntries = dedupeEntries(readFinopsLedgerEntries(options.stateDir));
+  const inWindow = [];
+  const appliedPolicies = /* @__PURE__ */ new Set();
+  for (const entry of rawEntries) {
+    const tsMs = Date.parse(entry.ts);
+    if (!Number.isFinite(tsMs) || tsMs < cutoffMs) {
+      continue;
+    }
+    const inputTokens = safeNonNegative3(entry.inputTokens);
+    const cacheReadTokens = safeNonNegative3(entry.cacheReadTokens);
+    const outputTokens = safeNonNegative3(entry.outputTokens);
+    const thinkingOutputTokens = safeNonNegative3(entry.thinkingOutputTokens);
+    const responseOutputTokens = safeNonNegative3(entry.responseOutputTokens);
+    const thinkingRatioPct = outputTokens > 0 ? Math.min(100, thinkingOutputTokens / outputTokens * 100) : 0;
+    const prevTurnTsMs = entry.interTurnGapMs !== null && Number.isFinite(entry.interTurnGapMs) && entry.interTurnGapMs >= 0 ? tsMs - entry.interTurnGapMs : null;
+    const repriced = computeTurnFinOpsMetrics({
+      responseModel: entry.modelKey,
+      // FinOpsLedgerEntry does not store effort tier; preserve exact ledger flag for strict apex detection
+      tier: entry.isStrictApexOverthinking ? "apex" : "workhorse",
+      inputTokens,
+      cacheReadTokens,
+      outputTokens,
+      thinkingOutputTokens,
+      responseOutputTokens,
+      thinkingRatioPct,
+      tsMs,
+      prevTurnTsMs,
+      prevTurnCacheReadTokens: null,
+      policyMode: cachePolicy,
+      preview2027CachePricing: config.preview2027CachePricing,
+      pricingOverrides: config.pricingOverrides
+    });
+    appliedPolicies.add(repriced.cachePolicyApplied);
+    inWindow.push({
+      ...entry,
+      tsMs,
+      modelKey: entry.modelKey || repriced.modelKey,
+      inputTokens,
+      cacheReadTokens,
+      outputTokens,
+      thinkingOutputTokens,
+      responseOutputTokens,
+      shadowCostUsd: repriced.shadowCostUsd,
+      cacheSavedUsd: repriced.cacheSavedUsd,
+      isStrictApexOverthinking: repriced.isStrictApexOverthinking,
+      estimatedHeliumSavingsUsd: repriced.estimatedHeliumSavingsUsd,
+      cachePolicyApplied: repriced.cachePolicyApplied,
+      pricingEstimated: Boolean(repriced.pricingEstimated || entry.pricingEstimated)
+    });
+  }
+  const summary = aggregateFinOpsSummary(inWindow, windowLabel, cachePolicy);
+  const empty = inWindow.length === 0;
+  const emptyMessage = empty ? `No FinOps ledger entries found in ${windowLabel} (${paths.finopsLedger}). Open Model Pulse sidecar to record telemetry turns.` : null;
+  const groupAcc = /* @__PURE__ */ new Map();
+  const overthinkingByCascade = /* @__PURE__ */ new Map();
+  let standaloneShadowCostUsd = 0;
+  for (const entry of inWindow) {
+    let key;
+    let label;
+    if (groupBy === "project") {
+      key = entry.projectKey || entry.projectName || "__global__";
+      label = entry.projectName || entry.projectKey || "Workspace Unavailable";
+    } else if (groupBy === "model") {
+      key = entry.modelKey || "unknown";
+      label = key;
+    } else if (groupBy === "cascade") {
+      key = entry.cascadeId;
+      label = titlesByCascade[entry.cascadeId] || entry.cascadeId;
+    } else {
+      key = new Date(entry.tsMs).toISOString().slice(0, 10);
+      label = key;
+    }
+    const existing = groupAcc.get(key);
+    if (existing) {
+      existing.turnCount += 1;
+      existing.inputTokens += entry.inputTokens;
+      existing.cacheReadTokens += entry.cacheReadTokens;
+      existing.outputTokens += entry.outputTokens;
+      existing.shadowCostUsd += entry.shadowCostUsd;
+      existing.cacheSavedUsd += entry.cacheSavedUsd;
+      existing.hasEstimatedPricing = existing.hasEstimatedPricing || entry.pricingEstimated;
+    } else {
+      groupAcc.set(key, {
+        key,
+        label,
+        turnCount: 1,
+        inputTokens: entry.inputTokens,
+        cacheReadTokens: entry.cacheReadTokens,
+        outputTokens: entry.outputTokens,
+        shadowCostUsd: entry.shadowCostUsd,
+        cacheSavedUsd: entry.cacheSavedUsd,
+        hasEstimatedPricing: entry.pricingEstimated
+      });
+    }
+    if (entry.isStrictApexOverthinking) {
+      const ov = overthinkingByCascade.get(entry.cascadeId);
+      if (ov) {
+        ov.overthinkingTurnCount += 1;
+        ov.estimatedHeliumSavingsUsd += safeNonNegative3(entry.estimatedHeliumSavingsUsd);
+      } else {
+        overthinkingByCascade.set(entry.cascadeId, {
+          cascadeId: entry.cascadeId,
+          title: titlesByCascade[entry.cascadeId] || entry.cascadeId,
+          overthinkingTurnCount: 1,
+          estimatedHeliumSavingsUsd: safeNonNegative3(entry.estimatedHeliumSavingsUsd)
+        });
+      }
+    }
+    if (entry.orchestratorRole !== "planner" && entry.orchestratorRole !== "executor") {
+      standaloneShadowCostUsd += entry.shadowCostUsd;
+    }
+  }
+  const groups = Array.from(groupAcc.values()).map((g) => ({
+    key: g.key,
+    label: g.label,
+    turnCount: g.turnCount,
+    inputTokens: g.inputTokens,
+    cacheReadTokens: g.cacheReadTokens,
+    totalInputTokens: g.inputTokens + g.cacheReadTokens,
+    outputTokens: g.outputTokens,
+    cacheHitPct: roundPct(computeCacheHitPct(g.inputTokens, g.cacheReadTokens)),
+    shadowCostUsd: roundUsd2(g.shadowCostUsd),
+    cacheSavedUsd: roundUsd2(g.cacheSavedUsd),
+    hasEstimatedPricing: g.hasEstimatedPricing
+  })).sort((a, b) => {
+    if (groupBy === "day") {
+      return a.key.localeCompare(b.key);
+    }
+    if (b.shadowCostUsd !== a.shadowCostUsd) {
+      return b.shadowCostUsd - a.shadowCostUsd;
+    }
+    return a.label.localeCompare(b.label);
+  });
+  const topOverthinkingSessions = Array.from(
+    overthinkingByCascade.values()
+  ).sort((a, b) => {
+    if (b.estimatedHeliumSavingsUsd !== a.estimatedHeliumSavingsUsd) {
+      return b.estimatedHeliumSavingsUsd - a.estimatedHeliumSavingsUsd;
+    }
+    if (b.overthinkingTurnCount !== a.overthinkingTurnCount) {
+      return b.overthinkingTurnCount - a.overthinkingTurnCount;
+    }
+    return a.cascadeId.localeCompare(b.cascadeId);
+  }).slice(0, 5).map((item, idx) => ({
+    rank: idx + 1,
+    cascadeId: item.cascadeId,
+    title: item.title,
+    overthinkingTurnCount: item.overthinkingTurnCount,
+    estimatedHeliumSavingsUsd: roundUsd2(item.estimatedHeliumSavingsUsd)
+  }));
+  const plannerShadowCostUsd = roundUsd2(summary.plannerShadowCostUsd);
+  const executorShadowCostUsd = roundUsd2(summary.executorShadowCostUsd);
+  const standaloneRounded = roundUsd2(standaloneShadowCostUsd);
+  const orchestratorTotalShadowCostUsd = roundUsd2(plannerShadowCostUsd + executorShadowCostUsd);
+  const plannerSharePct = orchestratorTotalShadowCostUsd > 0 ? roundPct(plannerShadowCostUsd / orchestratorTotalShadowCostUsd * 100) : 0;
+  const executorSharePct = orchestratorTotalShadowCostUsd > 0 ? roundPct(executorShadowCostUsd / orchestratorTotalShadowCostUsd * 100) : 0;
+  return {
+    schemaVersion: 1,
+    generatedAt: new Date(nowMs).toISOString(),
+    stateDir: paths.stateDir,
+    window,
+    windowLabel,
+    groupBy,
+    cachePolicy,
+    preview2027CachePricing: config.preview2027CachePricing,
+    effectivePoliciesApplied: Array.from(appliedPolicies).sort(),
+    empty,
+    emptyMessage,
+    turnCount: inWindow.length,
+    negativeColdWritePremium: summary.totalCacheSavedUsd < 0,
+    estimatedPricingDisclaimer: summary.hasEstimatedPricing ? ESTIMATED_PRICING_DISCLAIMER : null,
+    summary,
+    groups,
+    cacheBustDiagnostics: buildBustDiagnostics(
+      summary.ttlColdRewriteCount,
+      summary.prefixMutationBustCount
+    ),
+    topOverthinkingSessions,
+    orchestratorSplit: {
+      plannerShadowCostUsd,
+      executorShadowCostUsd,
+      standaloneShadowCostUsd: standaloneRounded,
+      orchestratorTotalShadowCostUsd,
+      plannerSharePct,
+      executorSharePct
+    }
+  };
+}
+function formatFinOpsReportText(report) {
+  const lines = [
+    `Model Pulse FinOps Report \u2014 ${report.windowLabel} | group-by: ${report.groupBy} | cache-policy: ${report.cachePolicy}`
+  ];
+  if (report.empty) {
+    lines.push("");
+    lines.push(report.emptyMessage ?? "No FinOps ledger entries found.");
+    return `${lines.join("\n")}
+`;
+  }
+  lines.push("");
+  lines.push("1. Headline Summary");
+  lines.push(`   Turns            : ${report.turnCount}`);
+  lines.push(`   Total Shadow USD : ${formatUsd(report.summary.totalShadowCostUsd)}`);
+  lines.push(`   Avg Cache Hit    : ${formatPctOneDec(report.summary.avgCacheHitPct)}`);
+  lines.push(`   Net Cache Saved  : ${formatHeadlineSavedUsd(report.summary.totalCacheSavedUsd)}`);
+  if (report.estimatedPricingDisclaimer) {
+    lines.push(`   ${report.estimatedPricingDisclaimer}`);
+  }
+  lines.push("");
+  lines.push(`2. Grouped Breakdown (by ${report.groupBy})`);
+  const groupHeader = GROUP_HEADER_LABEL[report.groupBy];
+  const groupLabels = report.groups.map(
+    (row) => report.groupBy === "model" && row.hasEstimatedPricing ? `${row.label}*` : row.label
+  );
+  const labelW = Math.min(
+    36,
+    Math.max(displayWidth(groupHeader), ...groupLabels.map((l) => displayWidth(l)), 14)
+  );
+  const turnsW = Math.max(5, ...report.groups.map((r) => String(r.turnCount).length));
+  const tokStrs = report.groups.map(
+    (r) => `${formatTokensCompact(r.totalInputTokens)}/${formatTokensCompact(r.outputTokens)}`
+  );
+  const tokW = Math.max(10, ...tokStrs.map((s) => displayWidth(s)));
+  const cacheW = 6;
+  const shadowStrs = report.groups.map((r) => formatUsd(r.shadowCostUsd));
+  const shadowW = Math.max(10, ...shadowStrs.map((s) => displayWidth(s)));
+  const savedStrs = report.groups.map((r) => formatSavedUsdCell(r.cacheSavedUsd));
+  const savedW = Math.max(9, ...savedStrs.map((s) => displayWidth(s)));
+  const headerRow = [
+    padRightByWidth(groupHeader, labelW),
+    padLeftByWidth("TURNS", turnsW),
+    padLeftByWidth("IN/OUT TOK", tokW),
+    padLeftByWidth("CACHE%", cacheW),
+    padLeftByWidth("SHADOW USD", shadowW),
+    padLeftByWidth("NET SAVED", savedW)
+  ].join("  ");
+  const rule = "\u2500".repeat(displayWidth(headerRow));
+  lines.push(headerRow);
+  lines.push(rule);
+  for (let i = 0; i < report.groups.length; i += 1) {
+    const row = report.groups[i];
+    lines.push(
+      [
+        padRightByWidth(groupLabels[i], labelW),
+        padLeftByWidth(String(row.turnCount), turnsW),
+        padLeftByWidth(tokStrs[i], tokW),
+        padLeftByWidth(formatPctOneDec(row.cacheHitPct), cacheW),
+        padLeftByWidth(shadowStrs[i], shadowW),
+        padLeftByWidth(savedStrs[i], savedW)
+      ].join("  ")
+    );
+  }
+  lines.push("");
+  lines.push("3. Cache Bust Diagnostics");
+  lines.push(
+    `   ttl_cold_rewrite (> 5m idle)   : ${report.cacheBustDiagnostics.ttlColdRewriteCount}`
+  );
+  lines.push(
+    `   prefix_mutation_bust (<= 5m)   : ${report.cacheBustDiagnostics.prefixMutationBustCount}`
+  );
+  for (const hint of report.cacheBustDiagnostics.hints) {
+    lines.push(`   Hint: ${hint}`);
+  }
+  lines.push("");
+  lines.push("4. Top 5 Overthinking Sessions (tier=apex, thinking>=80%, response<=500 tok)");
+  if (report.topOverthinkingSessions.length === 0) {
+    lines.push("   None in this window.");
+  } else {
+    const ovLabels = report.topOverthinkingSessions.map((s) => s.title);
+    const ovLabelW = Math.min(
+      36,
+      Math.max(displayWidth("SESSION"), ...ovLabels.map((l) => displayWidth(l)), 14)
+    );
+    const ovTurnsW = Math.max(
+      5,
+      ...report.topOverthinkingSessions.map((s) => String(s.overthinkingTurnCount).length)
+    );
+    const ovSavStrs = report.topOverthinkingSessions.map(
+      (s) => formatUsd(s.estimatedHeliumSavingsUsd)
+    );
+    const ovSavW = Math.max(12, ...ovSavStrs.map((s) => displayWidth(s)));
+    const ovHeader = [
+      padLeftByWidth("#", 2),
+      padRightByWidth("SESSION", ovLabelW),
+      padLeftByWidth("TURNS", ovTurnsW),
+      padLeftByWidth("HELIUM SAVED", ovSavW)
+    ].join("  ");
+    lines.push(ovHeader);
+    lines.push("\u2500".repeat(displayWidth(ovHeader)));
+    for (let i = 0; i < report.topOverthinkingSessions.length; i += 1) {
+      const session = report.topOverthinkingSessions[i];
+      lines.push(
+        [
+          padLeftByWidth(String(session.rank), 2),
+          padRightByWidth(ovLabels[i], ovLabelW),
+          padLeftByWidth(String(session.overthinkingTurnCount), ovTurnsW),
+          padLeftByWidth(ovSavStrs[i], ovSavW)
+        ].join("  ")
+      );
+    }
+  }
+  lines.push("");
+  lines.push("5. Orchestrator Planner vs Executor Cost Split");
+  lines.push(
+    `   Planner    : ${formatUsd(report.orchestratorSplit.plannerShadowCostUsd)} (${formatPctOneDec(report.orchestratorSplit.plannerSharePct)} of orchestrator)`
+  );
+  lines.push(
+    `   Executor   : ${formatUsd(report.orchestratorSplit.executorShadowCostUsd)} (${formatPctOneDec(report.orchestratorSplit.executorSharePct)} of orchestrator)`
+  );
+  lines.push(`   Standalone : ${formatUsd(report.orchestratorSplit.standaloneShadowCostUsd)}`);
+  return `${lines.join("\n")}
+`;
+}
+function formatFinOpsReportMarkdown(report) {
+  const lines = [
+    `# Model Pulse FinOps Report (${report.windowLabel})`,
+    "",
+    `- **Group By**: \`${report.groupBy}\``,
+    `- **Cache Policy**: \`${report.cachePolicy}\``
+  ];
+  if (report.empty) {
+    lines.push("");
+    lines.push(`_${report.emptyMessage ?? "No FinOps ledger entries found."}_`);
+    return `${lines.join("\n")}
+`;
+  }
+  lines.push("");
+  lines.push("## 1. Headline Summary");
+  lines.push("");
+  lines.push("| Metric | Value |");
+  lines.push("| :--- | :--- |");
+  lines.push(`| Turns | ${report.turnCount} |`);
+  lines.push(`| Total Shadow USD | ${formatUsd(report.summary.totalShadowCostUsd)} |`);
+  lines.push(`| Avg Cache Hit % | ${formatPctOneDec(report.summary.avgCacheHitPct)} |`);
+  lines.push(`| Net Cache Saved USD | ${formatHeadlineSavedUsd(report.summary.totalCacheSavedUsd)} |`);
+  if (report.estimatedPricingDisclaimer) {
+    lines.push("");
+    lines.push(`> ${report.estimatedPricingDisclaimer}`);
+  }
+  lines.push("");
+  lines.push(`## 2. Grouped Breakdown (\`${report.groupBy}\`)`);
+  lines.push("");
+  lines.push(`| ${GROUP_HEADER_LABEL[report.groupBy]} | Turns | In / Out Tokens | Cache Hit % | Shadow USD | Net Saved USD |`);
+  lines.push("| :--- | ---: | ---: | ---: | ---: | ---: |");
+  for (const row of report.groups) {
+    const rawLabel = report.groupBy === "model" && row.hasEstimatedPricing ? `${row.label}*` : row.label;
+    const safeLabel = report.groupBy === "model" || report.groupBy === "day" ? sanitizeMdCell(rawLabel, false) : sanitizeMdCell(rawLabel, true);
+    const tokText = `${formatTokensCompact(row.totalInputTokens)} / ${formatTokensCompact(row.outputTokens)}`;
+    lines.push(
+      `| ${safeLabel} | ${row.turnCount} | ${tokText} | ${formatPctOneDec(row.cacheHitPct)} | ${formatUsd(row.shadowCostUsd)} | ${formatSavedUsdCell(row.cacheSavedUsd)} |`
+    );
+  }
+  lines.push("");
+  lines.push("## 3. Cache Bust Diagnostics");
+  lines.push("");
+  lines.push(`- **\`ttl_cold_rewrite\` (> 5m idle)**: ${report.cacheBustDiagnostics.ttlColdRewriteCount}`);
+  lines.push(`- **\`prefix_mutation_bust\` (<= 5m)**: ${report.cacheBustDiagnostics.prefixMutationBustCount}`);
+  for (const hint of report.cacheBustDiagnostics.hints) {
+    lines.push(`- **Hint**: ${hint}`);
+  }
+  lines.push("");
+  lines.push("## 4. Top 5 Overthinking Sessions");
+  lines.push("");
+  if (report.topOverthinkingSessions.length === 0) {
+    lines.push("_None in this window (criteria: `tier === apex`, `thinking >= 80%`, `response <= 500 tok`)._");
+  } else {
+    lines.push("| # | Session | Cascade ID | Turns | Helium Savings USD |");
+    lines.push("| ---: | :--- | :--- | ---: | ---: |");
+    for (const s of report.topOverthinkingSessions) {
+      lines.push(
+        `| ${s.rank} | ${sanitizeMdCell(s.title, true)} | \`${sanitizeMdCell(s.cascadeId, false)}\` | ${s.overthinkingTurnCount} | ${formatUsd(s.estimatedHeliumSavingsUsd)} |`
+      );
+    }
+  }
+  lines.push("");
+  lines.push("## 5. Orchestrator Planner vs Executor Cost Split");
+  lines.push("");
+  lines.push("| Role | Shadow USD | Share (Orchestrator) |");
+  lines.push("| :--- | ---: | ---: |");
+  lines.push(
+    `| Planner | ${formatUsd(report.orchestratorSplit.plannerShadowCostUsd)} | ${formatPctOneDec(report.orchestratorSplit.plannerSharePct)} |`
+  );
+  lines.push(
+    `| Executor | ${formatUsd(report.orchestratorSplit.executorShadowCostUsd)} | ${formatPctOneDec(report.orchestratorSplit.executorSharePct)} |`
+  );
+  lines.push(
+    `| Standalone | ${formatUsd(report.orchestratorSplit.standaloneShadowCostUsd)} | \u2014 |`
+  );
+  return `${lines.join("\n")}
+`;
+}
+async function runReportCommand(args, io = {}) {
+  const stdout = io.stdout ?? process.stdout;
+  const stderr = io.stderr ?? process.stderr;
+  let opts;
+  try {
+    opts = parseReportArgs(args);
+  } catch (err) {
+    stderr.write(`${err instanceof Error ? err.message : String(err)}
+`);
+    stderr.write(getReportHelpText());
+    return 2;
+  }
+  if (opts.help) {
+    stdout.write(getReportHelpText());
+    return 0;
+  }
+  const report = buildFinOpsReport({
+    window: opts.window,
+    groupBy: opts.groupBy,
+    cachePolicy: opts.cachePolicy,
+    stateDir: opts.stateDir ?? io.stateDir,
+    nowMs: io.nowMs
+  });
+  if (opts.format === "json") {
+    stdout.write(`${JSON.stringify(report, null, 2)}
+`);
+    return 0;
+  }
+  if (opts.format === "markdown") {
+    stdout.write(formatFinOpsReportMarkdown(report));
+    return 0;
+  }
+  stdout.write(formatFinOpsReportText(report));
+  return 0;
+}
+
+// src/cli/status-formatter.ts
+var import_node_fs5 = require("node:fs");
+var VALID_FORMATS2 = /* @__PURE__ */ new Set(["waybar", "tmux", "json", "text"]);
+var WATCHED_FILES = /* @__PURE__ */ new Set([
+  "live-snapshot.json",
+  "quota-cache.json",
+  "config.json",
+  "model-map.json"
+]);
+var WATCH_DEBOUNCE_MS = 50;
+var MIN_WATCH_INTERVAL_MS = 200;
+var TMUX_TIER_COLOR = {
+  apex: "#8b7ec8",
+  workhorse: "#4385be",
+  fast: "#3aa99f",
+  orchestrator: "#d0a215",
+  alert: "#d14d41"
+};
+function sanitizeSingleLine(raw) {
+  return raw.replace(/[\r\n]+/g, " ").trim();
+}
+function sanitizeTmuxText(raw) {
+  return sanitizeSingleLine(raw).replace(/[#[\]]/g, "");
+}
+function formatWaybarText(view) {
+  const pct5h = view.quota?.gemini5h ? Math.round(view.quota.gemini5h.remainingPct) : null;
+  if (view.statusClass === "disconnected") {
+    return pct5h !== null ? `\u26A0 Pulse: Offline \xB7 ${pct5h}%` : "\u26A0 Pulse: Offline";
+  }
+  const node = view.activeNode;
+  if (!node) {
+    return pct5h !== null ? `\u26AA Pulse: Ready \xB7 ${pct5h}%` : "\u26AA Pulse: Ready";
+  }
+  const shortModel = sanitizeSingleLine(compactModelLabel(node.servedModel));
+  const sub = view.activeSubagentCount > 0 ? ` +${view.activeSubagentCount} sub` : "";
+  const pctSuffix = pct5h !== null ? ` \xB7 ${pct5h}%` : "";
+  if (node.retryCount > 0 || node.routingStatus === "retrying") {
+    return `\u26A0 Retry \xD7${Math.max(1, node.retryCount)} \xB7 ${shortModel}${sub}${pctSuffix}`;
+  }
+  if (node.phase === "ERROR_OR_QUOTA") {
+    return `\u26A0 Error \xB7 ${shortModel}${sub}${pctSuffix}`;
+  }
+  if (node.routingStatus === "mismatch_or_fallback") {
+    return `\u26A0 Fallback \xB7 ${shortModel}${sub}${pctSuffix}`;
+  }
+  if (node.phase === "BLOCKED_APPROVAL") {
+    return `\u23F8\uFE0F Blocked \xB7 ${shortModel}${sub}${pctSuffix}`;
+  }
+  if (node.phase === "TOOL_RUNNING") {
+    const toolName = sanitizeSingleLine(node.lastTool?.name || "tool");
+    return `\u{1F527} Tool: ${toolName} \xB7 ${shortModel}${sub}${pctSuffix}`;
+  }
+  if (node.phase === "STREAMING") {
+    return `\u26A1 ${shortModel}${sub}${pctSuffix}`;
+  }
+  if (node.phase === "THINKING" || node.phase === "PRE_FLIGHT") {
+    return `\u{1F9E0} ${shortModel}${sub}${pctSuffix}`;
+  }
+  return `\u26AA ${shortModel}${sub}${pctSuffix}`;
+}
+function formatStatusWaybar(view) {
+  const rawPct = view.quota?.gemini5h?.remainingPct;
+  const percentage = typeof rawPct === "number" && Number.isFinite(rawPct) ? Math.max(0, Math.min(100, Math.round(rawPct))) : 0;
+  const lines = [];
+  const node = view.activeNode;
+  if (node) {
+    lines.push(
+      `${sanitizeSingleLine(node.title)} | ${sanitizeSingleLine(node.requestedModel.displayName)} \u2794 ${sanitizeSingleLine(node.servedModel.displayName)} (${node.servedModel.effortTier})`
+    );
+    const phaseParts = [`Phase: ${node.phase}`];
+    if (node.phaseElapsedMs > 0 && node.phase !== "IDLE") {
+      phaseParts.push(formatDurationCompact(node.phaseElapsedMs));
+    }
+    if (node.streamingTokPerSec !== null && Number.isFinite(node.streamingTokPerSec)) {
+      phaseParts.push(`${node.streamingTokPerSec.toFixed(1)} tok/s`);
+    }
+    if (node.lastTool) {
+      const summary = node.lastTool.summary ? ` (${sanitizeSingleLine(node.lastTool.summary)})` : "";
+      phaseParts.push(`Tool: ${sanitizeSingleLine(node.lastTool.name)}${summary}`);
+    }
+    lines.push(phaseParts.join(" \xB7 "));
+    const ctxUsed = formatTokensCompact(node.contextWindow.estimatedTokensUsed);
+    const ctxMax = node.contextWindow.maxContextTokens > 0 ? formatTokensCompact(node.contextWindow.maxContextTokens) : "\u2014";
+    const ctxPct = node.contextWindow.maxContextTokens > 0 ? formatPct(node.contextWindow.pct, 1) : "\u2014";
+    lines.push(
+      `CTX: ${ctxUsed}/${ctxMax} (${ctxPct}) | Cache Hit: ${formatPct(node.cacheHitPct, 1)}`
+    );
+    const subnodes = view.treeNodes.filter((n) => n.cascadeId !== node.cascadeId && n.kind !== "root");
+    if (subnodes.length > 0) {
+      lines.push("Subagents:");
+      for (const sub of subnodes.slice(0, 6)) {
+        const label = sanitizeSingleLine(sub.role || sub.title);
+        lines.push(`  - ${label} | ${sanitizeSingleLine(sub.servedModel.displayName)} | ${sub.phase}`);
+      }
+    }
+  } else {
+    lines.push(`Model Pulse: No active conversation (${view.stateDir})`);
+  }
+  const g5h = view.quota?.gemini5h;
+  const gWk = view.quota?.geminiWeekly;
+  const tp5h = view.quota?.thirdParty5h;
+  lines.push(
+    `Gemini 5h: ${formatPct(g5h?.remainingPct, 1)} (reset ${g5h?.resetInLabel ?? "\u2014"}) | Weekly: ${formatPct(gWk?.remainingPct, 1)} | 3P 5h: ${formatPct(tp5h?.remainingPct, 1)}`
+  );
+  if (view.stale || !view.hostConnected) {
+    const ageLabel = view.staleAgeMs !== null ? `${formatDurationCompact(view.staleAgeMs)} ago` : "no live snapshot";
+    lines.push(`Stale: ${ageLabel}${view.snapshotUpdatedAt ? ` (${view.snapshotUpdatedAt})` : ""}`);
+  }
+  return {
+    text: formatWaybarText(view),
+    tooltip: lines.join("\n"),
+    class: view.statusClass,
+    percentage
+  };
+}
+function formatStatusTmux(view) {
+  if (view.statusClass === "disconnected") {
+    return "#[fg=#878580]Pulse: offline#[default]";
+  }
+  const node = view.activeNode;
+  const g5h = view.quota?.gemini5h;
+  const quotaStr = g5h ? `5h:${Math.round(g5h.remainingPct)}%` : "5h:\u2014";
+  if (!node) {
+    return `#[fg=#878580]\u26AA Pulse: idle#[default] #[fg=#cecdc3]${quotaStr}#[default]`;
+  }
+  let icon = "\u26AA";
+  switch (node.phase) {
+    case "PRE_FLIGHT":
+    case "THINKING":
+      icon = "\u{1F9E0}";
+      break;
+    case "STREAMING":
+      icon = "\u26A1";
+      break;
+    case "TOOL_RUNNING":
+      icon = "\u{1F527}";
+      break;
+    case "BLOCKED_APPROVAL":
+      icon = "\u23F8\uFE0F";
+      break;
+    case "ERROR_OR_QUOTA":
+      icon = "\u26A0";
+      break;
+    case "IDLE":
+    default:
+      icon = "\u26AA";
+      break;
+  }
+  const tierColor = TMUX_TIER_COLOR[node.servedModel.tier] ?? "#4385be";
+  const shortModel = sanitizeTmuxText(compactModelLabel(node.servedModel));
+  const parts = [`#[fg=${tierColor},bold]${icon} ${shortModel}#[default]`];
+  if (view.activeSubagentCount > 0) {
+    parts.push(`#[fg=#3aa99f]+${view.activeSubagentCount}sub#[default]`);
+  }
+  if (view.statusClass === "alert") {
+    const alertLabel = node.retryCount > 0 ? `\u26A0Retry\xD7${node.retryCount}` : node.routingStatus === "mismatch_or_fallback" ? "\u26A0Fallback" : node.phase === "ERROR_OR_QUOTA" ? "\u26A0Error" : node.contextWindow.level === "critical_85" ? `\u26A0CTX:${Math.round(node.contextWindow.pct)}%` : `\u26A0${quotaStr}`;
+    parts.push(`#[fg=#d14d41,bold]${alertLabel}#[default]`);
+    if (!alertLabel.includes("5h:")) {
+      parts.push(`#[fg=#cecdc3]${quotaStr}#[default]`);
+    }
+  } else if (view.statusClass === "warning") {
+    const warnLabel = node.phase === "BLOCKED_APPROVAL" ? "\u23F8Blocked" : node.contextWindow.level === "warn_70" ? `CTX:${Math.round(node.contextWindow.pct)}%` : quotaStr;
+    parts.push(`#[fg=#d0a215,bold]${warnLabel}#[default]`);
+    if (!warnLabel.includes("5h:")) {
+      parts.push(`#[fg=#cecdc3]${quotaStr}#[default]`);
+    }
+  } else if (view.statusClass === "idle") {
+    parts.push(`#[fg=#878580]${quotaStr}#[default]`);
+  } else {
+    parts.push(`#[fg=#cecdc3]${quotaStr}#[default]`);
+  }
+  return parts.join(" ");
+}
+function buildStatusJsonPayload(view) {
+  return {
+    schemaVersion: 1,
+    generatedAt: view.generatedAt,
+    hostConnected: view.hostConnected,
+    stale: view.stale,
+    staleAgeMs: view.staleAgeMs,
+    statusClass: view.statusClass,
+    activeConversationId: view.activeConversationId,
+    activeNode: view.activeNode,
+    activeSubagentCount: view.activeSubagentCount,
+    treeNodes: view.treeNodes,
+    fleetHeadline: view.fleetHeadline,
+    quota: view.quota,
+    warnings: view.warnings
+  };
+}
+function formatStatusJson(view, pretty = true) {
+  const payload = buildStatusJsonPayload(view);
+  return pretty ? JSON.stringify(payload, null, 2) : JSON.stringify(payload);
+}
+function formatStatusText(view) {
+  const g5h = view.quota?.gemini5h;
+  if (view.statusClass === "disconnected") {
+    const age = view.staleAgeMs !== null ? ` (stale ${formatDurationCompact(view.staleAgeMs)})` : "";
+    const cached = g5h ? ` | Cached Gemini 5h: ${formatPct(g5h.remainingPct, 1)} (${g5h.resetInLabel})` : "";
+    return `[Model Pulse] OFFLINE${age}${cached}`;
+  }
+  const node = view.activeNode;
+  if (!node) {
+    const quotaText2 = g5h ? `Gemini 5h: ${formatPct(g5h.remainingPct, 1)} (${g5h.resetInLabel})` : "Gemini 5h: \u2014";
+    return `[Model Pulse] IDLE | No active conversation | ${quotaText2}`;
+  }
+  let phaseLabel = node.phase;
+  if (node.phase === "STREAMING" && node.streamingTokPerSec !== null) {
+    phaseLabel = `${node.phase} ${node.streamingTokPerSec.toFixed(1)}t/s`;
+  } else if (node.phase !== "IDLE" && node.phase !== "ERROR_OR_QUOTA" && node.phaseElapsedMs > 0) {
+    phaseLabel = `${node.phase} ${formatDurationCompact(node.phaseElapsedMs)}`;
+  }
+  const modelIdTag = node.servedModel.responseModel || node.servedModel.modelEnum;
+  const ctxText = node.contextWindow.maxContextTokens > 0 ? formatPct(node.contextWindow.pct, 1) : "\u2014";
+  const quotaText = g5h ? `${formatPct(g5h.remainingPct, 1)} (${g5h.resetInLabel})` : "\u2014";
+  return `[Model Pulse] ${phaseLabel} | ${sanitizeSingleLine(node.servedModel.displayName)} [${sanitizeSingleLine(modelIdTag)}] | Subagents: ${view.activeSubagentCount} active | CTX ${ctxText} | Cache ${formatPct(node.cacheHitPct, 1)} | Gemini 5h: ${quotaText}`;
+}
+function formatStatusOutput(view, format, options = {}) {
+  switch (format) {
+    case "waybar":
+      return JSON.stringify(formatStatusWaybar(view));
+    case "tmux":
+      return formatStatusTmux(view);
+    case "json":
+      return formatStatusJson(view, !options.watch);
+    case "text":
+    default:
+      return formatStatusText(view);
+  }
+}
+function buildWatchDedupSignature(view, formatted, format) {
+  if (format !== "json") {
+    return formatted;
+  }
+  const payload = buildStatusJsonPayload(view);
+  return JSON.stringify({
+    ...payload,
+    generatedAt: "",
+    staleAgeMs: payload.stale ? "stale" : "fresh"
+  });
+}
+function parseStatusArgs(args) {
+  const opts = {
+    format: "text",
+    watch: false,
+    intervalMs: 1e3,
+    live: false
+  };
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--help" || arg === "-h") {
+      opts.help = true;
+      continue;
+    }
+    if (arg === "--watch" || arg === "-w") {
+      opts.watch = true;
+      continue;
+    }
+    if (arg === "--live") {
+      opts.live = true;
+      continue;
+    }
+    if (arg === "--format" || arg.startsWith("--format=")) {
+      const val = arg === "--format" ? args[++i] : arg.slice("--format=".length);
+      if (!val || !VALID_FORMATS2.has(val)) {
+        throw new Error(`Invalid --format "${val ?? ""}". Expected waybar | tmux | json | text.`);
+      }
+      opts.format = val;
+      continue;
+    }
+    if (arg === "--interval" || arg.startsWith("--interval=")) {
+      const raw = arg === "--interval" ? args[++i] : arg.slice("--interval=".length);
+      const parsed = Number(raw);
+      if (!raw || !Number.isFinite(parsed) || parsed <= 0) {
+        throw new Error(`Invalid --interval "${raw ?? ""}". Expected positive milliseconds.`);
+      }
+      opts.intervalMs = Math.max(MIN_WATCH_INTERVAL_MS, Math.trunc(parsed));
+      continue;
+    }
+    if (arg === "--conversation" || arg.startsWith("--conversation=")) {
+      const cid = arg === "--conversation" ? args[++i] : arg.slice("--conversation=".length);
+      if (!cid || !isValidUuid(cid)) {
+        throw new Error(`Invalid --conversation "${cid ?? ""}". Expected 36-character UUID.`);
+      }
+      opts.conversationId = cid;
+      continue;
+    }
+    if (arg === "--state-dir" || arg.startsWith("--state-dir=")) {
+      const dir = arg === "--state-dir" ? args[++i] : arg.slice("--state-dir=".length);
+      if (!dir) {
+        throw new Error("Missing path after --state-dir.");
+      }
+      opts.stateDir = dir;
+      continue;
+    }
+    throw new Error(`Unknown status option: ${arg}`);
+  }
+  return opts;
+}
+function getStatusHelpText() {
+  return [
+    "Usage: agy-pulse status [options]",
+    "",
+    "Options:",
+    "  --format <waybar|tmux|json|text>  Output format (default: text)",
+    "  --watch                           Stream deduplicated updates on state changes",
+    "  --interval <ms>                   Poll fallback interval in ms (default: 1000, min: 200)",
+    "  --conversation <uuid>             Target conversation UUID",
+    "  --live                            Force live read-only LS RPC refresh if env vars exist",
+    "  -h, --help                        Show this help message",
+    ""
+  ].join("\n");
+}
+async function runStatusCommand(args, io = {}) {
+  const stdout = io.stdout ?? process.stdout;
+  const stderr = io.stderr ?? process.stderr;
+  let opts;
+  try {
+    opts = parseStatusArgs(args);
+  } catch (err) {
+    stderr.write(`${err instanceof Error ? err.message : String(err)}
+`);
+    stderr.write(getStatusHelpText());
+    return 2;
+  }
+  if (opts.help) {
+    stdout.write(getStatusHelpText());
+    return 0;
+  }
+  const effectiveStateDir = opts.stateDir ?? io.stateDir;
+  const loadOnce = () => loadCliTelemetry({
+    conversationId: opts.conversationId,
+    live: opts.live,
+    stateDir: effectiveStateDir,
+    lsEnv: io.lsEnv,
+    fetchFn: io.fetchFn
+  });
+  if (!opts.watch) {
+    const view = await loadOnce();
+    const out = formatStatusOutput(view, opts.format, { watch: false });
+    stdout.write(`${out}
+`);
+    return 0;
+  }
+  const paths = getStatePaths(effectiveStateDir);
+  let lastEmittedSig = null;
+  let closed = false;
+  let watcher = null;
+  let pollTimer = null;
+  let debounceTimer = null;
+  let inFlight = false;
+  let pendingRefresh = false;
+  const emitIfChanged = async () => {
+    if (closed) return;
+    if (inFlight) {
+      pendingRefresh = true;
+      return;
+    }
+    inFlight = true;
+    try {
+      const view = await loadOnce();
+      if (closed) return;
+      const line = formatStatusOutput(view, opts.format, { watch: true });
+      const sig = buildWatchDedupSignature(view, line, opts.format);
+      if (sig !== lastEmittedSig) {
+        lastEmittedSig = sig;
+        stdout.write(`${line}
+`);
+      }
+      if (!watcher && (0, import_node_fs5.existsSync)(paths.stateDir)) {
+        attachWatcher();
+      }
+    } catch {
+    } finally {
+      inFlight = false;
+      if (pendingRefresh && !closed) {
+        pendingRefresh = false;
+        void emitIfChanged();
+      }
+    }
+  };
+  let onFinish = null;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (watcher) {
+      try {
+        watcher.close();
+      } catch {
+      }
+      watcher = null;
+    }
+    if (io.registerProcessSignals !== false) {
+      process.off("SIGINT", handleSignal);
+      process.off("SIGTERM", handleSignal);
+    }
+    io.signal?.removeEventListener("abort", handleSignal);
+    stdout.off("error", handleStdoutError);
+    onFinish?.();
+  };
+  const handleSignal = () => {
+    cleanup();
+  };
+  const handleStdoutError = (err) => {
+    if (err.code === "EPIPE") {
+      cleanup();
+    }
+  };
+  const scheduleDebouncedEmit = () => {
+    if (closed) return;
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+    }
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      void emitIfChanged();
+    }, WATCH_DEBOUNCE_MS);
+  };
+  const attachWatcher = () => {
+    if (closed || watcher || !(0, import_node_fs5.existsSync)(paths.stateDir)) {
+      return;
+    }
+    try {
+      watcher = (0, import_node_fs5.watch)(paths.stateDir, { persistent: true }, (_eventType, filename) => {
+        const name = filename ? String(filename) : "";
+        if (name && !WATCHED_FILES.has(name)) {
+          return;
+        }
+        scheduleDebouncedEmit();
+      });
+      watcher.on("error", () => {
+        try {
+          watcher?.close();
+        } catch {
+        }
+        watcher = null;
+      });
+    } catch {
+      watcher = null;
+    }
+  };
+  if (io.signal?.aborted) {
+    return 0;
+  }
+  await emitIfChanged();
+  attachWatcher();
+  return await new Promise((resolve2) => {
+    onFinish = () => resolve2(0);
+    pollTimer = setInterval(() => {
+      void emitIfChanged();
+    }, opts.intervalMs);
+    if (io.registerProcessSignals !== false) {
+      process.on("SIGINT", handleSignal);
+      process.on("SIGTERM", handleSignal);
+    }
+    io.signal?.addEventListener("abort", handleSignal, { once: true });
+    stdout.on("error", handleStdoutError);
+  });
 }
 
 // src/cli/statusline.ts
@@ -5153,7 +7138,7 @@ async function runStatuslineCommand(args, io = {}) {
 }
 
 // src/cli/main.ts
-var CLI_VERSION = "0.2.0";
+var CLI_VERSION = "0.3.0";
 var REQUIRED_PLUGIN_FILES = [
   "plugin.json",
   "hooks.json",
@@ -5175,6 +7160,7 @@ function getMainHelpText() {
     "  agy-pulse status [--format <waybar|tmux|json|text>] [--watch] [--interval <ms>] [--conversation <uuid>] [--live]",
     "  agy-pulse statusline [--layout <compact|two-line>] [--no-color] [--show-cost] [--state-dir <path>]",
     "  agy-pulse top [--interval <ms>] [--once] [--conversation <uuid>] [--sort <active-first|topology-tree>] [--no-color]",
+    "  agy-pulse report [--window <5h|24h|7d|30d>] [--group-by <project|model|cascade|day>] [--format <text|json|markdown>] [--cache-policy <auto|legacy|2027-01-12>] [--state-dir <path>]",
     "  agy-pulse config [get [key] | set <key> <value> | reset | path]",
     "  agy-pulse doctor [--json]",
     "  agy-pulse --version",
@@ -5401,6 +7387,7 @@ async function runConfigCommand(args, io = {}) {
     }
     const resetConfig = {
       ...DEFAULT_PULSE_USER_CONFIG,
+      pricingOverrides: {},
       smartThresholds: { ...DEFAULT_PULSE_USER_CONFIG.smartThresholds },
       pollIntervalsMs: { ...DEFAULT_PULSE_USER_CONFIG.pollIntervalsMs },
       updatedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -5416,12 +7403,12 @@ async function runConfigCommand(args, io = {}) {
   return 2;
 }
 function isExecutableFile(filePath) {
-  if (!(0, import_node_fs5.existsSync)(filePath)) return false;
+  if (!(0, import_node_fs6.existsSync)(filePath)) return false;
   try {
-    const st = (0, import_node_fs5.statSync)(filePath);
+    const st = (0, import_node_fs6.statSync)(filePath);
     if (!st.isFile()) return false;
     if (process.platform === "win32") return true;
-    (0, import_node_fs5.accessSync)(filePath, import_node_fs5.constants.X_OK);
+    (0, import_node_fs6.accessSync)(filePath, import_node_fs6.constants.X_OK);
     return true;
   } catch {
     return false;
@@ -5447,7 +7434,7 @@ function checkRuntime() {
 }
 function checkStateDir(overrideDir) {
   const paths = getStatePaths(overrideDir);
-  if (!(0, import_node_fs5.existsSync)(paths.stateDir)) {
+  if (!(0, import_node_fs6.existsSync)(paths.stateDir)) {
     return {
       id: "state_dir",
       status: "warn",
@@ -5456,7 +7443,7 @@ function checkStateDir(overrideDir) {
     };
   }
   try {
-    const st = (0, import_node_fs5.statSync)(paths.stateDir);
+    const st = (0, import_node_fs6.statSync)(paths.stateDir);
     if (!st.isDirectory()) {
       return {
         id: "state_dir",
@@ -5473,9 +7460,9 @@ function checkStateDir(overrideDir) {
       details: { stateDir: paths.stateDir }
     };
   }
-  const probePath = (0, import_node_path4.join)(paths.stateDir, "doctor-probe.tmp");
+  const probePath = (0, import_node_path5.join)(paths.stateDir, "doctor-probe.tmp");
   try {
-    (0, import_node_fs5.writeFileSync)(probePath, `${process.pid}
+    (0, import_node_fs6.writeFileSync)(probePath, `${process.pid}
 `, { encoding: "utf8", mode: 384 });
     return {
       id: "state_dir",
@@ -5483,8 +7470,8 @@ function checkStateDir(overrideDir) {
       message: `Writable state directory: ${paths.stateDir}`,
       details: {
         stateDir: paths.stateDir,
-        hasLiveSnapshot: (0, import_node_fs5.existsSync)(paths.liveSnapshot),
-        hasConfig: (0, import_node_fs5.existsSync)(paths.configPath)
+        hasLiveSnapshot: (0, import_node_fs6.existsSync)(paths.liveSnapshot),
+        hasConfig: (0, import_node_fs6.existsSync)(paths.configPath)
       }
     };
   } catch (err) {
@@ -5496,8 +7483,8 @@ function checkStateDir(overrideDir) {
     };
   } finally {
     try {
-      if ((0, import_node_fs5.existsSync)(probePath)) {
-        (0, import_node_fs5.unlinkSync)(probePath);
+      if ((0, import_node_fs6.existsSync)(probePath)) {
+        (0, import_node_fs6.unlinkSync)(probePath);
       }
     } catch {
     }
@@ -5539,8 +7526,8 @@ async function checkHostLs(lsEnv, fetchFn) {
 }
 function checkPluginInstall(overridePluginDir) {
   const envPluginDir = process.env.ANTIGRAVITY_PLUGIN_DIR?.trim();
-  const pluginDir = overridePluginDir?.trim() || envPluginDir || (0, import_node_path4.join)((0, import_node_os3.homedir)(), ".gemini", "config", "plugins", "antigravity-pulse");
-  if (!(0, import_node_fs5.existsSync)(pluginDir)) {
+  const pluginDir = overridePluginDir?.trim() || envPluginDir || (0, import_node_path5.join)((0, import_node_os4.homedir)(), ".gemini", "config", "plugins", "antigravity-pulse");
+  if (!(0, import_node_fs6.existsSync)(pluginDir)) {
     return {
       id: "plugin_install",
       status: "warn",
@@ -5548,8 +7535,8 @@ function checkPluginInstall(overridePluginDir) {
       details: { pluginDir, exists: false }
     };
   }
-  const forbiddenDirs = ["rules", ".agents"].filter((d) => (0, import_node_fs5.existsSync)((0, import_node_path4.join)(pluginDir, d)));
-  const forbiddenFiles = ["AGENTS.md"].filter((f) => (0, import_node_fs5.existsSync)((0, import_node_path4.join)(pluginDir, f)));
+  const forbiddenDirs = ["rules", ".agents"].filter((d) => (0, import_node_fs6.existsSync)((0, import_node_path5.join)(pluginDir, d)));
+  const forbiddenFiles = ["AGENTS.md"].filter((f) => (0, import_node_fs6.existsSync)((0, import_node_path5.join)(pluginDir, f)));
   if (forbiddenDirs.length > 0 || forbiddenFiles.length > 0) {
     return {
       id: "plugin_install",
@@ -5559,7 +7546,7 @@ function checkPluginInstall(overridePluginDir) {
     };
   }
   const missingFiles = REQUIRED_PLUGIN_FILES.filter(
-    (rel) => !(0, import_node_fs5.existsSync)((0, import_node_path4.join)(pluginDir, rel))
+    (rel) => !(0, import_node_fs6.existsSync)((0, import_node_path5.join)(pluginDir, rel))
   );
   if (missingFiles.length > 0) {
     return {
@@ -5578,10 +7565,10 @@ function checkPluginInstall(overridePluginDir) {
 }
 function checkLauncherLink(pathEnv, overridePluginDir) {
   const names = process.platform === "win32" ? ["agy-pulse.cmd", "agy-pulse.ps1"] : ["agy-pulse"];
-  const entries = (pathEnv ?? process.env.PATH ?? "").split(import_node_path4.delimiter).filter(Boolean);
+  const entries = (pathEnv ?? process.env.PATH ?? "").split(import_node_path5.delimiter).filter(Boolean);
   for (const dir of entries) {
     for (const name of names) {
-      const candidate = (0, import_node_path4.join)(dir, name);
+      const candidate = (0, import_node_path5.join)(dir, name);
       if (isExecutableFile(candidate)) {
         return {
           id: "launcher_link",
@@ -5593,10 +7580,10 @@ function checkLauncherLink(pathEnv, overridePluginDir) {
     }
   }
   const fallbackCandidates = [
-    ...overridePluginDir ? [(0, import_node_path4.join)(overridePluginDir, "bin", names[0])] : [],
-    (0, import_node_path4.join)((0, import_node_os3.homedir)(), ".local", "bin", names[0]),
-    (0, import_node_path4.resolve)((0, import_node_path4.dirname)(__filename), "..", "bin", names[0]),
-    (0, import_node_path4.resolve)((0, import_node_path4.dirname)(__filename), "..", "..", "bin", names[0])
+    ...overridePluginDir ? [(0, import_node_path5.join)(overridePluginDir, "bin", names[0])] : [],
+    (0, import_node_path5.join)((0, import_node_os4.homedir)(), ".local", "bin", names[0]),
+    (0, import_node_path5.resolve)((0, import_node_path5.dirname)(__filename), "..", "bin", names[0]),
+    (0, import_node_path5.resolve)((0, import_node_path5.dirname)(__filename), "..", "..", "bin", names[0])
   ];
   for (const candidate of fallbackCandidates) {
     if (isExecutableFile(candidate)) {
@@ -5717,6 +7704,13 @@ async function runCli(argv, io = {}) {
       lsEnv: io.lsEnv,
       fetchFn: io.fetchFn,
       registerProcessSignals: io.registerProcessSignals
+    });
+  }
+  if (command === "report") {
+    return runReportCommand(subArgs, {
+      stdout,
+      stderr,
+      stateDir: io.stateDir
     });
   }
   if (command === "config") {

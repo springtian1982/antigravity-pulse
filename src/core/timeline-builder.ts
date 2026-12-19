@@ -2,9 +2,11 @@ import type { GeneratorMetadataEntryRaw, TrajectoryStepRaw } from '../types/rpc'
 import type {
   CascadeNodeView,
   EffortTier,
+  ModelPricingEntry,
   OrchestratorSplitSummary,
   TimelineTurnItem,
 } from '../types/telemetry';
+import { computeTurnFinOpsMetrics } from './finops-calculator';
 import { computeCacheHitPct, parseDurationMs, toIntToken } from './formatters';
 import { type ModelCatalog, reconcileRequestedVsServed } from './model-catalog';
 import {
@@ -24,6 +26,10 @@ export interface BuildTimelineInput {
   modelCatalog: ModelCatalog;
   turnDeltaQuotaByKey?: Record<string, number>;
   stepsByCascade?: Record<string, TrajectoryStepRaw[]>;
+  stepOffsetByCascade?: Record<string, number>;
+  preview2027CachePricing?: boolean;
+  pricingOverrides?: Record<string, Partial<ModelPricingEntry>>;
+  cachePolicy?: 'auto' | 'legacy' | '2027-01-12';
 }
 
 export interface BuildTimelineResult {
@@ -89,6 +95,7 @@ function parseValidMs(iso: string | null | undefined): number | null {
 interface SortableTurnRecord {
   cascadeId: string;
   sortTimeMs: number;
+  turnTimestampMs: number | null;
   depth: number;
   spawnStepIndex: number;
   roleKey: string;
@@ -263,6 +270,7 @@ export function buildTimelineTurns(input: BuildTimelineInput): BuildTimelineResu
       records.push({
         cascadeId,
         sortTimeMs,
+        turnTimestampMs: parsedTs.ms,
         depth,
         spawnStepIndex,
         roleKey,
@@ -314,6 +322,8 @@ export function buildTimelineTurns(input: BuildTimelineInput): BuildTimelineResu
   records.sort(compareSortableTurnsAsc);
 
   const prevServedKeyByCascade = new Map<string, string>();
+  const prevTurnTsMsByCascade = new Map<string, number | null>();
+  const prevTurnCacheReadByCascade = new Map<string, number | null>();
   const chronologicalTurns: TimelineTurnItem[] = records.map((rec, idx) => {
     const servedKey = (
       rec.turn.responseModel ||
@@ -327,10 +337,33 @@ export function buildTimelineTurns(input: BuildTimelineInput): BuildTimelineResu
     const routingChangedFromPrevTurn = hadPrev && prevKey !== servedKey;
     prevServedKeyByCascade.set(rec.cascadeId, servedKey);
 
+    const prevTurnTsMs = prevTurnTsMsByCascade.get(rec.cascadeId) ?? null;
+    const prevTurnCacheReadTokens = prevTurnCacheReadByCascade.get(rec.cascadeId) ?? null;
+    const turnFinOps = computeTurnFinOpsMetrics({
+      responseModel: rec.turn.responseModel,
+      modelDisplayName: rec.turn.servedModelDisplayName,
+      tier: rec.turn.tier,
+      inputTokens: rec.turn.inputTokens,
+      cacheReadTokens: rec.turn.cacheReadTokens,
+      outputTokens: rec.turn.outputTokens,
+      thinkingOutputTokens: rec.turn.thinkingOutputTokens,
+      responseOutputTokens: rec.turn.responseOutputTokens,
+      thinkingRatioPct: rec.turn.thinkingRatioPct,
+      tsMs: rec.turnTimestampMs,
+      prevTurnTsMs,
+      prevTurnCacheReadTokens,
+      policyMode: input.cachePolicy ?? 'auto',
+      preview2027CachePricing: input.preview2027CachePricing,
+      pricingOverrides: input.pricingOverrides,
+    });
+    prevTurnTsMsByCascade.set(rec.cascadeId, rec.turnTimestampMs);
+    prevTurnCacheReadByCascade.set(rec.cascadeId, rec.turn.cacheReadTokens);
+
     return {
       turnIndex: idx + 1,
       ...rec.turn,
       routingChangedFromPrevTurn,
+      turnFinOps,
     };
   });
 
@@ -348,9 +381,18 @@ export function buildTimelineTurns(input: BuildTimelineInput): BuildTimelineResu
   const splitByCascade = new Map<string, OrchestratorSplitSummary>();
   for (const [cid, indices] of indicesByCascade.entries()) {
     const steps = input.stepsByCascade?.[cid];
+    const rawStepOffset = input.stepOffsetByCascade?.[cid];
+    const stepOffset =
+      typeof rawStepOffset === 'number' && Number.isFinite(rawStepOffset) && rawStepOffset > 0
+        ? Math.trunc(rawStepOffset)
+        : 0;
     const signals: TurnBoundarySignalInput[] = indices.map((recIdx) => {
       const rec = records[recIdx];
-      const stepSig = extractTurnStepSignals(steps, rec.turn.stepIndices);
+      const localIndices =
+        stepOffset > 0
+          ? rec.turn.stepIndices.map((sIdx) => sIdx - stepOffset)
+          : rec.turn.stepIndices;
+      const stepSig = extractTurnStepSignals(steps, localIndices);
       return {
         cascadeId: cid,
         requestedRaw: rec.requestedRaw,

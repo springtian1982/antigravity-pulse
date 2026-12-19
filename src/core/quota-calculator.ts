@@ -7,6 +7,7 @@ import type {
   QuotaSummaryView,
   SmartGovernanceBanner,
 } from '../types/telemetry';
+import { detectBillingRegime, type DetectBillingRegimeInput } from './billing-regime';
 
 export interface QuotaBurnSample {
   tsMs: number;
@@ -230,13 +231,28 @@ function toBucketView(
 ): QuotaBucketView {
   const bucketId = (rawBucket.bucketId ?? '').trim();
   const displayName = (rawBucket.displayName ?? bucketId) || 'Quota';
-  const rawFraction =
+  const hasNumericFraction =
     typeof rawBucket.remainingFraction === 'number' &&
-    Number.isFinite(rawBucket.remainingFraction)
-      ? rawBucket.remainingFraction
-      : 0;
+    Number.isFinite(rawBucket.remainingFraction);
+  const rawFraction = hasNumericFraction ? rawBucket.remainingFraction! : 0;
   const remainingFraction = Math.min(1, Math.max(0, rawFraction));
   const remainingPct = remainingFraction * 100;
+
+  let remainingAmount: number | null | undefined;
+  let hasAmountWithoutFraction = false;
+  if (rawBucket.remainingAmount !== undefined) {
+    const parsedAmount =
+      typeof rawBucket.remainingAmount === 'number'
+        ? rawBucket.remainingAmount
+        : typeof rawBucket.remainingAmount === 'string' && rawBucket.remainingAmount.trim() !== ''
+          ? Number(rawBucket.remainingAmount.trim())
+          : Number.NaN;
+    remainingAmount = Number.isFinite(parsedAmount) && parsedAmount >= 0 ? parsedAmount : null;
+    if (!hasNumericFraction) {
+      hasAmountWithoutFraction = true;
+    }
+  }
+
   const resetTime = rawBucket.resetTime ?? null;
   const { resetInSeconds, resetInLabel } = formatResetCountdown(resetTime, nowMs);
   const inferredWindow =
@@ -249,11 +265,12 @@ function toBucketView(
     displayName,
     window: inferredWindow,
     remainingFraction,
+    ...(remainingAmount !== undefined ? { remainingAmount } : {}),
     remainingPct,
     resetTime,
     resetInSeconds,
     resetInLabel,
-    isLowAlert: remainingPct < 15,
+    isLowAlert: hasAmountWithoutFraction ? false : remainingPct < 15,
   };
 }
 
@@ -263,7 +280,8 @@ export function normalizeQuotaSummary(
   activeTreeNodeIds: string[] = [],
   fetchedAt: string = new Date().toISOString(),
   burnSamples: QuotaBurnSample[] = [],
-  activeCascades?: CascadeActivitySignal[]
+  activeCascades?: CascadeActivitySignal[],
+  billingInput?: Omit<DetectBillingRegimeInput, 'quotaRaw' | 'quotaBuckets'>
 ): NormalizeQuotaResult {
   const parsedMs = Date.parse(fetchedAt);
   const nowMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
@@ -324,6 +342,11 @@ export function normalizeQuotaSummary(
   }
 
   const burnRate5hPctPerMin = computeBurnRate5hPctPerMin(burnSamples, nowMs);
+  const billingRegime = detectBillingRegime({
+    quotaRaw: raw,
+    quotaBuckets: buckets,
+    ...(billingInput ?? {}),
+  });
 
   return {
     quota: {
@@ -335,6 +358,7 @@ export function normalizeQuotaSummary(
       thirdPartyWeekly,
       treeNetDelta5hPct,
       burnRate5hPctPerMin,
+      billingRegime,
     },
     cascadeBaselines,
   };
@@ -371,7 +395,7 @@ export function evaluateSmartGovernanceBanner(
   const burnSuffix =
     burnRatePctPerMin !== null && Number.isFinite(burnRatePctPerMin) && burnRatePctPerMin > 0
       ? `预计每分钟消耗 ~${burnRatePctPerMin.toFixed(1)}% 5h 配额`
-      : '建议将探索类子代理切换为 Argon / Flash';
+      : '建议将探索类子代理切换为 Helium / Flash';
 
   return {
     active: true,

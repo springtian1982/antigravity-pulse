@@ -1025,4 +1025,177 @@ describe('mcp/server tools — compute budget, preferences, status cards & optio
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('RTM-41/42: pulse_get_compute_budget populates required BillingRegimeId and enforces BYOK/Workspace/trial honesty', async () => {
+    const nowMs = Date.parse('2026-12-19T10:00:10.000Z');
+    const stateDir = makeTempDir('pulse-mcp-billing-');
+    const generatedAt = new Date(nowMs).toISOString();
+
+    const writeRegimeSnapshot = (quota: QuotaSummaryView | null, node?: CascadeNodeView) => {
+      const nodesByCascadeId: Record<string, CascadeNodeView> = node ? { [node.cascadeId]: node } : {};
+      const fallbackQuota = quota ?? makeQuota(null);
+      writeJsonAtomic(getStatePaths(stateDir).liveSnapshot, {
+        schemaVersion: 1,
+        updatedAt: generatedAt,
+        hostConnected: true,
+        activeConversationId: node?.cascadeId ?? null,
+        nodesByCascadeId,
+        fleet: {
+          etag: 'regime-etag',
+          generatedAt,
+          hostConnected: true,
+          activeHeadline: { runningRoots: 1, runningSubagents: 0, totalRunningNodes: 1, modelHistogram: [] },
+          projects: [],
+          topQuotaBurners: [],
+          quota: fallbackQuota,
+        },
+        quota: fallbackQuota,
+      } satisfies LiveSnapshotFile);
+    };
+
+    // 1. consumer_metered
+    writeRegimeSnapshot(makeQuota(80), makeNode(CID_1));
+    const consumer = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', {}, undefined, {
+        stateDir,
+        env: {},
+        nowMs: () => nowMs,
+      })
+    );
+    assert.equal(consumer.billingRegime, 'consumer_metered');
+    assert.equal(consumer.quota.resetInLabel, '2h 0m');
+
+    // 2. byok_gemini_api (via GEMINI_API_KEY env with empty quota buckets)
+    writeRegimeSnapshot(
+      {
+        fetchedAt: generatedAt,
+        buckets: [],
+        gemini5h: null,
+        geminiWeekly: null,
+        thirdParty5h: null,
+        thirdPartyWeekly: null,
+        treeNetDelta5hPct: null,
+        burnRate5hPctPerMin: null,
+      },
+      makeNode(CID_1)
+    );
+    const byok = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', {}, undefined, {
+        stateDir,
+        env: { GEMINI_API_KEY: 'dummy-sentinel-key-value' },
+        nowMs: () => nowMs,
+      })
+    );
+    assert.equal(byok.billingRegime, 'byok_gemini_api');
+    assert.equal(byok.quota.resetInLabel, null);
+    assert.equal(byok.quota.gemini5hRemainingPct, null);
+    assert.equal(byok.crossFamilyFallbackSuggested, false);
+    assert.ok(byok.warnings.some((w) => /no automatic fallback/i.test(w)));
+    assert.ok(byok.warnings.some((w) => /claude.*unavailable/i.test(w)));
+    assert.equal(JSON.stringify(byok).includes('dummy-sentinel-key-value'), false);
+
+    // 3. workspace_shared_team
+    writeRegimeSnapshot(
+      {
+        fetchedAt: generatedAt,
+        buckets: [
+          {
+            bucketId: 'teams-shared',
+            groupId: 'gemini-teams',
+            displayName: 'Gemini Teams Quota',
+            window: '5h',
+            remainingFraction: 0.65,
+            remainingPct: 65,
+            resetTime: '2026-12-19T12:00:00.000Z',
+            resetInSeconds: 7200,
+            resetInLabel: '2h 0m',
+            isLowAlert: false,
+          },
+        ],
+        gemini5h: null,
+        geminiWeekly: null,
+        thirdParty5h: null,
+        thirdPartyWeekly: null,
+        treeNetDelta5hPct: null,
+        burnRate5hPctPerMin: null,
+      },
+      makeNode(CID_1)
+    );
+    const team = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', {}, undefined, {
+        stateDir,
+        env: {},
+        nowMs: () => nowMs,
+      })
+    );
+    assert.equal(team.billingRegime, 'workspace_shared_team');
+    assert.equal(team.quota.resetInLabel, null);
+    assert.equal(team.bottleneckBucket, null);
+    assert.equal(/one\.google\.com\/ai\/credits|\/credits\b|\d+[hm]\s+\d*m?|Reset:/i.test(JSON.stringify(team)), false);
+
+    // 4. workspace_or_gcp_payg
+    writeRegimeSnapshot(
+      {
+        fetchedAt: generatedAt,
+        buckets: [],
+        gemini5h: null,
+        geminiWeekly: null,
+        thirdParty5h: null,
+        thirdPartyWeekly: null,
+        treeNetDelta5hPct: null,
+        burnRate5hPctPerMin: null,
+      },
+      makeNode(CID_1)
+    );
+    const payg = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', {}, undefined, {
+        stateDir,
+        env: { AGY_ADC_AUTH: 'true' },
+        nowMs: () => nowMs,
+      })
+    );
+    assert.equal(payg.billingRegime, 'workspace_or_gcp_payg');
+    assert.equal(payg.quota.resetInLabel, null);
+    assert.equal(/one\.google\.com\/ai\/credits|\/credits\b|\d+[hm]\s+\d*m?|Reset:/i.test(JSON.stringify(payg)), false);
+
+    // 5. count_metered_or_trial (remainingAmount: 42, zero false 0.0% CRITICAL alert)
+    const trialBucket = {
+      bucketId: 'gemini-5h',
+      groupId: 'trial',
+      displayName: 'Trial Credits',
+      window: '5h',
+      remainingFraction: 0,
+      remainingAmount: 42,
+      remainingPct: 0,
+      resetTime: null,
+      resetInSeconds: null,
+      resetInLabel: '—',
+      isLowAlert: false,
+    };
+    writeRegimeSnapshot(
+      {
+        fetchedAt: generatedAt,
+        buckets: [trialBucket],
+        gemini5h: trialBucket,
+        geminiWeekly: null,
+        thirdParty5h: null,
+        thirdPartyWeekly: null,
+        treeNetDelta5hPct: null,
+        burnRate5hPctPerMin: null,
+      },
+      makeNode(CID_1)
+    );
+    const trial = parseToolPayload<ComputeBudgetAdvice>(
+      await dispatchToolCall('pulse_get_compute_budget', {}, undefined, {
+        stateDir,
+        env: {},
+        nowMs: () => nowMs,
+      })
+    );
+    assert.equal(trial.billingRegime, 'count_metered_or_trial');
+    assert.equal(trial.recommendedSubagentModel, 'inherit');
+    assert.equal(trial.quota.resetInLabel, null);
+    assert.equal(trial.warnings.some((w) => /CRITICAL/i.test(w)), false);
+    assert.ok(trial.reason.includes('42 remaining'));
+  });
 });

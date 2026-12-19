@@ -12,11 +12,12 @@ import {
 import { getStatePaths } from '../state/state-dir';
 import type { PulseUserConfig } from '../types/telemetry';
 import type { CliLsEnv } from './snapshot-reader';
+import { runReportCommand } from './report';
 import { runStatusCommand } from './status-formatter';
 import { runStatuslineCommand } from './statusline';
 import { runTopCommand } from './top-tui';
 
-export const CLI_VERSION = '0.2.0';
+export const CLI_VERSION = '0.3.0';
 
 export type DoctorCheckId =
   | 'runtime'
@@ -78,6 +79,7 @@ export function getMainHelpText(): string {
     '  agy-pulse status [--format <waybar|tmux|json|text>] [--watch] [--interval <ms>] [--conversation <uuid>] [--live]',
     '  agy-pulse statusline [--layout <compact|two-line>] [--no-color] [--show-cost] [--state-dir <path>]',
     '  agy-pulse top [--interval <ms>] [--once] [--conversation <uuid>] [--sort <active-first|topology-tree>] [--no-color]',
+    '  agy-pulse report [--window <5h|24h|7d|30d>] [--group-by <project|model|cascade|day>] [--format <text|json|markdown>] [--cache-policy <auto|legacy|2027-01-12>] [--state-dir <path>]',
     '  agy-pulse config [get [key] | set <key> <value> | reset | path]',
     '  agy-pulse doctor [--json]',
     '  agy-pulse --version',
@@ -333,6 +335,7 @@ export async function runConfigCommand(
     }
     const resetConfig: PulseUserConfig = {
       ...DEFAULT_PULSE_USER_CONFIG,
+      pricingOverrides: {},
       smartThresholds: { ...DEFAULT_PULSE_USER_CONFIG.smartThresholds },
       pollIntervalsMs: { ...DEFAULT_PULSE_USER_CONFIG.pollIntervalsMs },
       updatedAt: new Date().toISOString(),
@@ -694,6 +697,14 @@ export async function runCli(
       lsEnv: io.lsEnv,
       fetchFn: io.fetchFn,
       registerProcessSignals: io.registerProcessSignals,
+    });
+  }
+
+  if (command === 'report') {
+    return runReportCommand(subArgs, {
+      stdout,
+      stderr,
+      stateDir: io.stateDir,
     });
   }
 

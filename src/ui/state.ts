@@ -129,6 +129,7 @@ function mountFleetUi(root: HTMLElement): () => void {
     activeWorkspaceUris: [],
     statusMessage: null,
     isLoading: true,
+    burnerSortMode: undefined,
   };
 
   let view: FleetViewController;
@@ -251,6 +252,13 @@ function mountFleetUi(root: HTMLElement): () => void {
         renderCurrent();
       });
     },
+    onSetBurnerSortMode(mode) {
+      if (uiState.burnerSortMode === mode) {
+        return;
+      }
+      uiState.burnerSortMode = mode;
+      renderCurrent();
+    },
   });
 
   if (typeof window.sidecar?.getWorkspaceUris === 'function') {
@@ -365,6 +373,7 @@ export function mountPulseUi(root: HTMLElement): () => void {
       timelineAbort.abort();
       timelineAbort = null;
     }
+    uiState.timelineLoading = false;
     timelineEpoch += 1;
   };
 
@@ -428,8 +437,9 @@ export function mountPulseUi(root: HTMLElement): () => void {
     return uiState.timelineScope ?? lastSnapshot?.config.timelineScope ?? null;
   };
 
-  const pollTimelineOnce = async () => {
-    if (disposed || paused || uiState.activeTab !== 'timeline') {
+  const pollTimelineOnce = async (opts?: { forceOneShot?: boolean }) => {
+    const forceOneShot = Boolean(opts?.forceOneShot);
+    if (disposed || paused || (!forceOneShot && uiState.activeTab !== 'timeline')) {
       return;
     }
     if (timelineAbort) {
@@ -463,14 +473,22 @@ export function mountPulseUi(root: HTMLElement): () => void {
         method: 'GET',
         signal: abortController.signal,
       });
-      if (disposed || epoch !== timelineEpoch || uiState.activeTab !== 'timeline') {
+      if (
+        disposed ||
+        epoch !== timelineEpoch ||
+        (!forceOneShot && uiState.activeTab !== 'timeline')
+      ) {
         return;
       }
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
       const payload = (await response.json()) as TimelineSnapshotResponse | UnchangedEtagResponse;
-      if (disposed || epoch !== timelineEpoch || uiState.activeTab !== 'timeline') {
+      if (
+        disposed ||
+        epoch !== timelineEpoch ||
+        (!forceOneShot && uiState.activeTab !== 'timeline')
+      ) {
         return;
       }
       if ('unchanged' in payload && payload.unchanged === true) {
@@ -494,7 +512,7 @@ export function mountPulseUi(root: HTMLElement): () => void {
         abortController.signal.aborted ||
         disposed ||
         epoch !== timelineEpoch ||
-        uiState.activeTab !== 'timeline'
+        (!forceOneShot && uiState.activeTab !== 'timeline')
       ) {
         return;
       }
@@ -506,7 +524,9 @@ export function mountPulseUi(root: HTMLElement): () => void {
       if (timelineAbort === abortController) {
         timelineAbort = null;
       }
-      scheduleNextTimelinePoll();
+      if (!forceOneShot) {
+        scheduleNextTimelinePoll();
+      }
     }
   };
 
@@ -562,6 +582,14 @@ export function mountPulseUi(root: HTMLElement): () => void {
           uiState.timelineLoading = true;
           void pollTimelineOnce();
         }
+      } else if (
+        payload.quota.billingRegime &&
+        !payload.quota.billingRegime.showConsumerCountdowns &&
+        !uiState.timelineSnapshot &&
+        !uiState.timelineLoading
+      ) {
+        uiState.timelineLoading = true;
+        void pollTimelineOnce({ forceOneShot: true });
       }
     } catch (err) {
       if (abortController.signal.aborted || disposed) {
@@ -586,7 +614,11 @@ export function mountPulseUi(root: HTMLElement): () => void {
     patch: Partial<
       Pick<
         PulseUserConfig,
-        'hudSortMode' | 'inlineStampMode' | 'timelineScope' | 'stampOnOrchestratorHandoff'
+        | 'hudSortMode'
+        | 'inlineStampMode'
+        | 'timelineScope'
+        | 'stampOnOrchestratorHandoff'
+        | 'preview2027CachePricing'
       >
     >
   ) => {
@@ -604,6 +636,9 @@ export function mountPulseUi(root: HTMLElement): () => void {
       };
     }
     currentEtag = null;
+    if ('preview2027CachePricing' in patch) {
+      timelineEtag = null;
+    }
     uiState.isUpdatingConfig = true;
     uiState.statusMessage = null;
     renderCurrent();
@@ -632,6 +667,9 @@ export function mountPulseUi(root: HTMLElement): () => void {
       uiState.isUpdatingConfig = false;
       renderCurrent();
       void pollOnce();
+      if ('preview2027CachePricing' in patch && !paused) {
+        void pollTimelineOnce({ forceOneShot: uiState.activeTab !== 'timeline' });
+      }
     } catch (err) {
       if (disposed) {
         return;
@@ -711,6 +749,15 @@ export function mountPulseUi(root: HTMLElement): () => void {
           if (!paused) {
             void pollTimelineOnce();
           }
+        } else if (tab === 'quota') {
+          clearTimelineTimerAndAbort();
+          if (!uiState.timelineSnapshot && !uiState.timelineLoading && !paused) {
+            uiState.timelineLoading = true;
+            renderCurrent();
+            void pollTimelineOnce({ forceOneShot: true });
+          } else {
+            renderCurrent();
+          }
         } else {
           clearTimelineTimerAndAbort();
           renderCurrent();
@@ -754,6 +801,10 @@ export function mountPulseUi(root: HTMLElement): () => void {
     onToggleHandoffStamp() {
       const current = Boolean(lastSnapshot?.config.stampOnOrchestratorHandoff);
       void applyConfigPatch({ stampOnOrchestratorHandoff: !current });
+    },
+    onToggle2027Pricing() {
+      const current = Boolean(lastSnapshot?.config.preview2027CachePricing);
+      void applyConfigPatch({ preview2027CachePricing: !current });
     },
   });
 

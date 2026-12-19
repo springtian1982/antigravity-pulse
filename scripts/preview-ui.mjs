@@ -13,7 +13,31 @@ const SIDECAR_DIR = path.join(REPO_ROOT, 'sidecars', 'pulse_cockpit');
 const STRICT_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors *";
 const UUID_REGEX = /^[0-9a-f-]{36}$/i;
-const VALID_SCENARIOS = new Set(['dense', 'alert', 'idle', 'live', 'orchestrator']);
+const VALID_SCENARIOS = new Set([
+  'dense',
+  'alert',
+  'idle',
+  'live',
+  'orchestrator',
+  'byok',
+  'workspace-team',
+  'payg',
+  'count-trial',
+  'finops-cache-bust',
+]);
+
+const SCENARIO_ALIASES = new Map([
+  ['workspace_team', 'workspace-team'],
+  ['count_trial', 'count-trial'],
+  ['finops_2027', 'finops-cache-bust'],
+]);
+
+function normalizeScenarioName(raw) {
+  if (typeof raw !== 'string') return '';
+  const lower = raw.trim().toLowerCase();
+  const mapped = SCENARIO_ALIASES.get(lower) || lower;
+  return VALID_SCENARIOS.has(mapped) ? mapped : '';
+}
 
 function parsePortValue(raw) {
   if (typeof raw !== 'string' || raw.trim() === '') {
@@ -44,16 +68,16 @@ function resolvePort(argv) {
 function resolveScenario(argv) {
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--scenario' && i + 1 < argv.length) {
-      const val = argv[i + 1].trim().toLowerCase();
-      if (VALID_SCENARIOS.has(val)) return val;
+      const normalized = normalizeScenarioName(argv[i + 1]);
+      if (normalized) return normalized;
     }
     if (argv[i].startsWith('--scenario=')) {
-      const val = argv[i].slice('--scenario='.length).trim().toLowerCase();
-      if (VALID_SCENARIOS.has(val)) return val;
+      const normalized = normalizeScenarioName(argv[i].slice('--scenario='.length));
+      if (normalized) return normalized;
     }
   }
-  const envScenario = (process.env.PREVIEW_SCENARIO || '').trim().toLowerCase();
-  return VALID_SCENARIOS.has(envScenario) ? envScenario : 'dense';
+  const envScenario = normalizeScenarioName(process.env.PREVIEW_SCENARIO || '');
+  return envScenario || 'dense';
 }
 
 const CIDS = {
@@ -131,6 +155,125 @@ function makeNode(overrides) {
     childrenIds: [],
   };
   return { ...base, ...overrides };
+}
+
+const PREVIEW_PRICING = {
+  'gemini-4-carbon': { in: 4.0, out: 20.0, readMult: 0.05, estimated: false },
+  'gemini-4-neon': { in: 3.0, out: 15.0, readMult: 0.05, estimated: false },
+  'gemini-helium': { in: 1.5, out: 7.5, readMult: 0.05, estimated: false },
+  'gemini-3.5-flash-lite': { in: 0.25, out: 1.5, readMult: 0.05, estimated: true },
+  'claude-opus-5-5': { in: 15.0, out: 75.0, readMult: 0.1, estimated: true },
+};
+
+function roundUsd8(v) {
+  const r = Math.round(v * 1e8) / 1e8;
+  return Object.is(r, -0) ? 0 : r;
+}
+
+function computePreviewTurnFinOps({
+  modelKey,
+  tier,
+  inputTokens,
+  cacheReadTokens,
+  outputTokens,
+  responseOutputTokens,
+  thinkingRatioPct,
+  policy,
+  interTurnGapMs = null,
+  cacheBustKind = 'none',
+}) {
+  const p = PREVIEW_PRICING[modelKey] || PREVIEW_PRICING['gemini-helium'];
+  const writeMult = policy === '2027-01-12' ? 1.25 : 1.0;
+  const writeCostUsd = (inputTokens / 1e6) * p.in * writeMult;
+  const readCostUsd = (cacheReadTokens / 1e6) * p.in * p.readMult;
+  const outputCostUsd = (outputTokens / 1e6) * p.out;
+  const shadowCostUsd = writeCostUsd + readCostUsd + outputCostUsd;
+  const noCacheUsd = ((inputTokens + cacheReadTokens) / 1e6) * p.in;
+  const cacheSavedUsd = noCacheUsd - (writeCostUsd + readCostUsd);
+  const isStrictApexOverthinking =
+    tier === 'apex' && thinkingRatioPct >= 80 && responseOutputTokens <= 500 && outputTokens > 0;
+  let estimatedHeliumSavingsUsd = 0;
+  if (isStrictApexOverthinking) {
+    const h = PREVIEW_PRICING['gemini-helium'];
+    const hCost =
+      (inputTokens / 1e6) * h.in * writeMult +
+      (cacheReadTokens / 1e6) * h.in * h.readMult +
+      (outputTokens / 1e6) * h.out;
+    estimatedHeliumSavingsUsd = Math.max(0, shadowCostUsd - hCost);
+  }
+  return {
+    modelKey,
+    cachePolicyApplied: policy,
+    writeCostUsd: roundUsd8(writeCostUsd),
+    readCostUsd: roundUsd8(readCostUsd),
+    outputCostUsd: roundUsd8(outputCostUsd),
+    shadowCostUsd: roundUsd8(shadowCostUsd),
+    cacheSavedUsd: roundUsd8(cacheSavedUsd),
+    interTurnGapMs,
+    cacheBustKind,
+    isStrictApexOverthinking,
+    estimatedHeliumSavingsUsd: roundUsd8(estimatedHeliumSavingsUsd),
+    pricingEstimated: Boolean(p.estimated),
+  };
+}
+
+function summarizePreviewFinOps(turns, windowLabel, cachePolicy) {
+  let totalIn = 0;
+  let totalCache = 0;
+  let totalShadowCostUsd = 0;
+  let totalCacheSavedUsd = 0;
+  let ttlColdRewriteCount = 0;
+  let prefixMutationBustCount = 0;
+  let overthinkingTurnCount = 0;
+  let estimatedHeliumSavingsUsd = 0;
+  let plannerShadowCostUsd = 0;
+  let executorShadowCostUsd = 0;
+  let hasEstimatedPricing = false;
+  for (const t of turns) {
+    const f = t.turnFinOps;
+    if (!f) continue;
+    totalIn += t.inputTokens || 0;
+    totalCache += t.cacheReadTokens || 0;
+    totalShadowCostUsd += f.shadowCostUsd;
+    totalCacheSavedUsd += f.cacheSavedUsd;
+    if (f.cacheBustKind === 'ttl_cold_rewrite') ttlColdRewriteCount += 1;
+    if (f.cacheBustKind === 'prefix_mutation_bust') prefixMutationBustCount += 1;
+    if (f.isStrictApexOverthinking) {
+      overthinkingTurnCount += 1;
+      estimatedHeliumSavingsUsd += f.estimatedHeliumSavingsUsd;
+    }
+    if (t.orchestratorRole === 'planner') plannerShadowCostUsd += f.shadowCostUsd;
+    if (t.orchestratorRole === 'executor') executorShadowCostUsd += f.shadowCostUsd;
+    if (f.pricingEstimated) hasEstimatedPricing = true;
+  }
+  return {
+    windowLabel,
+    cachePolicy,
+    totalShadowCostUsd: roundUsd8(totalShadowCostUsd),
+    totalCacheSavedUsd: roundUsd8(totalCacheSavedUsd),
+    avgCacheHitPct: totalIn + totalCache > 0 ? (totalCache / (totalIn + totalCache)) * 100 : 0,
+    ttlColdRewriteCount,
+    prefixMutationBustCount,
+    overthinkingTurnCount,
+    estimatedHeliumSavingsUsd: roundUsd8(estimatedHeliumSavingsUsd),
+    plannerShadowCostUsd: roundUsd8(plannerShadowCostUsd),
+    executorShadowCostUsd: roundUsd8(executorShadowCostUsd),
+    hasEstimatedPricing,
+  };
+}
+
+function makeNonConsumerQuota(billingRegime, buckets = []) {
+  return {
+    fetchedAt: PREVIEW_BASE_ISO,
+    buckets,
+    gemini5h: null,
+    geminiWeekly: null,
+    thirdParty5h: null,
+    thirdPartyWeekly: null,
+    treeNetDelta5hPct: null,
+    burnRate5hPctPerMin: null,
+    billingRegime,
+  };
 }
 
 function makeQuota({ gemini5hPct, gemini5hLabel, isLowAlert, treeDelta, burnRate }, nowIso) {
@@ -297,7 +440,7 @@ function buildScenarioSnapshot(scenario, liveStep, config, requestedCid, nowIso)
         heavyConcurrentCount: 3,
         gemini5hRemainingPct: 14.2,
         estimatedBurnPctPerMin: 1.45,
-        message: '3 个 Apex 节点并发消耗 5h 配额 (14.2%)，建议将探索节点切换为 Argon / Flash',
+        message: '3 个 Apex 节点并发消耗 5h 配额 (14.2%)，建议将探索节点切换为 Helium / Flash',
       },
       quota: makeQuota(
         {
@@ -583,6 +726,273 @@ function buildScenarioSnapshot(scenario, liveStep, config, requestedCid, nowIso)
         nowIso
       ),
       config,
+      warnings: [],
+    };
+  }
+
+  if (
+    scenario === 'byok' ||
+    scenario === 'workspace-team' ||
+    scenario === 'payg' ||
+    scenario === 'count-trial' ||
+    scenario === 'finops-cache-bust'
+  ) {
+    const isFinOps = scenario === 'finops-cache-bust';
+    const effectiveConfig = isFinOps
+      ? {
+          ...config,
+          preview2027CachePricing:
+            finopsPreviewPricingOverride !== null ? finopsPreviewPricingOverride : true,
+        }
+      : config;
+
+    const plannerRoot = makeNode({
+      title: isFinOps ? '2027 Implicit Cache Bust Audit' : 'Enterprise Telemetry Pipeline',
+      phase: isFinOps ? 'STREAMING' : 'THINKING',
+      phaseElapsedMs: 5400,
+      streamingTokPerSec: isFinOps ? 68 : null,
+      requestedModel: {
+        raw: isFinOps ? 'MODEL_PLACEHOLDER_M537' : 'MODEL_PLACEHOLDER_M556',
+        displayName: isFinOps ? 'Orchestrator (Neon)' : 'Gemini Helium (High)',
+        modelId: isFinOps ? 'gemini-pro-orchestrator-neon' : 'gemini-helium-high',
+        source: 'user',
+      },
+      servedModel: {
+        responseModel: 'gemini-4-helium',
+        displayName: 'Gemini Helium (High)',
+        modelEnum: 'MODEL_PLACEHOLDER_M556',
+        family: 'gemini',
+        effortTier: 'high',
+        tier: 'workhorse',
+      },
+      routingStatus: isFinOps ? 'routed' : 'matched',
+      ...(isFinOps
+        ? {
+            orchestratorMeta: {
+              orchestratorRole: 'executor',
+              transitionKind: 'orchestrator_handoff',
+              plannerModelLabel: 'Gemini Neon (High)',
+              executorModelLabel: 'Gemini Helium (High)',
+            },
+          }
+        : {}),
+      cacheHitPct: isFinOps ? 38.4 : 91.2,
+      tokens: {
+        inputTokens: isFinOps ? 165000 : 21000,
+        cacheReadTokens: isFinOps ? 103000 : 218000,
+        outputTokens: isFinOps ? 9038 : 9000,
+        thinkingOutputTokens: isFinOps ? 4268 : 3400,
+        responseOutputTokens: isFinOps ? 4770 : 5600,
+      },
+      deltaQuota5hPct: isFinOps ? 1.48 : null,
+      childrenIds: [CIDS.sub1, CIDS.sub2],
+    });
+    const sub1 = makeNode({
+      cascadeId: CIDS.sub1,
+      parentCascadeId: CIDS.root,
+      kind: 'subagent',
+      title: 'Schema Contract Checker',
+      role: 'Verifier',
+      typeName: 'verifier',
+      depth: 1,
+      phase: 'TOOL_RUNNING',
+      phaseElapsedMs: 3100,
+      lastTool: { name: 'run_command', summary: 'npm test -- billing-regime' },
+      requestedModel: {
+        raw: 'MODEL_PLACEHOLDER_M556',
+        displayName: 'Gemini Helium (High)',
+        modelId: 'gemini-helium-high',
+        source: 'explicit',
+      },
+      servedModel: {
+        responseModel: 'gemini-4-helium',
+        displayName: 'Gemini Helium (High)',
+        modelEnum: 'MODEL_PLACEHOLDER_M556',
+        family: 'gemini',
+        effortTier: 'high',
+        tier: 'workhorse',
+      },
+      deltaQuota5hPct: isFinOps ? 0.36 : null,
+      spawnStepIndex: 5,
+    });
+    const sub2 = makeNode({
+      cascadeId: CIDS.sub2,
+      parentCascadeId: CIDS.root,
+      kind: 'subagent',
+      title: 'Pricing Table Diff',
+      role: 'Explorer',
+      typeName: 'explorer',
+      depth: 1,
+      phase: 'IDLE',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      phaseStartedAt: null,
+      phaseElapsedMs: 0,
+      requestedModel: {
+        raw: 'MODEL_PLACEHOLDER_FLASH',
+        displayName: 'Gemini 3.5 Flash',
+        modelId: 'gemini-3.5-flash-lite',
+        source: 'explicit',
+      },
+      servedModel: {
+        responseModel: 'gemini-3.5-flash-lite',
+        displayName: 'Gemini 3.5 Flash',
+        modelEnum: 'MODEL_PLACEHOLDER_FLASH',
+        family: 'gemini',
+        effortTier: 'flash',
+        tier: 'fast',
+      },
+      tokens: {
+        inputTokens: 4200,
+        cacheReadTokens: 18000,
+        outputTokens: 1200,
+        thinkingOutputTokens: 200,
+        responseOutputTokens: 1000,
+      },
+      deltaQuota5hPct: isFinOps ? 0.08 : null,
+      lastModifiedTime: new Date(PREVIEW_BASE_MS - 35_000).toISOString(),
+      spawnStepIndex: 9,
+    });
+    const treeNodes = [plannerRoot, sub1, sub2];
+    const activeNode =
+      (requestedCid && treeNodes.find((n) => n.cascadeId === requestedCid)) || plannerRoot;
+    const breadcrumb =
+      activeNode.parentCascadeId === null
+        ? [{ cascadeId: plannerRoot.cascadeId, title: plannerRoot.title, role: plannerRoot.role }]
+        : [
+            { cascadeId: plannerRoot.cascadeId, title: plannerRoot.title, role: plannerRoot.role },
+            { cascadeId: activeNode.cascadeId, title: activeNode.title, role: activeNode.role },
+          ];
+
+    let quota;
+    if (scenario === 'byok') {
+      quota = makeNonConsumerQuota({
+        regime: 'byok_gemini_api',
+        label: 'BYOK Gemini API Key',
+        showConsumerCountdowns: false,
+        showCreditsUpsell: false,
+        thirdPartyAvailable: false,
+        noQuotaFallbackWarning: true,
+        reason: 'GEMINI_API_KEY env present; byok-secrets.json metadata only',
+      });
+    } else if (scenario === 'workspace-team') {
+      quota = makeNonConsumerQuota(
+        {
+          regime: 'workspace_shared_team',
+          label: 'Gemini Teams Quota（共享配额）',
+          showConsumerCountdowns: false,
+          showCreditsUpsell: false,
+          thirdPartyAvailable: true,
+          noQuotaFallbackWarning: false,
+          reason: 'Workspace shared team quota group detected',
+        },
+        [
+          {
+            bucketId: 'teams-shared',
+            groupId: 'gemini-teams',
+            displayName: 'Gemini Teams Quota',
+            window: 'shared',
+            remainingFraction: 0.78,
+            remainingPct: 78,
+            resetTime: null,
+            resetInSeconds: null,
+            resetInLabel: '—',
+            isLowAlert: false,
+          },
+        ]
+      );
+    } else if (scenario === 'payg') {
+      quota = makeNonConsumerQuota(
+        {
+          regime: 'workspace_or_gcp_payg',
+          label: 'PAYG 按量计费',
+          showConsumerCountdowns: false,
+          showCreditsUpsell: false,
+          thirdPartyAvailable: true,
+          noQuotaFallbackWarning: false,
+          reason: 'AGY_ADC_AUTH enabled; Vertex PAYG billing',
+        },
+        [
+          {
+            bucketId: 'vertex-payg',
+            groupId: 'vertex',
+            displayName: 'Vertex PAYG',
+            window: 'metered',
+            remainingFraction: 1,
+            remainingPct: 100,
+            resetTime: null,
+            resetInSeconds: null,
+            resetInLabel: '—',
+            isLowAlert: false,
+          },
+        ]
+      );
+    } else if (scenario === 'count-trial') {
+      quota = makeNonConsumerQuota(
+        {
+          regime: 'count_metered_or_trial',
+          label: '42 remaining',
+          showConsumerCountdowns: false,
+          showCreditsUpsell: false,
+          thirdPartyAvailable: true,
+          noQuotaFallbackWarning: false,
+          reason: 'Count-metered remainingAmount bucket without fraction',
+        },
+        [
+          {
+            bucketId: 'trial-requests',
+            groupId: 'trial',
+            displayName: 'Trial Requests',
+            window: 'trial',
+            remainingFraction: null,
+            remainingAmount: 42,
+            remainingPct: null,
+            resetTime: null,
+            resetInSeconds: null,
+            resetInLabel: '—',
+            isLowAlert: false,
+          },
+        ]
+      );
+    } else {
+      quota = {
+        ...makeQuota(
+          {
+            gemini5hPct: 74.6,
+            gemini5hLabel: '2h 18m',
+            isLowAlert: false,
+            treeDelta: 1.92,
+            burnRate: 0.44,
+          },
+          nowIso
+        ),
+        billingRegime: {
+          regime: 'consumer_metered',
+          label: 'Consumer Plan (5h / Weekly)',
+          showConsumerCountdowns: true,
+          showCreditsUpsell: false,
+          thirdPartyAvailable: true,
+          noQuotaFallbackWarning: false,
+          reason: 'Consumer rolling quota buckets with remainingFraction',
+        },
+      };
+    }
+
+    return {
+      hostConnected: true,
+      activeConversationId: activeNode.cascadeId,
+      rootCascadeId: CIDS.root,
+      breadcrumb,
+      activeNode,
+      treeNodes,
+      smartGovernanceBanner: {
+        active: false,
+        heavyConcurrentCount: 0,
+        gemini5hRemainingPct: quota.gemini5h ? quota.gemini5h.remainingPct : null,
+        estimatedBurnPctPerMin: null,
+        message: null,
+      },
+      quota,
+      config: effectiveConfig,
       warnings: [],
     };
   }
@@ -1529,6 +1939,250 @@ function buildScenarioTimeline(activeScenario, cfg, requestedCid, requestedScope
     };
   }
 
+  if (
+    activeScenario === 'byok' ||
+    activeScenario === 'workspace-team' ||
+    activeScenario === 'payg' ||
+    activeScenario === 'count-trial' ||
+    activeScenario === 'finops-cache-bust'
+  ) {
+    const isFinOps = activeScenario === 'finops-cache-bust';
+    const effectivePreview2027 = isFinOps
+      ? finopsPreviewPricingOverride !== null
+        ? finopsPreviewPricingOverride
+        : true
+      : Boolean(cfg.preview2027CachePricing);
+    const policy = effectivePreview2027 ? '2027-01-12' : 'legacy';
+    const plannerModel = 'Gemini Neon (High)';
+    const executorModel = 'Gemini Helium (High)';
+    const rawTurns = [
+      {
+        turnIndex: 6,
+        cascadeId: CIDS.root,
+        cascadeTitle: isFinOps ? '2027 Implicit Cache Bust Audit' : 'Enterprise Telemetry Pipeline',
+        requestedLabel: 'Claude Opus 5.5',
+        servedModelDisplayName: 'Claude Opus 5.5',
+        responseModel: 'claude-opus-5-5',
+        modelKey: 'claude-opus-5-5',
+        tier: 'apex',
+        orchestratorRole: isFinOps ? 'executor' : 'standalone',
+        transitionKind: isFinOps ? 'none' : 'none',
+        plannerModelLabel: isFinOps ? plannerModel : null,
+        executorModelLabel: isFinOps ? executorModel : null,
+        inputTokens: isFinOps ? 24000 : 4000,
+        cacheReadTokens: isFinOps ? 1000 : 32000,
+        thinkingOutputTokens: 600,
+        responseOutputTokens: 1200,
+        ttftMs: 2800,
+        streamingMs: 4900,
+        interTurnGapMs: 22_000,
+        cacheBustKind: 'none',
+        deltaQuota5hPct: isFinOps ? 0.24 : null,
+        apiProvider: activeScenario === 'byok' ? 'gemini_api_byok' : 'anthropic_vertex',
+      },
+      {
+        turnIndex: 5,
+        cascadeId: CIDS.root,
+        cascadeTitle: isFinOps ? '2027 Implicit Cache Bust Audit' : 'Enterprise Telemetry Pipeline',
+        requestedLabel: isFinOps ? 'Orchestrator (Neon)' : 'Gemini 4 Carbon (High)',
+        servedModelDisplayName: 'Gemini 4 Carbon (High)',
+        responseModel: 'gemini-4-carbon',
+        modelKey: 'gemini-4-carbon',
+        tier: 'apex',
+        orchestratorRole: isFinOps ? 'planner' : 'standalone',
+        transitionKind: isFinOps ? 'orchestrator_review' : 'none',
+        plannerModelLabel: isFinOps ? plannerModel : null,
+        executorModelLabel: isFinOps ? executorModel : null,
+        inputTokens: isFinOps ? 52000 : 6200,
+        cacheReadTokens: isFinOps ? 4000 : 48000,
+        thinkingOutputTokens: 1628,
+        responseOutputTokens: 310,
+        ttftMs: 14200,
+        streamingMs: 2100,
+        interTurnGapMs: 45_000,
+        cacheBustKind: isFinOps ? 'prefix_mutation_bust' : 'none',
+        deltaQuota5hPct: isFinOps ? 0.56 : null,
+        apiProvider: activeScenario === 'byok' ? 'gemini_api_byok' : 'google_cloud_code_pa',
+      },
+      {
+        turnIndex: 4,
+        cascadeId: CIDS.root,
+        cascadeTitle: isFinOps ? '2027 Implicit Cache Bust Audit' : 'Enterprise Telemetry Pipeline',
+        requestedLabel: isFinOps ? 'Orchestrator (Neon)' : 'Gemini Helium (High)',
+        servedModelDisplayName: executorModel,
+        responseModel: 'gemini-4-helium',
+        modelKey: 'gemini-helium',
+        tier: 'workhorse',
+        orchestratorRole: isFinOps ? 'executor' : 'standalone',
+        transitionKind: isFinOps ? 'orchestrator_handoff' : 'none',
+        plannerModelLabel: isFinOps ? plannerModel : null,
+        executorModelLabel: isFinOps ? executorModel : null,
+        inputTokens: 5000,
+        cacheReadTokens: 48000,
+        thinkingOutputTokens: 320,
+        responseOutputTokens: 980,
+        ttftMs: 1100,
+        streamingMs: 3900,
+        interTurnGapMs: 28_000,
+        cacheBustKind: 'none',
+        deltaQuota5hPct: isFinOps ? 0.14 : null,
+        apiProvider: activeScenario === 'byok' ? 'gemini_api_byok' : 'google_cloud_code_pa',
+      },
+      {
+        turnIndex: 3,
+        cascadeId: CIDS.root,
+        cascadeTitle: isFinOps ? '2027 Implicit Cache Bust Audit' : 'Enterprise Telemetry Pipeline',
+        requestedLabel: isFinOps ? 'Orchestrator (Neon)' : 'Gemini 4 Carbon (High)',
+        servedModelDisplayName: 'Gemini 4 Carbon (High)',
+        responseModel: 'gemini-4-carbon',
+        modelKey: 'gemini-4-carbon',
+        tier: 'apex',
+        orchestratorRole: isFinOps ? 'planner' : 'standalone',
+        transitionKind: isFinOps ? 'orchestrator_review' : 'none',
+        plannerModelLabel: isFinOps ? plannerModel : null,
+        executorModelLabel: isFinOps ? executorModel : null,
+        inputTokens: isFinOps ? 68000 : 4800,
+        cacheReadTokens: isFinOps ? 2000 : 42000,
+        thinkingOutputTokens: 1200,
+        responseOutputTokens: 900,
+        ttftMs: 8900,
+        streamingMs: 4200,
+        interTurnGapMs: isFinOps ? 380_000 : 42_000,
+        cacheBustKind: isFinOps ? 'ttl_cold_rewrite' : 'none',
+        deltaQuota5hPct: isFinOps ? 0.42 : null,
+        apiProvider: activeScenario === 'byok' ? 'gemini_api_byok' : 'google_cloud_code_pa',
+      },
+      {
+        turnIndex: 2,
+        cascadeId: CIDS.root,
+        cascadeTitle: isFinOps ? '2027 Implicit Cache Bust Audit' : 'Enterprise Telemetry Pipeline',
+        requestedLabel: isFinOps ? 'Orchestrator (Neon)' : 'Gemini Helium (High)',
+        servedModelDisplayName: executorModel,
+        responseModel: 'gemini-4-helium',
+        modelKey: 'gemini-helium',
+        tier: 'workhorse',
+        orchestratorRole: isFinOps ? 'executor' : 'standalone',
+        transitionKind: isFinOps ? 'orchestrator_handoff' : 'none',
+        plannerModelLabel: isFinOps ? plannerModel : null,
+        executorModelLabel: isFinOps ? executorModel : null,
+        inputTokens: 4000,
+        cacheReadTokens: 40000,
+        thinkingOutputTokens: 300,
+        responseOutputTokens: 950,
+        ttftMs: 950,
+        streamingMs: 3600,
+        interTurnGapMs: 30_000,
+        cacheBustKind: 'none',
+        deltaQuota5hPct: isFinOps ? 0.12 : null,
+        apiProvider: activeScenario === 'byok' ? 'gemini_api_byok' : 'google_cloud_code_pa',
+      },
+      {
+        turnIndex: 1,
+        cascadeId: CIDS.root,
+        cascadeTitle: isFinOps ? '2027 Implicit Cache Bust Audit' : 'Enterprise Telemetry Pipeline',
+        requestedLabel: isFinOps ? 'Orchestrator (Neon)' : 'Gemini Neon (High)',
+        servedModelDisplayName: plannerModel,
+        responseModel: 'gemini-4-neon',
+        modelKey: 'gemini-4-neon',
+        tier: 'apex',
+        orchestratorRole: isFinOps ? 'planner' : 'standalone',
+        transitionKind: 'none',
+        plannerModelLabel: isFinOps ? plannerModel : null,
+        executorModelLabel: isFinOps ? executorModel : null,
+        inputTokens: 12000,
+        cacheReadTokens: 0,
+        thinkingOutputTokens: 800,
+        responseOutputTokens: 600,
+        ttftMs: 4100,
+        streamingMs: 3200,
+        interTurnGapMs: null,
+        cacheBustKind: 'none',
+        deltaQuota5hPct: isFinOps ? 0.22 : null,
+        apiProvider: activeScenario === 'byok' ? 'gemini_api_byok' : 'google_cloud_code_pa',
+      },
+    ];
+
+    const builtTurns = rawTurns.map((row) => {
+      const outputTokens = row.thinkingOutputTokens + row.responseOutputTokens;
+      const thinkingRatioPct =
+        outputTokens > 0 ? Number(((row.thinkingOutputTokens / outputTokens) * 100).toFixed(1)) : 0;
+      const finOps = computePreviewTurnFinOps({
+        modelKey: row.modelKey,
+        tier: row.tier,
+        inputTokens: row.inputTokens,
+        cacheReadTokens: row.cacheReadTokens,
+        outputTokens,
+        responseOutputTokens: row.responseOutputTokens,
+        thinkingRatioPct,
+        policy,
+        interTurnGapMs: row.interTurnGapMs,
+        cacheBustKind: row.cacheBustKind,
+      });
+      const { modelKey: _mk, interTurnGapMs: _gap, cacheBustKind: _bust, ...rest } = row;
+      return makeTurn({
+        ...rest,
+        outputTokens,
+        thinkingRatioPct,
+        turnFinOps: finOps,
+      });
+    });
+
+    const filteredTurns =
+      scope === 'conversation'
+        ? builtTurns.filter((t) => t.cascadeId === focusCid)
+        : builtTurns;
+
+    if (isFinOps) {
+      let plannerTurns = 0;
+      let executorTurns = 0;
+      let plannerMs = 0;
+      let executorMs = 0;
+      let plannerTokens = 0;
+      let executorTokens = 0;
+      let handoffCount = 0;
+      let reviewCount = 0;
+      for (const t of filteredTurns) {
+        const tok = t.inputTokens + t.cacheReadTokens + t.outputTokens;
+        if (t.orchestratorRole === 'planner') {
+          plannerTurns += 1;
+          plannerMs += t.totalMs;
+          plannerTokens += tok;
+        } else if (t.orchestratorRole === 'executor') {
+          executorTurns += 1;
+          executorMs += t.totalMs;
+          executorTokens += tok;
+        }
+        if (t.transitionKind === 'orchestrator_handoff') handoffCount += 1;
+        if (t.transitionKind === 'orchestrator_review') reviewCount += 1;
+      }
+      return {
+        rootCascadeId: CIDS.root,
+        scope,
+        turns: filteredTurns,
+        orchestratorSplit: {
+          isOrchestratorSession: plannerTurns > 0 || executorTurns > 0,
+          activeRole: filteredTurns[0]?.orchestratorRole || 'standalone',
+          plannerModel,
+          executorModel,
+          plannerTurns,
+          executorTurns,
+          plannerMs,
+          executorMs,
+          plannerTokens,
+          executorTokens,
+          handoffCount,
+          reviewCount,
+        },
+      };
+    }
+
+    return {
+      rootCascadeId: CIDS.root,
+      scope,
+      turns: filteredTurns,
+    };
+  }
+
   const turns =
     scope === 'conversation'
       ? allTurns.filter((turn) => turn.cascadeId === focusCid)
@@ -1879,6 +2533,121 @@ function buildScenarioFleet(activeScenario, semantic, nowIso) {
     },
   ];
 
+  const isWave3Scenario =
+    activeScenario === 'byok' ||
+    activeScenario === 'workspace-team' ||
+    activeScenario === 'payg' ||
+    activeScenario === 'count-trial' ||
+    activeScenario === 'finops-cache-bust';
+  const showConsumer = semantic.quota.billingRegime
+    ? semantic.quota.billingRegime.showConsumerCountdowns
+    : true;
+  const treeCostByCid = {
+    [CIDS.root]: activeScenario === 'finops-cache-bust' ? 1.44 : 0.42,
+    [CIDS.root2]: 1.96,
+    [CIDS.hist2]: 0.22,
+    [CIDS.hist1]: activeScenario === 'finops-cache-bust' ? 3.86 : 1.84,
+    [CIDS.root3]: activeScenario === 'finops-cache-bust' ? 1.52 : 0.65,
+  };
+  const projectCacheSavedByKey =
+    activeScenario === 'finops-cache-bust'
+      ? {
+          'antigravity-pulse': -0.06,
+          'nebula-compiler': -0.14,
+          'payments-ledger': -0.22,
+          'Workspace Unavailable': 0.04,
+        }
+      : {
+          'antigravity-pulse': 0.18,
+          'nebula-compiler': 0.42,
+          'payments-ledger': 0.36,
+          'Workspace Unavailable': 0.12,
+        };
+  const enrichedProjects = projects.map((p) => {
+    const trees = p.trees.map((t) => ({
+      ...t,
+      treeDeltaQuota5hPct: showConsumer ? t.treeDeltaQuota5hPct : null,
+      ...(isWave3Scenario ? { shadowCostUsd: treeCostByCid[t.rootCascadeId] ?? 0 } : {}),
+    }));
+    const projectShadowSum = roundUsd8(
+      trees.reduce((sum, t) => sum + (Number.isFinite(t.shadowCostUsd) ? t.shadowCostUsd : 0), 0)
+    );
+    return {
+      ...p,
+      trees,
+      ...(isWave3Scenario
+        ? {
+            shadowCostUsd: projectShadowSum,
+            cacheSavedUsd: projectCacheSavedByKey[p.projectKey] ?? 0,
+          }
+        : {}),
+    };
+  });
+
+  const treeTokensByCid = new Map();
+  for (const p of enrichedProjects) {
+    for (const t of p.trees) {
+      let sum = 0;
+      for (const n of t.nodes) {
+        sum +=
+          (Number.isFinite(n.tokens?.inputTokens) ? n.tokens.inputTokens : 0) +
+          (Number.isFinite(n.tokens?.cacheReadTokens) ? n.tokens.cacheReadTokens : 0) +
+          (Number.isFinite(n.tokens?.outputTokens) ? n.tokens.outputTokens : 0);
+      }
+      treeTokensByCid.set(t.rootCascadeId, sum);
+    }
+  }
+
+  const enrichedBurners = topQuotaBurners.map((b) => ({
+    ...b,
+    dominantModel:
+      activeScenario === 'finops-cache-bust' && b.rootCascadeId === CIDS.hist1
+        ? 'Claude Opus 5.5'
+        : activeScenario === 'finops-cache-bust' && b.rootCascadeId === CIDS.root
+          ? 'Gemini Helium (High)'
+          : b.dominantModel,
+    ...(isWave3Scenario
+      ? {
+          totalTokens: treeTokensByCid.get(b.rootCascadeId) ?? b.totalTokens,
+          shadowCostUsd: treeCostByCid[b.rootCascadeId] ?? 0.25,
+          cacheSavedUsd: activeScenario === 'finops-cache-bust' && b.rootCascadeId === CIDS.root ? -0.06 : 0.12,
+        }
+      : {}),
+  }));
+  const topCostBurners = [...enrichedBurners]
+    .sort((a, b) => (b.shadowCostUsd ?? 0) - (a.shadowCostUsd ?? 0))
+    .map((b, i) => ({ ...b, rank: i + 1 }));
+
+  let finOpsSummary;
+  if (isWave3Scenario) {
+    const baseSummary = summarizePreviewFinOps(
+      buildScenarioTimeline(activeScenario, previewConfig, CIDS.root, 'tree').turns,
+      activeScenario === 'finops-cache-bust' ? '2027-01-12 Preview' : '24h Window',
+      activeScenario === 'finops-cache-bust'
+        ? finopsPreviewPricingOverride !== false
+          ? '2027-01-12'
+          : 'legacy'
+        : 'auto'
+    );
+    const fleetTotalShadowCostUsd = roundUsd8(
+      enrichedProjects.reduce(
+        (sum, p) => sum + (Number.isFinite(p.shadowCostUsd) ? p.shadowCostUsd : 0),
+        0
+      )
+    );
+    const fleetTotalCacheSavedUsd = roundUsd8(
+      enrichedProjects.reduce(
+        (sum, p) => sum + (Number.isFinite(p.cacheSavedUsd) ? p.cacheSavedUsd : 0),
+        0
+      )
+    );
+    finOpsSummary = {
+      ...baseSummary,
+      totalShadowCostUsd: fleetTotalShadowCostUsd,
+      totalCacheSavedUsd: fleetTotalCacheSavedUsd,
+    };
+  }
+
   return {
     hostConnected: true,
     activeHeadline: {
@@ -1887,8 +2656,9 @@ function buildScenarioFleet(activeScenario, semantic, nowIso) {
       totalRunningNodes: runningNodes.length,
       modelHistogram,
     },
-    projects,
-    topQuotaBurners,
+    projects: enrichedProjects,
+    topQuotaBurners: enrichedBurners,
+    ...(isWave3Scenario ? { topCostBurners, finOpsSummary } : {}),
     quota: semantic.quota,
   };
 }
@@ -1898,12 +2668,16 @@ const port = resolvePort(args);
 const scenario = resolveScenario(args);
 let liveStep = 0;
 
+let finopsPreviewPricingOverride = null;
+
 const previewConfig = {
   version: 1,
   inlineStampMode: 'smart',
   hudSortMode: 'active-first',
   timelineScope: 'tree',
   stampOnOrchestratorHandoff: false,
+  preview2027CachePricing: false,
+  pricingOverrides: {},
   smartThresholds: {
     contextWarnPct: 70,
     contextCriticalPct: 85,
@@ -1927,16 +2701,16 @@ const liveTimer = setInterval(() => {
 liveTimer.unref();
 
 function resolveRequestScenario(url, req, fallbackScenario) {
-  const fromQuery = url.searchParams.get('scenario')?.trim().toLowerCase() || '';
-  if (VALID_SCENARIOS.has(fromQuery)) {
+  const fromQuery = normalizeScenarioName(url.searchParams.get('scenario') || '');
+  if (fromQuery) {
     return fromQuery;
   }
   const referer = req.headers.referer;
   if (typeof referer === 'string' && referer.trim()) {
     try {
       const refUrl = new URL(referer);
-      const fromRef = refUrl.searchParams.get('scenario')?.trim().toLowerCase() || '';
-      if (VALID_SCENARIOS.has(fromRef)) {
+      const fromRef = normalizeScenarioName(refUrl.searchParams.get('scenario') || '');
+      if (fromRef) {
         return fromRef;
       }
     } catch {
@@ -2038,7 +2812,7 @@ const server = http.createServer((req, res) => {
     res.end(
       JSON.stringify({
         ok: true,
-        version: '0.2.0',
+        version: '0.3.0',
         preview: true,
         scenario: effectiveScenario,
       })
@@ -2101,6 +2875,20 @@ const server = http.createServer((req, res) => {
             return;
           }
           previewConfig.stampOnOrchestratorHandoff = patch.stampOnOrchestratorHandoff;
+        }
+        if (
+          Object.hasOwn(patch, 'preview2027CachePricing') &&
+          patch.preview2027CachePricing !== undefined
+        ) {
+          if (typeof patch.preview2027CachePricing !== 'boolean') {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({ error: 'Invalid preview2027CachePricing: expected boolean' })
+            );
+            return;
+          }
+          previewConfig.preview2027CachePricing = patch.preview2027CachePricing;
+          finopsPreviewPricingOverride = patch.preview2027CachePricing;
         }
         previewConfig.updatedAt = new Date().toISOString();
         res.writeHead(200, { 'Content-Type': 'application/json' });

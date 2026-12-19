@@ -4,8 +4,8 @@
 > **Goal**: 5-State Zero-Secret Billing Regime Detector, 2027-01-12 Cache Pricing (`1.25x` write / `0.05x` read, `5m TTL`) & Bust Diagnostics, Strict Apex Overthinking Savings, Local `1 MiB` FinOps Ledger (Zero `node:crypto`), `agy-pulse report` CLI, Adaptive Fuel Bar & `/fleet` Shadow USD Radar  
 > **Canonical Blueprint**: [`01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) (§1.3, §2, §3.3, §4, §5 `RTM-41`–`RTM-46`)  
 > **Upstream RFCs**: [`docs/roadmap/architecture-v2-upgrade-design.md`](../roadmap/architecture-v2-upgrade-design.md) (§5) · [`docs/roadmap/ecosystem-analysis-and-proposals.md`](../roadmap/ecosystem-analysis-and-proposals.md) (§2.3, §3.2–§3.3, §5 `P1.5`–`P2.6`)  
-> **Companion Ledgers**: [`DECISION_LOG.md`](./DECISION_LOG.md) (`D-001`–`D-011`, reserving **`D-014`**) · [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md) (`L-001`–`L-024`)  
-> **Status**: `[ ] Planned` *(MISSION I Step M1.2 — Track B, synced with Track A `[CONTRACT_SYNC]`)*
+> **Companion Ledgers**: [`DECISION_LOG.md`](./DECISION_LOG.md) (`D-001`–`D-014`, reserving `D-015`) · [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md) (`L-001`–`L-040`)  
+> **Status**: `[x] Done` *(`VERDICT: APPROVED` — [`V2_WAVE_3_AUDIT.md`](./V2_WAVE_3_AUDIT.md), `w3-vis-v3` Visual QA `PASS`, pending atomic Wave 3 commit)*
 
 ---
 
@@ -588,21 +588,31 @@ agy plugin validate ~/.gemini/config/plugins/antigravity-pulse --strict --json
 
 ## 6. Pre-Commit Documentation & Ledger Sync Checklist
 
-- [ ] Append approved **`D-014`** entry (5-regime detector, pricing table, `2027-01-12` `1.25x`/`0.05x`, `finops-ledger.jsonl` schema, additive `QuotaBurnerEntry` / `FleetTreeSummary` / `topCostBurners?` refinement, `agy-pulse report`) to [`DECISION_LOG.md`](./DECISION_LOG.md).
-- [ ] Append any newly discovered pricing / billing / CLI pitfalls (`L-025+`) to [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md).
-- [ ] Update [`01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) §6 commit ledger with Wave 3 SHA, test counts, benchmark numbers, and `V2_WAVE_3_AUDIT.md` verdict.
-- [ ] Verify `git status --short` shows all 5 rebuilt bundles updated cleanly and zero `.stitch/` / temp artifacts staged.
-- [ ] Re-run `node scripts/verify-context.mjs --strict-paths` and `agy-pele check . --strict-mermaid` (`0` errors, `0` warnings).
+- [x] Append approved **`D-014`** entry (5-regime detector, pricing table, `2027-01-12` `1.25x`/`0.05x`, `finops-ledger.jsonl` schema, additive `QuotaBurnerEntry` / `FleetTreeSummary` / `topCostBurners?` refinement, `agy-pulse report`, plus Pre-Build Compliance Addendum) to [`DECISION_LOG.md`](./DECISION_LOG.md). *(Note `W3-F03`: `tests/unit/timeline-fleet.test.ts` 4-line config/version update also tracked in audit.)*
+- [x] Append newly discovered Wave 3 pricing / billing / CLI / CSS pitfalls (`L-034`–`L-040`) to [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md).
+- [x] Update [`01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) §6 commit ledger (`Wave 2` SHA `0b34f9c`, `Wave 3` `[x] Done`, test counts, benchmark numbers, and `V2_WAVE_3_AUDIT.md` verdict; Wave 3 SHA updated on commit).
+- [x] Verify `git status --short` shows all 5 rebuilt bundles updated cleanly (`NO_CRYPTO_OK`, `6/6` SHA-256 install parity) and zero `.stitch/` / temp artifacts staged.
+- [x] Re-run `node scripts/verify-context.mjs --strict-paths` and `agy-pele check . --strict-mermaid` (`0` errors, `0` warnings).
 
 ---
 
 ## Implementation Results & Audit Sign-off
 
-> *Populated after Wave 3 execution (`W3-QA`).*
+> *Populated during Wave 3 closeout from independent referee [`V2_WAVE_3_AUDIT.md`](./V2_WAVE_3_AUDIT.md).*
 
-- **Wave 3 Audit Verdict (`docs/plans/V2_WAVE_3_AUDIT.md`)**: `PENDING`
-- **Commit SHA (`v0.3.0`)**: `PENDING`
-- **Track Completion**: `W3-A [ ]` · `W3-B [ ]` · `W3-C [ ]` · `W3-BUILD [ ]` · `W3-QA [ ]`
-- **Test & Benchmark Counts**: Functional `—/—` · Sequential Hook Benchmark `JS median=—ms | bare=—ms | probe=—ms | delta=—ms`
-- **Zero-Secret & Workspace Guard Verdict**: `PENDING`
-- **Visual QA (`W3-V1`–`W3-V6`)**: `PENDING`
+- **Wave 3 Audit Verdict ([`V2_WAVE_3_AUDIT.md`](./V2_WAVE_3_AUDIT.md))**: **`VERDICT: APPROVED`** (`0` Critical / `0` High / `0` Medium; `2` `[LOW]` + `5` `[INFO]`)
+- **Commit SHA (`v0.3.0`)**: `pending` *(working tree on top of `0b34f9c` — Wave 2 `v0.2.0`)*
+- **Track Completion**: `W3-A [x]` · `W3-B [x]` · `W3-C [x]` · `W3-BUILD [x]` · `W3-QA [x]`
+- **Test & Benchmark Counts**: Functional **`155/155`** (`34` suites, `0` fail, `0` skipped, `7778.51ms`) · Sequential Hook Benchmark **`2/2`** (`JS median=0.554ms`, `p95=1.569ms`, `max=4.960ms` | throttled `scale=1.93x`: `bare=67.488ms`, `probe=84.052ms`, `raw_delta=18.018ms`, `norm_delta=9.344ms`, `ratio=1.245x`)
+- **Zero-Secret, Crypto-Free & Workspace Guard Verdict**: `PASS` — `src/core/billing-regime.ts` imports `existsSync`/`statSync` only (`0` forbidden `fs` calls); `readonly-guard.test.ts` AST + `require('node:fs')` spy non-vacuous (`existsSync >= 1`, `statSync >= 1`, `readFileSync === 0`, sentinel absent); `0` `node:crypto` refs in `dist/hook-probe.cjs` (`44K`), `dist/cli.cjs` (`278K`), `src/state/state-dir.ts`, `src/cli/report.ts`; `0` `/credits` URLs in `src/`; `embed-card.ts` compliance patch closed in Wave 3.
+- **Install, Strict Validation & Live CLI**: `19` files installed atomically (`6/6` SHA-256 `MATCH`); repo root `agy plugin validate . --json`: `0` errors / `rules=0` / 1 expected `AGENTS.md` warn (`L-008`); installed `--strict --json`: `"findings": []`; `agy-pulse --version`: `antigravity-pulse v0.3.0`; `doctor --json`: `ok: true` (`5/5` pass); `agy-pulse report` exact 8-decimal CJK fixture math (`$1.016` / `-$0.102` cold-write premium / `$0.70175` Helium savings / `planner $0.62 vs executor $0.04725`).
+- **Visual QA (`w3-vis`, `w3-vis-v2`, `w3-vis-v3`)**: `PASS` — `overflowOk: true`, `allTruncated: []` (`v2`/`v3`), `badAA: 0` (min `5.47:1`; `.pulse-node-kind` fixed to `5.75:1` Light / `5.70:1` Dark), `creditsLinks: 0`, `hasCountdown: false` on BYOK/Teams/Trial, `totalErrors: 0`, `6` PNGs visually inspected.
+- **Non-Blocking `[LOW]` / `[INFO]` Audit Notes (`W3-F01`–`W3-F07`)**:
+  - `W3-F01` / `W3-F02` `[LOW]`: Two minor `scripts/preview-ui.mjs` model-label cosmetic mismatches (`W3-V3` Burner `#4` `Argon (Medium)` vs `Helium (High)`; `W3-V5` Burner `#1` `Claude Opus 5.5` vs `Gemini 4 Carbon (High)`).
+  - `W3-F03` `[INFO]`: `tests/unit/timeline-fleet.test.ts` benign 4-line update (config defaults + `'0.3.0'` health assertion) outside original §3.1 table.
+  - `W3-F04` `[INFO]`: `readonly-guard.test.ts:737` asserts JSON scope (`billingRegime`, `advice`); rendered HTML compliance is verified in `fleet-timeline.test.ts` and `mcp-embed-card.test.ts`.
+  - `W3-F05` `[INFO]`: `w3-vis` v1 timing race on `ariaPressed`/`splitCostPlanner` superseded by `w3-vis-v2`/`w3-vis-v3` and actual PNGs.
+  - `W3-F06` `[INFO]`: `W3-V5` Burner `#3` `312k tok` wraps cleanly to line 2 (zero clipping).
+  - `W3-F07` `[INFO]`: `billing-regime.ts:144-148` `remainingAmount: null` guard safe today via `quota-calculator.ts:268`; harden null check in future refactor.
+- **Wave 2 `[INFO]` Carry-Forwards Closed**: `.pulse-node-kind` `--pulse-subtle-ink` (`5.75:1`/`5.70:1`), `topology-builder.ts` `orchestratorMeta` + `L-030`, `telemetry-engine.ts:157` `stripQuotaVolatileFields` (`L-028`).
+- **Sign-off Date**: `2026-12-19`

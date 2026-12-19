@@ -27,6 +27,7 @@ export interface QuotaBucketRaw {
   displayName?: string;
   window?: string;
   remainingFraction?: number;
+  remainingAmount?: number | string; // [NEW W3] CLI v1.5.29 count-metered / trial bucket
   resetTime?: string | null;
 }
 

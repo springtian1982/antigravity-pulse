@@ -1,5 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
+import { detectBillingRegime } from '../core/billing-regime';
 import { CANONICAL_HUD_URI, formatDurationCompact, formatPct } from '../core/formatters';
 import { buildModelCatalog, type ModelCatalog, resolveModelDeprecationInfo } from '../core/model-catalog';
 import { normalizeQuotaSummary } from '../core/quota-calculator';
@@ -21,10 +22,12 @@ import {
 } from '../state/state-dir';
 import type {
   GeneratorMetadataEntryRaw,
+  RetrieveUserQuotaSummaryResponse,
   TrajectoryStepRaw,
   TrajectorySummaryRaw,
 } from '../types/rpc';
 import type {
+  BillingRegimeView,
   CascadeNodeView,
   ComputeBudgetAdvice,
   PulseUserConfig,
@@ -35,7 +38,7 @@ import type {
 import { type CardThemeMode, writeStatusCardFile } from './embed-card';
 
 export const MCP_SERVER_NAME = 'antigravity-pulse';
-export const MCP_SERVER_VERSION = '0.2.0';
+export const MCP_SERVER_VERSION = '0.3.0';
 export const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 export const SIDECAR_PILL_MARKDOWN = `[Model Pulse](${CANONICAL_HUD_URI})`;
 
@@ -93,6 +96,7 @@ export interface LoadedMcpTelemetry {
   treeNodes: CascadeNodeView[];
   allNodes: CascadeNodeView[];
   quota: QuotaSummaryView | null;
+  billingRegime?: BillingRegimeView;
   smartGovernanceBanner: SmartGovernanceBanner | null;
   config: PulseUserConfig;
   warnings: string[];
@@ -534,9 +538,11 @@ export async function loadMcpTelemetry(
   let nodesByCascadeId: Record<string, CascadeNodeView> =
     snapshot && isPlainRecord(snapshot.nodesByCascadeId) ? snapshot.nodesByCascadeId : {};
   let quota: QuotaSummaryView | null = snapshot?.quota ?? quotaCache?.quota ?? null;
+  let liveQuotaRaw: RetrieveUserQuotaSummaryResponse | null = null;
   let hostConnected = Boolean(snapshot?.hostConnected);
   let liveRefreshSucceeded = false;
   const warnings: string[] = [];
+  const apiProviders = new Set<string>();
 
   // Resolve preferred conversation ID before optional live LS queries (tiers 1..4)
   const metaCidRaw =
@@ -581,11 +587,15 @@ export async function loadMcpTelemetry(
       }
 
       if (quotaRes.status === 'fulfilled') {
+        liveQuotaRaw = quotaRes.value;
         const normalized = normalizeQuotaSummary(
           quotaRes.value,
           quotaCache,
           Object.keys(trajectories),
-          generatedAt
+          generatedAt,
+          [],
+          undefined,
+          { env, homeDir: env.HOME?.trim() || os.homedir() }
         );
         quota = normalized.quota;
         liveRefreshSucceeded = true;
@@ -611,6 +621,7 @@ export async function loadMcpTelemetry(
 
         const generatorMetadataByCascade: Record<string, GeneratorMetadataEntryRaw[]> = {};
         const stepsByCascade: Record<string, TrajectoryStepRaw[]> = {};
+        const stepOffsetByCascade: Record<string, number> = {};
 
         await Promise.all(
           prioritizedIds.map(async (cid) => {
@@ -618,7 +629,14 @@ export async function loadMcpTelemetry(
             const metaPromise = lsClient
               .getCascadeTrajectoryGeneratorMetadata(cid)
               .then((res) => {
-                generatorMetadataByCascade[cid] = res.generatorMetadata ?? [];
+                const entries = res.generatorMetadata ?? [];
+                generatorMetadataByCascade[cid] = entries;
+                for (const entry of entries) {
+                  const provider = entry?.chatModel?.usage?.apiProvider;
+                  if (typeof provider === 'string' && provider.trim()) {
+                    apiProviders.add(provider.trim());
+                  }
+                }
               })
               .catch(() => {});
 
@@ -628,6 +646,7 @@ export async function loadMcpTelemetry(
                   .getCascadeTrajectorySteps(cid, summary?.stepCount ?? 0)
                   .then((res) => {
                     stepsByCascade[cid] = res.steps ?? [];
+                    stepOffsetByCascade[cid] = Math.max(0, (summary?.stepCount ?? 0) - 4);
                   })
                   .catch(() => {})
               : Promise.resolve();
@@ -641,6 +660,7 @@ export async function loadMcpTelemetry(
           trajectories,
           generatorMetadataByCascade,
           stepsByCascade,
+          stepOffsetByCascade,
           modelCatalog: catalog,
           quotaBaselines: quotaCache?.cascadeBaselines,
           prevNodesByCascadeId: nodesByCascadeId,
@@ -716,6 +736,20 @@ export async function loadMcpTelemetry(
       }
     : null;
 
+  const billingRegime =
+    apiProviders.size > 0 || !quota?.billingRegime
+      ? detectBillingRegime({
+          quotaRaw: liveQuotaRaw,
+          quotaBuckets: quota?.buckets ?? [],
+          apiProviders: Array.from(apiProviders),
+          env,
+          homeDir: env.HOME?.trim() || os.homedir(),
+        })
+      : quota.billingRegime;
+  if (quota && quota.billingRegime?.regime !== billingRegime.regime) {
+    quota = { ...quota, billingRegime };
+  }
+
   return {
     nowMs,
     generatedAt,
@@ -727,6 +761,7 @@ export async function loadMcpTelemetry(
     treeNodes,
     allNodes,
     quota,
+    billingRegime,
     smartGovernanceBanner,
     config,
     warnings,
@@ -781,12 +816,38 @@ export function evaluateComputeBudget(params: {
   taskKind?: 'exploration' | 'coding' | 'review' | 'general';
 }): ComputeBudgetAdvice {
   const { telemetry, plannedSubagentCount, taskKind } = params;
-  const g5h = telemetry.quota?.gemini5h?.remainingPct ?? null;
-  const gWk = telemetry.quota?.geminiWeekly?.remainingPct ?? null;
-  const p3_5h = telemetry.quota?.thirdParty5h?.remainingPct ?? null;
-  const p3_wk = telemetry.quota?.thirdPartyWeekly?.remainingPct ?? null;
-  const resetInLabel = telemetry.quota?.gemini5h?.resetInLabel ?? null;
-  const bottleneckBucket = findBottleneckBucket(telemetry.quota);
+  const billingRegimeView =
+    telemetry.billingRegime ??
+    telemetry.quota?.billingRegime ??
+    detectBillingRegime({
+      quotaBuckets: telemetry.quota?.buckets ?? [],
+      env: {},
+    });
+  const billingRegime = billingRegimeView.regime;
+  const isConsumer = billingRegime === 'consumer_metered';
+  const showCountdowns = billingRegimeView.showConsumerCountdowns;
+
+  const isAmountOnlyBucket = (b: QuotaSummaryView['gemini5h']): boolean =>
+    Boolean(b && b.remainingAmount !== undefined);
+
+  const g5h =
+    isAmountOnlyBucket(telemetry.quota?.gemini5h ?? null)
+      ? null
+      : (telemetry.quota?.gemini5h?.remainingPct ?? null);
+  const gWk =
+    isAmountOnlyBucket(telemetry.quota?.geminiWeekly ?? null)
+      ? null
+      : (telemetry.quota?.geminiWeekly?.remainingPct ?? null);
+  const p3_5h =
+    isAmountOnlyBucket(telemetry.quota?.thirdParty5h ?? null)
+      ? null
+      : (telemetry.quota?.thirdParty5h?.remainingPct ?? null);
+  const p3_wk =
+    isAmountOnlyBucket(telemetry.quota?.thirdPartyWeekly ?? null)
+      ? null
+      : (telemetry.quota?.thirdPartyWeekly?.remainingPct ?? null);
+  const resetInLabel = showCountdowns ? (telemetry.quota?.gemini5h?.resetInLabel ?? null) : null;
+  const bottleneckBucket = showCountdowns ? findBottleneckBucket(telemetry.quota) : null;
   const activeIsClaude = telemetry.activeNode?.servedModel.family === 'claude';
 
   const scopeNodes = telemetry.treeNodes.length > 0 ? telemetry.treeNodes : telemetry.allNodes;
@@ -804,8 +865,65 @@ export function evaluateComputeBudget(params: {
   let recommendedDisplayModel: string | null = telemetry.activeNode?.servedModel.displayName ?? null;
   let crossFamilyFallbackSuggested = false;
   let reason = '';
+  const warnings: string[] = [];
 
-  if ((g5h !== null && g5h < 15) || (gWk !== null && gWk < 10)) {
+  if (billingRegime === 'byok_gemini_api') {
+    if (taskKind === 'exploration' && planned >= 3) {
+      recommendedSubagentModel = 'flash';
+      recommendedDisplayModel = 'Gemini Helium (Medium)';
+      reason =
+        'BYOK Gemini API Key active (direct API billing, no automatic fallback to plan quota; third-party Claude unavailable); use flash (Gemini Helium (Medium)) to limit API spend during exploration fan-out.';
+    } else {
+      recommendedSubagentModel = 'inherit';
+      recommendedDisplayModel = telemetry.activeNode?.servedModel.displayName ?? null;
+      reason =
+        'BYOK Gemini API Key active: direct API billing with no automatic fallback to plan quota; third-party Claude models are unavailable.';
+    }
+    warnings.push(
+      'BYOK Gemini API Key: billed directly to your API key with no automatic fallback to plan quota.'
+    );
+    warnings.push('Third-party Claude models are unavailable under BYOK Gemini API billing.');
+  } else if (billingRegime === 'workspace_shared_team') {
+    if (taskKind === 'exploration' && planned >= 3) {
+      recommendedSubagentModel = 'flash';
+      recommendedDisplayModel = 'Gemini Helium (Medium)';
+      reason =
+        'Workspace shared team quota active; use flash (Gemini Helium (Medium)) for exploration fan-out.';
+    } else {
+      recommendedSubagentModel = 'inherit';
+      recommendedDisplayModel = telemetry.activeNode?.servedModel.displayName ?? null;
+      reason = 'Workspace shared team quota active; defaulting to inherit.';
+    }
+    warnings.push(
+      'Workspace shared team quota active; billing is managed by your organization pool.'
+    );
+  } else if (billingRegime === 'workspace_or_gcp_payg') {
+    if (taskKind === 'exploration' && planned >= 3) {
+      recommendedSubagentModel = 'flash';
+      recommendedDisplayModel = 'Gemini Helium (Medium)';
+      reason =
+        'PAYG / Vertex token billing active; use flash (Gemini Helium (Medium)) to reduce per-token cost during exploration fan-out.';
+    } else {
+      recommendedSubagentModel = 'inherit';
+      recommendedDisplayModel = telemetry.activeNode?.servedModel.displayName ?? null;
+      reason = 'PAYG / Vertex token billing active; usage is billed per token.';
+    }
+    warnings.push(
+      'PAYG / Vertex token billing active; usage is billed per token (Shadow USD is an estimate, not an invoice).'
+    );
+  } else if (billingRegime === 'count_metered_or_trial') {
+    recommendedSubagentModel = 'inherit';
+    recommendedDisplayModel = telemetry.activeNode?.servedModel.displayName ?? null;
+    if (g5h === null && billingRegimeView.label === 'Quota info unavailable') {
+      reason = 'Live quota telemetry unavailable; defaulting to inherit.';
+      warnings.push('Live quota telemetry unavailable; defaulting to inherit');
+    } else {
+      reason = `Count-metered or trial quota active (${billingRegimeView.label}); defaulting to inherit.`;
+      warnings.push(
+        `Count-metered or trial quota active (${billingRegimeView.label}); percentage depletion alerts omitted.`
+      );
+    }
+  } else if ((g5h !== null && g5h < 15) || (gWk !== null && gWk < 10)) {
     recommendedSubagentModel = 'flash_lite';
     recommendedDisplayModel = 'Gemini Helium (Low)';
     if (g5h !== null && g5h < 15 && gWk !== null && gWk < 10) {
@@ -874,38 +992,39 @@ export function evaluateComputeBudget(params: {
     ? Math.round(telemetry.activeNode.contextWindow.pct * 10) / 10
     : null;
 
-  const warnings: string[] = [];
-  if (g5h === null) {
-    warnings.push('Live quota telemetry unavailable; defaulting to inherit');
-  } else if (g5h < 15) {
-    warnings.push(
-      `CRITICAL: Gemini 5h quota critically low (${g5h.toFixed(1)}% < 15%); downgrade subagents to flash_lite.`
-    );
-  } else if (g5h < 20) {
-    warnings.push(`CRITICAL: Gemini 5h quota critically low (${g5h.toFixed(1)}% < 20%).`);
-  } else if (g5h < 25) {
-    warnings.push(`Low Gemini 5h quota (${g5h.toFixed(1)}% < 25%); preserve budget with flash.`);
-  }
-
-  if (gWk !== null) {
-    if (gWk < 10) {
+  if (isConsumer) {
+    if (g5h === null) {
+      warnings.push('Live quota telemetry unavailable; defaulting to inherit');
+    } else if (g5h < 15) {
       warnings.push(
-        `CRITICAL: Gemini weekly quota critically low (${gWk.toFixed(1)}% < 10%); downgrade subagents to flash_lite.`
+        `CRITICAL: Gemini 5h quota critically low (${g5h.toFixed(1)}% < 15%); downgrade subagents to flash_lite.`
       );
-    } else if (gWk < 20) {
-      warnings.push(
-        `Low Gemini weekly quota (${gWk.toFixed(1)}% < 20%); preserve budget with flash.`
-      );
+    } else if (g5h < 20) {
+      warnings.push(`CRITICAL: Gemini 5h quota critically low (${g5h.toFixed(1)}% < 20%).`);
+    } else if (g5h < 25) {
+      warnings.push(`Low Gemini 5h quota (${g5h.toFixed(1)}% < 25%); preserve budget with flash.`);
     }
-  }
 
-  if (p3_5h !== null && p3_5h < 20) {
-    const bucketId = telemetry.quota?.thirdParty5h?.bucketId || '3p-5h';
-    warnings.push(`Low third-party quota (${bucketId}: ${p3_5h.toFixed(1)}% < 20%).`);
-  }
-  if (p3_wk !== null && p3_wk < 15) {
-    const bucketId = telemetry.quota?.thirdPartyWeekly?.bucketId || '3p-weekly';
-    warnings.push(`Low third-party quota (${bucketId}: ${p3_wk.toFixed(1)}% < 15%).`);
+    if (gWk !== null) {
+      if (gWk < 10) {
+        warnings.push(
+          `CRITICAL: Gemini weekly quota critically low (${gWk.toFixed(1)}% < 10%); downgrade subagents to flash_lite.`
+        );
+      } else if (gWk < 20) {
+        warnings.push(
+          `Low Gemini weekly quota (${gWk.toFixed(1)}% < 20%); preserve budget with flash.`
+        );
+      }
+    }
+
+    if (p3_5h !== null && p3_5h < 20) {
+      const bucketId = telemetry.quota?.thirdParty5h?.bucketId || '3p-5h';
+      warnings.push(`Low third-party quota (${bucketId}: ${p3_5h.toFixed(1)}% < 20%).`);
+    }
+    if (p3_wk !== null && p3_wk < 15) {
+      const bucketId = telemetry.quota?.thirdPartyWeekly?.bucketId || '3p-weekly';
+      warnings.push(`Low third-party quota (${bucketId}: ${p3_wk.toFixed(1)}% < 15%).`);
+    }
   }
 
   const activeRespModel = telemetry.activeNode?.servedModel.responseModel ?? '';
@@ -935,6 +1054,7 @@ export function evaluateComputeBudget(params: {
   return {
     generatedAt: telemetry.generatedAt,
     conversationId: telemetry.conversationId,
+    billingRegime,
     activeModel: telemetry.activeNode
       ? {
           displayName: telemetry.activeNode.servedModel.displayName,
@@ -946,10 +1066,10 @@ export function evaluateComputeBudget(params: {
       : null,
     contextWindowPct,
     quota: {
-      gemini5hRemainingPct: g5h,
-      geminiWeeklyRemainingPct: gWk,
-      thirdParty5hRemainingPct: p3_5h,
-      thirdPartyWeeklyRemainingPct: p3_wk,
+      gemini5hRemainingPct: showCountdowns ? g5h : null,
+      geminiWeeklyRemainingPct: showCountdowns ? gWk : null,
+      thirdParty5hRemainingPct: showCountdowns ? p3_5h : null,
+      thirdPartyWeeklyRemainingPct: showCountdowns ? p3_wk : null,
       resetInLabel,
     },
     bottleneckBucket,
@@ -963,10 +1083,14 @@ export function evaluateComputeBudget(params: {
 
 function buildStatusCardSummary(telemetry: LoadedMcpTelemetry): string {
   const active = telemetry.activeNode;
+  const regime = telemetry.billingRegime ?? telemetry.quota?.billingRegime;
   const g5h = telemetry.quota?.gemini5h;
-  const quotaStr = g5h
-    ? `Gemini 5h ${formatPct(g5h.remainingPct, 1)} (${g5h.resetInLabel})`
-    : 'Gemini 5h —';
+  const quotaStr =
+    regime && !regime.showConsumerCountdowns
+      ? regime.label
+      : g5h
+        ? `Gemini 5h ${formatPct(g5h.remainingPct, 1)} (${g5h.resetInLabel})`
+        : 'Gemini 5h —';
 
   if (!active) {
     const statusLabel = telemetry.hostConnected ? 'No active cascade' : 'Offline';

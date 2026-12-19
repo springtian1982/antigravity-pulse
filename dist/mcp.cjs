@@ -47,8 +47,208 @@ __export(server_exports, {
   startMcpServer: () => startMcpServer
 });
 module.exports = __toCommonJS(server_exports);
-var import_node_os2 = __toESM(require("node:os"), 1);
-var import_node_path4 = __toESM(require("node:path"), 1);
+var import_node_os3 = __toESM(require("node:os"), 1);
+var import_node_path5 = __toESM(require("node:path"), 1);
+
+// src/core/billing-regime.ts
+var import_node_fs = require("node:fs");
+var import_node_os = __toESM(require("node:os"), 1);
+var import_node_path = __toESM(require("node:path"), 1);
+var BYOK_PROVIDER_RE = /gemini[-_ ]?(?:api|direct|byok)/i;
+var PAYG_LABEL_RE = /\b(?:payg|pay[-_ ]?as[-_ ]?you[-_ ]?go|vertex|workspace\s+ai\s+credits)\b/i;
+var TEAM_LABEL_RE = /\b(?:teams?|business|enterprise|shared[-_ ]?quota)\b/i;
+var ROLLING_WINDOW_RE = /(?:5h|week(?:ly)?)/i;
+var UNDECREMENTED_THRESHOLD = 0.999999;
+function getByokSecretsPath(homeDir) {
+  const baseHome = homeDir?.trim() || import_node_os.default.homedir();
+  return import_node_path.default.join(baseHome, ".config", "antigravity", "byok-secrets.json");
+}
+function isTruthyEnvFlag(raw) {
+  if (typeof raw !== "string") {
+    return false;
+  }
+  const normalized = raw.trim().toLowerCase();
+  return normalized.length > 0 && normalized !== "0" && normalized !== "false";
+}
+function parseRemainingAmount(raw) {
+  if (raw === null || raw === void 0) {
+    return null;
+  }
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 ? raw : null;
+  }
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const parsed = Number(raw.trim());
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  }
+  return null;
+}
+function probeByokSecretsMetadata(input) {
+  const secretsPath = getByokSecretsPath(input.homeDir);
+  try {
+    if (input.fileExists && input.fileStat) {
+      if (!input.fileExists(secretsPath)) {
+        return { exists: false, sizeBytes: null };
+      }
+      const st2 = input.fileStat(secretsPath);
+      return st2 !== null ? { exists: true, sizeBytes: st2.size } : { exists: false, sizeBytes: null };
+    }
+    if (input.fileExists) {
+      return { exists: input.fileExists(secretsPath), sizeBytes: null };
+    }
+    if (input.fileStat) {
+      const st2 = input.fileStat(secretsPath);
+      return st2 !== null ? { exists: true, sizeBytes: st2.size } : { exists: false, sizeBytes: null };
+    }
+    if (!(0, import_node_fs.existsSync)(secretsPath)) {
+      return { exists: false, sizeBytes: null };
+    }
+    const st = (0, import_node_fs.statSync)(secretsPath);
+    if (!st.isFile()) {
+      return { exists: false, sizeBytes: null };
+    }
+    return { exists: true, sizeBytes: st.size };
+  } catch {
+    return { exists: false, sizeBytes: null };
+  }
+}
+function collectBucketSignals(quotaRaw, quotaBuckets) {
+  const bucketSignals = [];
+  const labelTexts = [];
+  const groups = quotaRaw?.response?.groups ?? quotaRaw?.groups ?? [];
+  const hasRawBuckets = groups.some((g) => Array.isArray(g.buckets) && g.buckets.length > 0);
+  for (const group of groups) {
+    const groupText = `${group.groupId ?? ""} ${group.displayName ?? ""}`.trim();
+    if (groupText) {
+      labelTexts.push(groupText);
+    }
+    for (const rawBucket of group.buckets ?? []) {
+      const b = rawBucket;
+      const bucketText = `${b.bucketId ?? ""} ${b.displayName ?? ""}`.trim();
+      const combined = `${groupText} ${bucketText}`.trim();
+      if (bucketText) {
+        labelTexts.push(bucketText);
+      }
+      const hasNumericFraction = typeof b.remainingFraction === "number" && Number.isFinite(b.remainingFraction);
+      const hasRemainingAmount = b.remainingAmount !== void 0;
+      bucketSignals.push({
+        labelText: combined,
+        windowText: `${b.window ?? ""} ${b.bucketId ?? ""} ${b.displayName ?? ""}`,
+        hasNumericFraction,
+        remainingFraction: hasNumericFraction ? Math.min(1, Math.max(0, b.remainingFraction)) : null,
+        hasRemainingAmount,
+        remainingAmount: parseRemainingAmount(b.remainingAmount),
+        isTeamOrPayg: PAYG_LABEL_RE.test(combined) || TEAM_LABEL_RE.test(combined)
+      });
+    }
+  }
+  if (!hasRawBuckets && Array.isArray(quotaBuckets)) {
+    for (const b of quotaBuckets) {
+      const combined = `${b.groupId ?? ""} ${b.bucketId ?? ""} ${b.displayName ?? ""}`.trim();
+      if (combined) {
+        labelTexts.push(combined);
+      }
+      const hasRemainingAmount = b.remainingAmount !== void 0;
+      const hasNumericFraction = !hasRemainingAmount && typeof b.remainingFraction === "number" && Number.isFinite(b.remainingFraction);
+      bucketSignals.push({
+        labelText: combined,
+        windowText: `${b.window ?? ""} ${b.bucketId ?? ""} ${b.displayName ?? ""}`,
+        hasNumericFraction,
+        remainingFraction: hasNumericFraction ? Math.min(1, Math.max(0, b.remainingFraction)) : null,
+        hasRemainingAmount,
+        remainingAmount: parseRemainingAmount(b.remainingAmount),
+        isTeamOrPayg: PAYG_LABEL_RE.test(combined) || TEAM_LABEL_RE.test(combined)
+      });
+    }
+  }
+  return { bucketSignals, labelTexts };
+}
+function detectBillingRegime(input) {
+  const env = input.env ?? process.env;
+  const { bucketSignals, labelTexts } = collectBucketSignals(input.quotaRaw, input.quotaBuckets);
+  const consumerRollingBuckets = bucketSignals.filter(
+    (b) => b.hasNumericFraction && !b.isTeamOrPayg && ROLLING_WINDOW_RE.test(b.windowText)
+  );
+  const hasConsumerRolling = consumerRollingBuckets.length > 0;
+  const allConsumerUndecremented = !hasConsumerRolling || consumerRollingBuckets.every(
+    (b) => b.remainingFraction !== null && b.remainingFraction >= UNDECREMENTED_THRESHOLD
+  );
+  const hasGeminiApiKeyEnv = Boolean(env.GEMINI_API_KEY?.trim());
+  const hasByokProvider = (input.apiProviders ?? []).some(
+    (p) => typeof p === "string" && BYOK_PROVIDER_RE.test(p)
+  );
+  const secretsMeta = probeByokSecretsMetadata(input);
+  if ((hasGeminiApiKeyEnv || hasByokProvider || secretsMeta.exists) && allConsumerUndecremented) {
+    const signals = [];
+    if (hasGeminiApiKeyEnv) signals.push("GEMINI_API_KEY env present");
+    if (hasByokProvider) signals.push("BYOK/Direct API provider detected");
+    if (secretsMeta.exists) {
+      signals.push(
+        secretsMeta.sizeBytes !== null ? `byok-secrets.json present (${secretsMeta.sizeBytes}B metadata only)` : "byok-secrets.json present (metadata only)"
+      );
+    }
+    return {
+      regime: "byok_gemini_api",
+      label: "BYOK Gemini API Key",
+      showConsumerCountdowns: false,
+      showCreditsUpsell: false,
+      thirdPartyAvailable: false,
+      noQuotaFallbackWarning: true,
+      reason: signals.join("; ")
+    };
+  }
+  const hasAdcAuth = isTruthyEnvFlag(env.AGY_ADC_AUTH);
+  const hasPaygLabel = labelTexts.some((text) => PAYG_LABEL_RE.test(text));
+  if ((hasAdcAuth || hasPaygLabel) && !hasConsumerRolling) {
+    const reasons = [];
+    if (hasAdcAuth) reasons.push("AGY_ADC_AUTH enabled");
+    if (hasPaygLabel) reasons.push("PAYG/Vertex quota group label matched");
+    return {
+      regime: "workspace_or_gcp_payg",
+      label: "PAYG \u6309\u91CF\u8BA1\u8D39",
+      showConsumerCountdowns: false,
+      showCreditsUpsell: false,
+      thirdPartyAvailable: true,
+      noQuotaFallbackWarning: false,
+      reason: reasons.join("; ")
+    };
+  }
+  const hasTeamLabel = labelTexts.some((text) => TEAM_LABEL_RE.test(text));
+  if (hasTeamLabel && !hasConsumerRolling) {
+    return {
+      regime: "workspace_shared_team",
+      label: "Gemini Teams Quota\uFF08\u5171\u4EAB\u914D\u989D\uFF09",
+      showConsumerCountdowns: false,
+      showCreditsUpsell: false,
+      thirdPartyAvailable: true,
+      noQuotaFallbackWarning: false,
+      reason: "Workspace shared team quota group detected"
+    };
+  }
+  const countBuckets = bucketSignals.filter((b) => b.hasRemainingAmount && !b.hasNumericFraction);
+  if (countBuckets.length > 0 || bucketSignals.length === 0) {
+    const firstAmount = countBuckets.find((b) => b.remainingAmount !== null)?.remainingAmount ?? null;
+    const label = firstAmount !== null ? `${firstAmount} remaining` : "Quota info unavailable";
+    return {
+      regime: "count_metered_or_trial",
+      label,
+      showConsumerCountdowns: false,
+      showCreditsUpsell: false,
+      thirdPartyAvailable: true,
+      noQuotaFallbackWarning: false,
+      reason: countBuckets.length > 0 ? "Count-metered remainingAmount bucket without fraction" : "No quota buckets reported"
+    };
+  }
+  return {
+    regime: "consumer_metered",
+    label: "Consumer Plan (5h / Weekly)",
+    showConsumerCountdowns: true,
+    showCreditsUpsell: false,
+    thirdPartyAvailable: true,
+    noQuotaFallbackWarning: false,
+    reason: "Consumer rolling quota buckets with remainingFraction"
+  };
+}
 
 // src/core/formatters.ts
 var CANONICAL_HUD_URI = "sidecar://antigravity-pulse/pulse_cockpit/hud";
@@ -186,6 +386,24 @@ var ORCHESTRATOR_MODEL_ENUMS = /* @__PURE__ */ new Set([
   "MODEL_PLACEHOLDER_M681"
   // Orchestrator (Argon, legacy)
 ]);
+var PLAN_REVIEW_RE = /\[plan review due\]/i;
+var EFFORT_RANK = {
+  xhigh: 4,
+  high: 3,
+  medium: 2,
+  low: 1,
+  minimal: 0,
+  flash: 0,
+  auto: 0,
+  unknown: 0
+};
+var TIER_RANK = {
+  apex: 3,
+  orchestrator: 2,
+  workhorse: 2,
+  fast: 1,
+  alert: 0
+};
 function isOrchestratorRequestedModel(rawOrLabel) {
   if (!rawOrLabel || typeof rawOrLabel !== "string") {
     return false;
@@ -195,6 +413,354 @@ function isOrchestratorRequestedModel(rawOrLabel) {
     return false;
   }
   return ORCHESTRATOR_MODEL_ENUMS.has(trimmed) || ORCHESTRATOR_MODEL_ENUMS.has(trimmed.toUpperCase()) || /orchestrator/i.test(trimmed);
+}
+function stepContainsPlanReviewHint(step) {
+  if (typeof step.metadata?.toolCall?.argumentsJson === "string") {
+    if (PLAN_REVIEW_RE.test(step.metadata.toolCall.argumentsJson)) {
+      return true;
+    }
+  }
+  if (typeof step.type === "string" && PLAN_REVIEW_RE.test(step.type)) {
+    return true;
+  }
+  const record = step;
+  for (const field of ["text", "content", "summary", "message", "prompt", "userInput", "plannerResponse"]) {
+    const val = record[field];
+    if (typeof val === "string" && PLAN_REVIEW_RE.test(val)) {
+      return true;
+    }
+  }
+  return false;
+}
+function extractTurnStepSignals(steps, stepIndices) {
+  if (!Array.isArray(steps) || steps.length === 0 || !Array.isArray(stepIndices) || stepIndices.length === 0) {
+    return { toolNames: [], hasPlanReviewHint: false };
+  }
+  const seenTools = /* @__PURE__ */ new Set();
+  const toolNames = [];
+  let hasPlanReviewHint = false;
+  for (const rawIdx of stepIndices) {
+    if (typeof rawIdx !== "number" || !Number.isFinite(rawIdx)) {
+      continue;
+    }
+    const idx = Math.trunc(rawIdx);
+    if (idx < 0 || idx >= steps.length) {
+      continue;
+    }
+    const step = steps[idx];
+    if (!step || typeof step !== "object") {
+      continue;
+    }
+    const toolName = step.metadata?.toolCall?.name;
+    if (typeof toolName === "string") {
+      const normalized = toolName.trim().toLowerCase();
+      if (normalized && !seenTools.has(normalized)) {
+        seenTools.add(normalized);
+        toolNames.push(normalized);
+      }
+    }
+    if (!hasPlanReviewHint && stepContainsPlanReviewHint(step)) {
+      hasPlanReviewHint = true;
+    }
+  }
+  return { toolNames, hasPlanReviewHint };
+}
+function getModelFamilyWeight(turn) {
+  const normalized = `${turn.servedDisplayName} ${turn.responseModel}`.toLowerCase().replace(/[\s._-]+/g, " ");
+  if (/\bcarbon\b/.test(normalized)) return 4;
+  if (/\bneon\b/.test(normalized)) return 3;
+  if (/\bopus\b/.test(normalized)) return 3;
+  if (/\bargon\b/.test(normalized)) return 3;
+  if (/\bhydrogen\b/.test(normalized)) return 2;
+  if (/\bhelium\b/.test(normalized)) return 2;
+  if (/\bsonnet\b/.test(normalized)) return 2;
+  if (/\bhaiku\b/.test(normalized)) return 1;
+  if (/\bflash\b/.test(normalized)) return 1;
+  return 0;
+}
+function getTurnModelKey(turn) {
+  const label = turn.servedDisplayName?.trim() || "";
+  const resp = turn.responseModel?.trim() || "";
+  return (label || resp || "unknown").toLowerCase();
+}
+function getTurnModelDisplay(turn) {
+  const label = turn.servedDisplayName?.trim() || "";
+  const resp = turn.responseModel?.trim() || "";
+  return label || resp || null;
+}
+function normalizeToolNames(names) {
+  if (!Array.isArray(names) || names.length === 0) {
+    return [];
+  }
+  const out = [];
+  for (const name of names) {
+    if (typeof name === "string") {
+      const normalized = name.trim().toLowerCase();
+      if (normalized) {
+        out.push(normalized);
+      }
+    }
+  }
+  return out;
+}
+function compareRankDesc(a, b) {
+  if (a.modelWeight !== b.modelWeight) {
+    return b.modelWeight - a.modelWeight;
+  }
+  if (a.effortWeight !== b.effortWeight) {
+    return b.effortWeight - a.effortWeight;
+  }
+  if (a.tierWeight !== b.tierWeight) {
+    return b.tierWeight - a.tierWeight;
+  }
+  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+}
+function safeNonNegative(value) {
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+function makeEmptySplitSummary() {
+  return {
+    isOrchestratorSession: false,
+    activeRole: "standalone",
+    plannerModel: null,
+    executorModel: null,
+    plannerTurns: 0,
+    executorTurns: 0,
+    plannerMs: 0,
+    executorMs: 0,
+    plannerTokens: 0,
+    executorTokens: 0,
+    handoffCount: 0,
+    reviewCount: 0
+  };
+}
+function detectSingleCascadeGroup(turns) {
+  let isOrchestratorSession = false;
+  const modelRanks = /* @__PURE__ */ new Map();
+  for (let i = 0; i < turns.length; i += 1) {
+    const turn = turns[i];
+    const prevSteps = normalizeToolNames(turn.prevTurnStepNames);
+    const currSteps = normalizeToolNames(turn.currTurnStepNames);
+    const hasHint = typeof turn.currTurnTextHint === "string" && PLAN_REVIEW_RE.test(turn.currTurnTextHint);
+    if (isOrchestratorRequestedModel(turn.requestedRaw) || isOrchestratorRequestedModel(turn.requestedDisplayName) || prevSteps.includes("exit_plan_mode") || prevSteps.includes("enter_plan_mode") || currSteps.includes("exit_plan_mode") || currSteps.includes("enter_plan_mode") || hasHint) {
+      isOrchestratorSession = true;
+    }
+    const key = getTurnModelKey(turn);
+    const label = getTurnModelDisplay(turn) ?? key;
+    const modelWeight = getModelFamilyWeight(turn);
+    const effortWeight = EFFORT_RANK[turn.effortTier] ?? 0;
+    const tierWeight = TIER_RANK[turn.tier] ?? 0;
+    const existing = modelRanks.get(key);
+    if (existing) {
+      existing.count += 1;
+      existing.lastIndex = i;
+      if (modelWeight > existing.modelWeight) existing.modelWeight = modelWeight;
+      if (effortWeight > existing.effortWeight) existing.effortWeight = effortWeight;
+      if (tierWeight > existing.tierWeight) existing.tierWeight = tierWeight;
+    } else {
+      modelRanks.set(key, {
+        key,
+        label,
+        modelWeight,
+        effortWeight,
+        tierWeight,
+        count: 1,
+        lastIndex: i
+      });
+    }
+  }
+  const rankedModels = Array.from(modelRanks.values()).sort(compareRankDesc);
+  const hasDualModelPair = isOrchestratorSession && rankedModels.length >= 2;
+  const highestModelKey = hasDualModelPair ? rankedModels[0].key : null;
+  const assignedRoles = new Array(turns.length);
+  const assignedTransitions = new Array(turns.length);
+  let prevRole = null;
+  let prevModelKey = null;
+  for (let i = 0; i < turns.length; i += 1) {
+    const turn = turns[i];
+    const prevTurn = i > 0 ? turns[i - 1] : null;
+    const prevSteps = normalizeToolNames(turn.prevTurnStepNames ?? prevTurn?.currTurnStepNames);
+    const currSteps = normalizeToolNames(turn.currTurnStepNames);
+    const hasEnterPlan = currSteps.includes("enter_plan_mode");
+    const hasPlanReviewHint = typeof turn.currTurnTextHint === "string" && PLAN_REVIEW_RE.test(turn.currTurnTextHint);
+    const hasExitPlanPrev = prevSteps.includes("exit_plan_mode");
+    const hasExitPlanCurr = currSteps.includes("exit_plan_mode");
+    const isDowngradeOrRetry = turn.retryCount > 0 || turn.routingStatus === "retrying" || turn.routingStatus === "mismatch_or_fallback";
+    const currModelKey = getTurnModelKey(turn);
+    const modelSwitched = prevModelKey !== null && currModelKey !== prevModelKey;
+    let role;
+    let transitionKind;
+    if (hasEnterPlan || hasPlanReviewHint) {
+      role = "planner";
+      transitionKind = isDowngradeOrRetry ? "fallback_downgrade" : "orchestrator_review";
+    } else if (hasExitPlanPrev) {
+      role = "executor";
+      transitionKind = isDowngradeOrRetry ? "fallback_downgrade" : "orchestrator_handoff";
+    } else if (isOrchestratorSession) {
+      if (hasDualModelPair) {
+        role = currModelKey === highestModelKey ? "planner" : "executor";
+      } else if (hasExitPlanCurr) {
+        role = "planner";
+      } else {
+        role = "standalone";
+      }
+      if (isDowngradeOrRetry) {
+        transitionKind = "fallback_downgrade";
+      } else if (prevRole === "planner" && role === "executor") {
+        transitionKind = "orchestrator_handoff";
+      } else if (prevRole === "executor" && role === "planner") {
+        transitionKind = "orchestrator_review";
+      } else if (role === "standalone" && modelSwitched) {
+        transitionKind = "manual_or_auto_switch";
+      } else {
+        transitionKind = "none";
+      }
+    } else {
+      role = "standalone";
+      if (isDowngradeOrRetry) {
+        transitionKind = "fallback_downgrade";
+      } else if (modelSwitched) {
+        transitionKind = "manual_or_auto_switch";
+      } else {
+        transitionKind = "none";
+      }
+    }
+    assignedRoles[i] = role;
+    assignedTransitions[i] = transitionKind;
+    prevRole = role;
+    prevModelKey = currModelKey;
+  }
+  let plannerModelLabel = null;
+  let executorModelLabel = null;
+  if (isOrchestratorSession) {
+    if (hasDualModelPair) {
+      plannerModelLabel = rankedModels[0].label;
+      const executorCandidates = rankedModels.slice(1).sort((a, b) => {
+        if (a.count !== b.count) return b.count - a.count;
+        if (a.lastIndex !== b.lastIndex) return b.lastIndex - a.lastIndex;
+        return compareRankDesc(a, b);
+      });
+      executorModelLabel = executorCandidates[0]?.label ?? null;
+    }
+    if (!plannerModelLabel) {
+      for (let i = turns.length - 1; i >= 0; i -= 1) {
+        if (assignedRoles[i] === "planner") {
+          plannerModelLabel = getTurnModelDisplay(turns[i]);
+          if (plannerModelLabel) break;
+        }
+      }
+    }
+    if (!executorModelLabel) {
+      for (let i = turns.length - 1; i >= 0; i -= 1) {
+        if (assignedRoles[i] === "executor") {
+          executorModelLabel = getTurnModelDisplay(turns[i]);
+          if (executorModelLabel) break;
+        }
+      }
+    }
+  }
+  const out = new Array(turns.length);
+  for (let i = 0; i < turns.length; i += 1) {
+    out[i] = {
+      isOrchestratorSession,
+      meta: {
+        orchestratorRole: assignedRoles[i],
+        transitionKind: assignedTransitions[i],
+        plannerModelLabel,
+        executorModelLabel
+      }
+    };
+  }
+  return out;
+}
+function detectOrchestratorSessionTurns(chronologicalTurns) {
+  if (!Array.isArray(chronologicalTurns) || chronologicalTurns.length === 0) {
+    return {
+      perTurn: [],
+      splitSummary: makeEmptySplitSummary()
+    };
+  }
+  const indicesByCascade = /* @__PURE__ */ new Map();
+  for (let i = 0; i < chronologicalTurns.length; i += 1) {
+    const cid = chronologicalTurns[i].cascadeId;
+    const list = indicesByCascade.get(cid);
+    if (list) {
+      list.push(i);
+    } else {
+      indicesByCascade.set(cid, [i]);
+    }
+  }
+  const perTurn = new Array(chronologicalTurns.length);
+  for (const indices of indicesByCascade.values()) {
+    const groupTurns = indices.map((idx) => chronologicalTurns[idx]);
+    const groupResults = detectSingleCascadeGroup(groupTurns);
+    for (let j = 0; j < indices.length; j += 1) {
+      perTurn[indices[j]] = groupResults[j];
+    }
+  }
+  let isOrchestratorSession = false;
+  let plannerModel = null;
+  let executorModel = null;
+  let plannerTurns = 0;
+  let executorTurns = 0;
+  let plannerMs = 0;
+  let executorMs = 0;
+  let plannerTokens = 0;
+  let executorTokens = 0;
+  let handoffCount = 0;
+  let reviewCount = 0;
+  for (let i = 0; i < chronologicalTurns.length; i += 1) {
+    const turn = chronologicalTurns[i];
+    const attr = perTurn[i];
+    if (attr.isOrchestratorSession) {
+      isOrchestratorSession = true;
+    }
+    if (!plannerModel && attr.meta.plannerModelLabel) {
+      plannerModel = attr.meta.plannerModelLabel;
+    }
+    if (!executorModel && attr.meta.executorModelLabel) {
+      executorModel = attr.meta.executorModelLabel;
+    }
+    if (attr.meta.orchestratorRole === "planner") {
+      plannerTurns += 1;
+      plannerMs += safeNonNegative(turn.totalMs);
+      plannerTokens += safeNonNegative(turn.totalTokens);
+    } else if (attr.meta.orchestratorRole === "executor") {
+      executorTurns += 1;
+      executorMs += safeNonNegative(turn.totalMs);
+      executorTokens += safeNonNegative(turn.totalTokens);
+    }
+    if (attr.meta.transitionKind === "orchestrator_handoff") {
+      handoffCount += 1;
+    } else if (attr.meta.transitionKind === "orchestrator_review") {
+      reviewCount += 1;
+    }
+  }
+  const lastMeta = perTurn[perTurn.length - 1].meta;
+  const activeRole = lastMeta.orchestratorRole;
+  if (lastMeta.plannerModelLabel) {
+    plannerModel = lastMeta.plannerModelLabel;
+  }
+  if (lastMeta.executorModelLabel) {
+    executorModel = lastMeta.executorModelLabel;
+  }
+  return {
+    perTurn,
+    splitSummary: {
+      isOrchestratorSession,
+      activeRole,
+      plannerModel: isOrchestratorSession ? plannerModel : null,
+      executorModel: isOrchestratorSession ? executorModel : null,
+      plannerTurns,
+      executorTurns,
+      plannerMs,
+      executorMs,
+      plannerTokens,
+      executorTokens,
+      handoffCount,
+      reviewCount
+    }
+  };
 }
 
 // src/core/model-catalog.ts
@@ -960,9 +1526,19 @@ function updateCascadeQuotaBaselines(input) {
 function toBucketView(rawBucket, groupId, nowMs) {
   const bucketId = (rawBucket.bucketId ?? "").trim();
   const displayName = (rawBucket.displayName ?? bucketId) || "Quota";
-  const rawFraction = typeof rawBucket.remainingFraction === "number" && Number.isFinite(rawBucket.remainingFraction) ? rawBucket.remainingFraction : 0;
+  const hasNumericFraction = typeof rawBucket.remainingFraction === "number" && Number.isFinite(rawBucket.remainingFraction);
+  const rawFraction = hasNumericFraction ? rawBucket.remainingFraction : 0;
   const remainingFraction = Math.min(1, Math.max(0, rawFraction));
   const remainingPct = remainingFraction * 100;
+  let remainingAmount;
+  let hasAmountWithoutFraction = false;
+  if (rawBucket.remainingAmount !== void 0) {
+    const parsedAmount = typeof rawBucket.remainingAmount === "number" ? rawBucket.remainingAmount : typeof rawBucket.remainingAmount === "string" && rawBucket.remainingAmount.trim() !== "" ? Number(rawBucket.remainingAmount.trim()) : Number.NaN;
+    remainingAmount = Number.isFinite(parsedAmount) && parsedAmount >= 0 ? parsedAmount : null;
+    if (!hasNumericFraction) {
+      hasAmountWithoutFraction = true;
+    }
+  }
   const resetTime = rawBucket.resetTime ?? null;
   const { resetInSeconds, resetInLabel } = formatResetCountdown(resetTime, nowMs);
   const inferredWindow = rawBucket.window?.trim() || (/week/i.test(`${bucketId} ${displayName}`) ? "weekly" : "5h");
@@ -972,14 +1548,15 @@ function toBucketView(rawBucket, groupId, nowMs) {
     displayName,
     window: inferredWindow,
     remainingFraction,
+    ...remainingAmount !== void 0 ? { remainingAmount } : {},
     remainingPct,
     resetTime,
     resetInSeconds,
     resetInLabel,
-    isLowAlert: remainingPct < 15
+    isLowAlert: hasAmountWithoutFraction ? false : remainingPct < 15
   };
 }
-function normalizeQuotaSummary(raw, prevCache, activeTreeNodeIds = [], fetchedAt = (/* @__PURE__ */ new Date()).toISOString(), burnSamples = [], activeCascades) {
+function normalizeQuotaSummary(raw, prevCache, activeTreeNodeIds = [], fetchedAt = (/* @__PURE__ */ new Date()).toISOString(), burnSamples = [], activeCascades, billingInput) {
   const parsedMs = Date.parse(fetchedAt);
   const nowMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
   const groups = raw?.response?.groups ?? raw?.groups ?? [];
@@ -1025,6 +1602,11 @@ function normalizeQuotaSummary(raw, prevCache, activeTreeNodeIds = [], fetchedAt
     }
   }
   const burnRate5hPctPerMin = computeBurnRate5hPctPerMin(burnSamples, nowMs);
+  const billingRegime = detectBillingRegime({
+    quotaRaw: raw,
+    quotaBuckets: buckets,
+    ...billingInput ?? {}
+  });
   return {
     quota: {
       fetchedAt,
@@ -1034,15 +1616,16 @@ function normalizeQuotaSummary(raw, prevCache, activeTreeNodeIds = [], fetchedAt
       thirdParty5h,
       thirdPartyWeekly,
       treeNetDelta5hPct,
-      burnRate5hPctPerMin
+      burnRate5hPctPerMin,
+      billingRegime
     },
     cascadeBaselines
   };
 }
 
 // src/core/topology-builder.ts
-var import_node_fs = require("node:fs");
-var import_node_path = __toESM(require("node:path"), 1);
+var import_node_fs2 = require("node:fs");
+var import_node_path2 = __toESM(require("node:path"), 1);
 
 // src/core/state-machine.ts
 var ERROR_REASON_RE = /RESOURCE_EXHAUSTED|429|QUOTA|ERROR|FAILED/i;
@@ -1382,12 +1965,12 @@ function readFallbackTitleFromAnnotations(antigravityDataDir, cascadeId) {
   if (!antigravityDataDir || !isSafeSegment(cascadeId)) {
     return null;
   }
-  const pbtxtPath = import_node_path.default.join(antigravityDataDir, "annotations", `${cascadeId}.pbtxt`);
-  if (!(0, import_node_fs.existsSync)(pbtxtPath)) {
+  const pbtxtPath = import_node_path2.default.join(antigravityDataDir, "annotations", `${cascadeId}.pbtxt`);
+  if (!(0, import_node_fs2.existsSync)(pbtxtPath)) {
     return null;
   }
   try {
-    const content = (0, import_node_fs.readFileSync)(pbtxtPath, "utf8");
+    const content = (0, import_node_fs2.readFileSync)(pbtxtPath, "utf8");
     const match = /^\s*title:\s*"((?:[^"\\]|\\.)*)"/m.exec(content);
     if (!match?.[1]) {
       return null;
@@ -1440,7 +2023,7 @@ function resolveCascadeTitle(summary, antigravityDataDir, cascadeId, role, extra
   return `Cascade ${cascadeId.slice(0, 8)}`;
 }
 function readParentRefsFromSqliteReadOnly(dbPath) {
-  if (!(0, import_node_fs.existsSync)(dbPath) || typeof process.getBuiltinModule !== "function") {
+  if (!(0, import_node_fs2.existsSync)(dbPath) || typeof process.getBuiltinModule !== "function") {
     return null;
   }
   const sqlite = process.getBuiltinModule("node:sqlite");
@@ -1528,18 +2111,18 @@ function buildTopologyGraph(input) {
     if (!input.antigravityDataDir) {
       continue;
     }
-    const sysGenDir = import_node_path.default.join(input.antigravityDataDir, "brain", parentCid, ".system_generated");
-    if (!(0, import_node_fs.existsSync)(sysGenDir)) {
+    const sysGenDir = import_node_path2.default.join(input.antigravityDataDir, "brain", parentCid, ".system_generated");
+    if (!(0, import_node_fs2.existsSync)(sysGenDir)) {
       continue;
     }
-    const subagentsDir = import_node_path.default.join(sysGenDir, "subagents");
-    if ((0, import_node_fs.existsSync)(subagentsDir)) {
+    const subagentsDir = import_node_path2.default.join(sysGenDir, "subagents");
+    if ((0, import_node_fs2.existsSync)(subagentsDir)) {
       try {
-        const files = (0, import_node_fs.readdirSync)(subagentsDir).filter((name) => name.endsWith(".json")).sort();
+        const files = (0, import_node_fs2.readdirSync)(subagentsDir).filter((name) => name.endsWith(".json")).sort();
         for (const fileName of files) {
-          const fullPath = import_node_path.default.join(subagentsDir, fileName);
+          const fullPath = import_node_path2.default.join(subagentsDir, fileName);
           try {
-            const parsed = JSON.parse((0, import_node_fs.readFileSync)(fullPath, "utf8"));
+            const parsed = JSON.parse((0, import_node_fs2.readFileSync)(fullPath, "utf8"));
             const subCid = parsed.conversationId?.trim();
             if (!subCid || subCid === parentCid) {
               continue;
@@ -1572,10 +2155,10 @@ function buildTopologyGraph(input) {
         );
       }
     }
-    const swarmMembersPath = import_node_path.default.join(sysGenDir, "swarm", "members.json");
-    if ((0, import_node_fs.existsSync)(swarmMembersPath)) {
+    const swarmMembersPath = import_node_path2.default.join(sysGenDir, "swarm", "members.json");
+    if ((0, import_node_fs2.existsSync)(swarmMembersPath)) {
       try {
-        const parsed = JSON.parse((0, import_node_fs.readFileSync)(swarmMembersPath, "utf8"));
+        const parsed = JSON.parse((0, import_node_fs2.readFileSync)(swarmMembersPath, "utf8"));
         for (const [memberName, member] of Object.entries(parsed?.members ?? {})) {
           if (!member || typeof member !== "object") {
             continue;
@@ -1639,8 +2222,8 @@ function buildTopologyGraph(input) {
       }
     }
     if (!rec.parentCascadeId && input.enableSqliteFallback !== false && input.antigravityDataDir && isSafeSegment(cid)) {
-      const dbPath = import_node_path.default.join(input.antigravityDataDir, "conversations", `${cid}.db`);
-      if ((0, import_node_fs.existsSync)(dbPath)) {
+      const dbPath = import_node_path2.default.join(input.antigravityDataDir, "conversations", `${cid}.db`);
+      if ((0, import_node_fs2.existsSync)(dbPath)) {
         const sqliteRefs = readParentRefsFromSqliteReadOnly(dbPath);
         if (sqliteRefs?.parentCascadeId && sqliteRefs.parentCascadeId !== cid) {
           rec.parentCascadeId = sqliteRefs.parentCascadeId;
@@ -1838,6 +2421,59 @@ function buildTopologyGraph(input) {
       if (aSpawn !== bSpawn) return aSpawn - bSpawn;
       return a < b ? -1 : a > b ? 1 : 0;
     });
+    let orchestratorMeta;
+    const genEntriesWithChat = genMetas.map((entry, entryIndex) => ({ entry, entryIndex })).filter((item) => Boolean(item.entry?.chatModel));
+    if (genEntriesWithChat.length > 0) {
+      const rawOffset = input.stepOffsetByCascade?.[cid];
+      const stepOffset = typeof rawOffset === "number" && Number.isFinite(rawOffset) && rawOffset > 0 ? Math.trunc(rawOffset) : 0;
+      const orderedGenEntries = [...genEntriesWithChat].sort((a, b) => {
+        const aChat = a.entry.chatModel;
+        const bChat = b.entry.chatModel;
+        const aMs = Date.parse(aChat.chatStartMetadata?.createdAt ?? aChat.createdAt ?? aChat.timestamp ?? "") || 0;
+        const bMs = Date.parse(bChat.chatStartMetadata?.createdAt ?? bChat.createdAt ?? bChat.timestamp ?? "") || 0;
+        if (aMs !== bMs) return aMs - bMs;
+        const aFirst = Array.isArray(a.entry.stepIndices) && typeof a.entry.stepIndices[0] === "number" ? Math.trunc(a.entry.stepIndices[0]) : Number.MAX_SAFE_INTEGER;
+        const bFirst = Array.isArray(b.entry.stepIndices) && typeof b.entry.stepIndices[0] === "number" ? Math.trunc(b.entry.stepIndices[0]) : Number.MAX_SAFE_INTEGER;
+        if (aFirst !== bFirst) return aFirst - bFirst;
+        return a.entryIndex - b.entryIndex;
+      });
+      const turnSignals = orderedGenEntries.map(({ entry }) => {
+        const cm = entry.chatModel;
+        const stepIndices = Array.isArray(entry.stepIndices) ? entry.stepIndices.filter((idx) => typeof idx === "number" && Number.isFinite(idx)).map((idx) => Math.trunc(idx)) : [];
+        const localIndices = stepOffset > 0 ? stepIndices.map((idx) => idx - stepOffset) : stepIndices;
+        const stepSig = extractTurnStepSignals(tailSteps, localIndices);
+        const turnReqRaw = cm.customMetadata?.model_enum?.trim() || (rec.requestedModelRaw && rec.requestedModelRaw !== "unknown" ? rec.requestedModelRaw : null);
+        const turnRouting = reconcileRequestedVsServed({
+          catalog: input.modelCatalog,
+          requestedModelRaw: turnReqRaw,
+          requestedSource,
+          latestGenMeta: entry
+        });
+        const usage = cm.usage;
+        const totalTokens = toIntToken(usage?.inputTokens) + toIntToken(usage?.cacheReadTokens) + toIntToken(usage?.outputTokens);
+        const totalMs = parseDurationMs(cm.timeToFirstToken) + parseDurationMs(cm.streamingDuration);
+        return {
+          cascadeId: cid,
+          requestedRaw: turnReqRaw,
+          requestedDisplayName: turnRouting.requestedModel.displayName,
+          servedDisplayName: turnRouting.servedModel.displayName,
+          responseModel: turnRouting.servedModel.responseModel,
+          tier: turnRouting.servedModel.tier,
+          effortTier: turnRouting.servedModel.effortTier,
+          retryCount: turnRouting.retryCount,
+          routingStatus: turnRouting.routingStatus,
+          stepIndices,
+          totalMs,
+          totalTokens,
+          currTurnStepNames: stepSig.toolNames,
+          currTurnTextHint: stepSig.hasPlanReviewHint ? "[plan review due]" : null
+        };
+      });
+      const detected = detectOrchestratorSessionTurns(turnSignals);
+      if (detected.splitSummary.isOrchestratorSession && detected.perTurn.length > 0) {
+        orchestratorMeta = detected.perTurn[detected.perTurn.length - 1].meta;
+      }
+    }
     const node = {
       cascadeId: cid,
       rootCascadeId: rootByCascadeId[cid] ?? cid,
@@ -1874,6 +2510,7 @@ function buildTopologyGraph(input) {
       lastModifiedTime,
       spawnStepIndex: rec.spawnStepIndex,
       ...rec.swarmState ? { swarmState: rec.swarmState } : {},
+      ...orchestratorMeta ? { orchestratorMeta } : {},
       childrenIds: sortedChildren
     };
     nodesByCascadeId[cid] = node;
@@ -2073,16 +2710,17 @@ var ReadOnlyLsClient = class {
 };
 
 // src/state/state-dir.ts
-var import_node_fs2 = require("node:fs");
-var import_node_os = __toESM(require("node:os"), 1);
-var import_node_path2 = __toESM(require("node:path"), 1);
+var import_node_fs3 = require("node:fs");
+var import_node_os2 = __toESM(require("node:os"), 1);
+var import_node_path3 = __toESM(require("node:path"), 1);
 var UUID_REGEX = /^[0-9a-f-]{36}$/i;
 var RING_MAX_BYTES = 512 * 1024;
+var FINOPS_LEDGER_MAX_BYTES = 1024 * 1024;
 var atomicTmpSeq = 0;
 function tryChmod(targetPath, mode) {
   if (process.platform === "win32") return;
   try {
-    (0, import_node_fs2.chmodSync)(targetPath, mode);
+    (0, import_node_fs3.chmodSync)(targetPath, mode);
   } catch {
   }
 }
@@ -2093,33 +2731,35 @@ function resolveStateDir(overrideDir) {
   const trimmedOverride = overrideDir?.trim();
   const envStateDir = process.env.ANTIGRAVITY_PULSE_STATE_DIR?.trim();
   const pluginData = process.env.PLUGIN_DATA?.trim();
-  const appDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR?.trim() || process.env.ANTIGRAVITY_DATA_DIR?.trim() || import_node_path2.default.join(import_node_os.default.homedir(), ".gemini", "antigravity");
-  const chosen = trimmedOverride || envStateDir || pluginData || import_node_path2.default.join(appDataDir, "plugin_data", "antigravity-pulse");
-  return import_node_path2.default.resolve(chosen);
+  const appDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR?.trim() || process.env.ANTIGRAVITY_DATA_DIR?.trim() || import_node_path3.default.join(import_node_os2.default.homedir(), ".gemini", "antigravity");
+  const chosen = trimmedOverride || envStateDir || pluginData || import_node_path3.default.join(appDataDir, "plugin_data", "antigravity-pulse");
+  return import_node_path3.default.resolve(chosen);
 }
 function getStatePaths(overrideDir) {
   const stateDir = resolveStateDir(overrideDir);
   return {
     stateDir,
-    eventsRing: import_node_path2.default.join(stateDir, "events.ring.jsonl"),
-    eventsRingPrev: import_node_path2.default.join(stateDir, "events.ring.prev.jsonl"),
-    liveSnapshot: import_node_path2.default.join(stateDir, "live-snapshot.json"),
-    modelMap: import_node_path2.default.join(stateDir, "model-map.json"),
-    quotaCache: import_node_path2.default.join(stateDir, "quota-cache.json"),
-    configPath: import_node_path2.default.join(stateDir, "config.json"),
-    stampDedup: import_node_path2.default.join(stateDir, "stamp-dedup.json")
+    eventsRing: import_node_path3.default.join(stateDir, "events.ring.jsonl"),
+    eventsRingPrev: import_node_path3.default.join(stateDir, "events.ring.prev.jsonl"),
+    finopsLedger: import_node_path3.default.join(stateDir, "finops-ledger.jsonl"),
+    finopsLedgerPrev: import_node_path3.default.join(stateDir, "finops-ledger.prev.jsonl"),
+    liveSnapshot: import_node_path3.default.join(stateDir, "live-snapshot.json"),
+    modelMap: import_node_path3.default.join(stateDir, "model-map.json"),
+    quotaCache: import_node_path3.default.join(stateDir, "quota-cache.json"),
+    configPath: import_node_path3.default.join(stateDir, "config.json"),
+    stampDedup: import_node_path3.default.join(stateDir, "stamp-dedup.json")
   };
 }
 function ensureStateDir(overrideDir) {
   const stateDir = resolveStateDir(overrideDir);
-  (0, import_node_fs2.mkdirSync)(stateDir, { recursive: true, mode: 448 });
+  (0, import_node_fs3.mkdirSync)(stateDir, { recursive: true, mode: 448 });
   tryChmod(stateDir, 448);
   return stateDir;
 }
 function writeJsonAtomic(filePath, data) {
-  const parentDir = import_node_path2.default.dirname(filePath);
-  if (!(0, import_node_fs2.existsSync)(parentDir)) {
-    (0, import_node_fs2.mkdirSync)(parentDir, { recursive: true, mode: 448 });
+  const parentDir = import_node_path3.default.dirname(filePath);
+  if (!(0, import_node_fs3.existsSync)(parentDir)) {
+    (0, import_node_fs3.mkdirSync)(parentDir, { recursive: true, mode: 448 });
     tryChmod(parentDir, 448);
   }
   atomicTmpSeq = atomicTmpSeq + 1 >>> 0;
@@ -2128,13 +2768,13 @@ function writeJsonAtomic(filePath, data) {
   const serialized = `${JSON.stringify(data, null, 2)}
 `;
   try {
-    (0, import_node_fs2.writeFileSync)(tmpPath, serialized, { encoding: "utf8", mode: 384 });
+    (0, import_node_fs3.writeFileSync)(tmpPath, serialized, { encoding: "utf8", mode: 384 });
     tryChmod(tmpPath, 384);
-    (0, import_node_fs2.renameSync)(tmpPath, filePath);
+    (0, import_node_fs3.renameSync)(tmpPath, filePath);
   } catch (err) {
     try {
-      if ((0, import_node_fs2.existsSync)(tmpPath)) {
-        (0, import_node_fs2.unlinkSync)(tmpPath);
+      if ((0, import_node_fs3.existsSync)(tmpPath)) {
+        (0, import_node_fs3.unlinkSync)(tmpPath);
       }
     } catch {
     }
@@ -2143,10 +2783,10 @@ function writeJsonAtomic(filePath, data) {
 }
 function readJsonSafe(filePath, fallback) {
   try {
-    if (!(0, import_node_fs2.existsSync)(filePath)) {
+    if (!(0, import_node_fs3.existsSync)(filePath)) {
       return fallback;
     }
-    const raw = (0, import_node_fs2.readFileSync)(filePath, "utf8");
+    const raw = (0, import_node_fs3.readFileSync)(filePath, "utf8");
     if (!raw.trim()) {
       return fallback;
     }
@@ -2173,6 +2813,7 @@ var VALID_TIMELINE_SCOPES = /* @__PURE__ */ new Set([
   "tree"
 ]);
 var PROTO_POLLUTION_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+var SAFE_MODEL_KEY_RE = /^[a-z0-9._-]{1,64}$/i;
 var ALLOWED_ROOT_KEYS = /* @__PURE__ */ new Set([
   "version",
   "updatedAt",
@@ -2180,8 +2821,18 @@ var ALLOWED_ROOT_KEYS = /* @__PURE__ */ new Set([
   "hudSortMode",
   "timelineScope",
   "stampOnOrchestratorHandoff",
+  "preview2027CachePricing",
+  "pricingOverrides",
   "smartThresholds",
   "pollIntervalsMs"
+]);
+var ALLOWED_PRICING_OVERRIDE_KEYS = /* @__PURE__ */ new Set([
+  "inputUsdPer1M",
+  "outputUsdPer1M",
+  "cacheReadMultiplier",
+  "cacheWriteMultiplier",
+  "minCacheTtlMs",
+  "pricingEstimated"
 ]);
 var PCT_THRESHOLD_KEYS = /* @__PURE__ */ new Set([
   "contextWarnPct",
@@ -2202,6 +2853,8 @@ var DEFAULT_PULSE_USER_CONFIG = {
   hudSortMode: "active-first",
   timelineScope: "tree",
   stampOnOrchestratorHandoff: false,
+  preview2027CachePricing: false,
+  pricingOverrides: {},
   smartThresholds: {
     contextWarnPct: 70,
     contextCriticalPct: 85,
@@ -2285,6 +2938,79 @@ function validateConfigPatch(patch) {
     }
     out.stampOnOrchestratorHandoff = patch.stampOnOrchestratorHandoff;
   }
+  if (Object.hasOwn(patch, "preview2027CachePricing") && patch.preview2027CachePricing !== void 0) {
+    if (typeof patch.preview2027CachePricing !== "boolean") {
+      throw new ConfigValidationError("Invalid preview2027CachePricing: expected boolean");
+    }
+    out.preview2027CachePricing = patch.preview2027CachePricing;
+  }
+  if (Object.hasOwn(patch, "pricingOverrides") && patch.pricingOverrides !== void 0) {
+    if (!isPlainRecord(patch.pricingOverrides)) {
+      throw new ConfigValidationError("pricingOverrides must be a plain JSON object");
+    }
+    const rawOverrides = patch.pricingOverrides;
+    const validatedOverrides = {};
+    for (const modelKey of Object.getOwnPropertyNames(rawOverrides)) {
+      if (PROTO_POLLUTION_KEYS.has(modelKey)) {
+        continue;
+      }
+      if (!SAFE_MODEL_KEY_RE.test(modelKey)) {
+        throw new ConfigValidationError(`Invalid pricingOverrides model key: ${modelKey}`);
+      }
+      const rawEntry = rawOverrides[modelKey];
+      if (!isPlainRecord(rawEntry)) {
+        throw new ConfigValidationError(
+          `Invalid pricingOverrides.${modelKey}: expected plain object`
+        );
+      }
+      const validatedEntry = {};
+      for (const field of Object.getOwnPropertyNames(rawEntry)) {
+        if (PROTO_POLLUTION_KEYS.has(field)) {
+          continue;
+        }
+        if (!ALLOWED_PRICING_OVERRIDE_KEYS.has(field)) {
+          throw new ConfigValidationError(
+            `Unknown pricingOverrides.${modelKey} field: ${field}`
+          );
+        }
+        const rawVal = rawEntry[field];
+        if (rawVal === void 0) {
+          continue;
+        }
+        if (field === "pricingEstimated") {
+          if (typeof rawVal !== "boolean") {
+            throw new ConfigValidationError(
+              `Invalid pricingOverrides.${modelKey}.pricingEstimated: expected boolean`
+            );
+          }
+          validatedEntry.pricingEstimated = rawVal;
+        } else if (field === "inputUsdPer1M" || field === "outputUsdPer1M") {
+          if (typeof rawVal !== "number" || !Number.isFinite(rawVal) || rawVal < 0) {
+            throw new ConfigValidationError(
+              `Invalid pricingOverrides.${modelKey}.${field}: expected finite non-negative number`
+            );
+          }
+          validatedEntry[field] = rawVal;
+        } else if (field === "cacheReadMultiplier" || field === "cacheWriteMultiplier") {
+          validatedEntry[field] = assertBoundedNumber(
+            rawVal,
+            `pricingOverrides.${modelKey}.${field}`,
+            0,
+            10
+          );
+        } else if (field === "minCacheTtlMs") {
+          validatedEntry.minCacheTtlMs = assertBoundedNumber(
+            rawVal,
+            `pricingOverrides.${modelKey}.minCacheTtlMs`,
+            0,
+            864e5
+          );
+        }
+      }
+      validatedOverrides[modelKey] = validatedEntry;
+    }
+    out.pricingOverrides = validatedOverrides;
+  }
   if (Object.hasOwn(patch, "smartThresholds") && patch.smartThresholds !== void 0) {
     if (!isPlainRecord(patch.smartThresholds)) {
       throw new ConfigValidationError("smartThresholds must be an object");
@@ -2343,13 +3069,40 @@ function validateConfigPatch(patch) {
   }
   return out;
 }
+function clonePricingOverrides(source) {
+  const out = {};
+  if (!source) {
+    return out;
+  }
+  for (const key of Object.getOwnPropertyNames(source)) {
+    if (PROTO_POLLUTION_KEYS.has(key)) {
+      continue;
+    }
+    out[key] = { ...source[key] };
+  }
+  return out;
+}
 function mergeConfig(base, patch) {
+  const mergedOverrides = clonePricingOverrides(base.pricingOverrides);
+  if (patch.pricingOverrides) {
+    for (const key of Object.getOwnPropertyNames(patch.pricingOverrides)) {
+      if (PROTO_POLLUTION_KEYS.has(key)) {
+        continue;
+      }
+      mergedOverrides[key] = {
+        ...mergedOverrides[key] ?? {},
+        ...patch.pricingOverrides[key]
+      };
+    }
+  }
   return {
     version: 1,
     inlineStampMode: patch.inlineStampMode ?? base.inlineStampMode,
     hudSortMode: patch.hudSortMode ?? base.hudSortMode,
     timelineScope: patch.timelineScope ?? base.timelineScope,
     stampOnOrchestratorHandoff: patch.stampOnOrchestratorHandoff ?? base.stampOnOrchestratorHandoff,
+    preview2027CachePricing: patch.preview2027CachePricing ?? base.preview2027CachePricing,
+    pricingOverrides: mergedOverrides,
     smartThresholds: {
       ...base.smartThresholds,
       ...patch.smartThresholds ?? {}
@@ -2367,6 +3120,7 @@ function loadConfig(overrideDir) {
   if (!isPlainRecord(raw)) {
     return {
       ...DEFAULT_PULSE_USER_CONFIG,
+      pricingOverrides: clonePricingOverrides(DEFAULT_PULSE_USER_CONFIG.pricingOverrides),
       smartThresholds: { ...DEFAULT_PULSE_USER_CONFIG.smartThresholds },
       pollIntervalsMs: { ...DEFAULT_PULSE_USER_CONFIG.pollIntervalsMs }
     };
@@ -2381,6 +3135,7 @@ function loadConfig(overrideDir) {
   } catch {
     return {
       ...DEFAULT_PULSE_USER_CONFIG,
+      pricingOverrides: clonePricingOverrides(DEFAULT_PULSE_USER_CONFIG.pricingOverrides),
       smartThresholds: { ...DEFAULT_PULSE_USER_CONFIG.smartThresholds },
       pollIntervalsMs: { ...DEFAULT_PULSE_USER_CONFIG.pollIntervalsMs }
     };
@@ -2398,9 +3153,12 @@ function updateConfigPartial(patch, overrideDir) {
 
 // src/mcp/embed-card.ts
 var import_node_crypto = require("node:crypto");
-var import_node_fs3 = require("node:fs");
-var import_node_path3 = __toESM(require("node:path"), 1);
+var import_node_fs4 = require("node:fs");
+var import_node_path4 = __toESM(require("node:path"), 1);
 var import_node_url = require("node:url");
+
+// src/core/finops-calculator.ts
+var CACHE_POLICY_2027_EFFECTIVE_MS = Date.parse("2027-01-12T00:00:00Z");
 
 // src/core/fleet-builder.ts
 var ROLLING_5H_WINDOW_MS = 5 * 60 * 60 * 1e3;
@@ -2409,7 +3167,8 @@ var EFFORT_SHORT_MAP = {
   high: "(H)",
   medium: "(M)",
   med: "(M)",
-  low: "(L)"
+  low: "(L)",
+  minimal: "(Min)"
 };
 function compactModelLabel(servedModel) {
   let label = (servedModel.displayName || servedModel.responseModel || servedModel.modelEnum || "Unknown").trim();
@@ -2421,12 +3180,15 @@ function compactModelLabel(servedModel) {
     label = pendingStripped;
   }
   let effortSuffix = "";
-  const effortMatch = /\s*\((xhigh|high|medium|med|low)\)\s*$/i.exec(label);
+  const effortMatch = /\s*\((xhigh|high|medium|med|low|minimal)\)\s*$/i.exec(label);
   if (effortMatch?.[1]) {
     effortSuffix = EFFORT_SHORT_MAP[effortMatch[1].toLowerCase()] ?? "";
     label = label.slice(0, effortMatch.index).trim();
   }
-  label = label.replace(/^(?:Gemini|Claude)\s+(?:\d+(?:\.\d+)*\s+)?/i, "").replace(/^OpenAI\s+/i, "").replace(/^(Opus|Sonnet|Haiku|Carbon|Argon|Hydrogen|Flash(?:\s+Lite)?)\s+\d+(?:\.\d+)*$/i, "$1").trim();
+  label = label.replace(/^(?:Gemini|Claude)\s+(?:\d+(?:\.\d+)*\s+)?/i, "").replace(/^OpenAI\s+/i, "").replace(
+    /^(Opus|Sonnet|Haiku|Carbon|Neon|Helium|Argon|Hydrogen|Flash(?:\s+Lite)?)\s+\d+(?:\.\d+)*$/i,
+    "$1"
+  ).trim();
   if (!label) {
     label = "Unknown";
   }
@@ -2851,8 +3613,16 @@ html, body {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 6px;
 }
+.billing-strip {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
 @media (max-width: 460px) {
   .fuel-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 420px) {
+  .billing-strip { grid-template-columns: minmax(0, 1fr); }
 }
 .fuel-cell {
   background: var(--surface-alt);
@@ -3041,20 +3811,56 @@ function buildStatusCardHtml(input) {
     `  </div>`,
     `</section>`
   ].join("\n");
-  const fuelHtml = [
-    `<section class="panel fuel-strip">`,
-    formatBucketCell("Gemini 5h", g5h),
-    formatBucketCell("Gemini Wk", gWk),
-    formatBucketCell("3P 5h", p3),
-    [
-      `<div class="fuel-cell" data-fuel-level="ok">`,
-      `  <span class="fuel-label">Tree \u0394Quota</span>`,
-      `  <span class="fuel-val tabular-nums">${escapeHtml(treeDelta)}</span>`,
-      `  <span class="fuel-sub tabular-nums">${escapeHtml(resetSub)}</span>`,
-      `</div>`
-    ].join("\n"),
-    `</section>`
-  ].join("\n");
+  const billingRegime = input.quota?.billingRegime;
+  const hideConsumerCountdowns = billingRegime?.showConsumerCountdowns === false;
+  let fuelHtml;
+  if (hideConsumerCountdowns && billingRegime) {
+    const tokenSourceNodes = nodes.length > 0 ? nodes : active ? [active] : [];
+    let totalIn = 0;
+    let totalOut = 0;
+    let totalCache = 0;
+    for (const node of tokenSourceNodes) {
+      totalIn += Math.max(0, node.tokens.inputTokens);
+      totalOut += Math.max(0, node.tokens.outputTokens);
+      totalCache += Math.max(0, node.tokens.cacheReadTokens);
+    }
+    const countBucket = (input.quota?.buckets ?? []).find(
+      (b) => b.remainingAmount !== null && b.remainingAmount !== void 0
+    );
+    const regimeDisplayLabel = billingRegime.regime === "count_metered_or_trial" ? countBucket ? `${countBucket.remainingAmount} remaining` : "Quota info unavailable" : billingRegime.label;
+    const regimeSub = billingRegime.regime === "byok_gemini_api" ? "API Key \xB7 No plan fallback" : billingRegime.regime === "workspace_shared_team" ? "Shared organization pool" : billingRegime.regime === "workspace_or_gcp_payg" ? "Per-token billing" : "Count-based balance";
+    const usageVal = tokenSourceNodes.length > 0 ? `In ${formatTokensCompact(totalIn)} / Out ${formatTokensCompact(totalOut)}` : "\u2014";
+    const usageSub = tokenSourceNodes.length > 0 ? `Cache ${formatTokensCompact(totalCache)} \xB7 ${tokenSourceNodes.length} node${tokenSourceNodes.length === 1 ? "" : "s"}` : "No token usage recorded";
+    fuelHtml = [
+      `<section class="panel billing-strip" data-regime="${escapeHtml(billingRegime.regime)}">`,
+      `  <div class="fuel-cell" data-fuel-level="ok">`,
+      `    <span class="fuel-label">Billing</span>`,
+      `    <span class="fuel-val tabular-nums">${escapeHtml(regimeDisplayLabel)}</span>`,
+      `    <span class="fuel-sub">${escapeHtml(regimeSub)}</span>`,
+      `  </div>`,
+      `  <div class="fuel-cell" data-fuel-level="ok">`,
+      `    <span class="fuel-label">Tree Tokens</span>`,
+      `    <span class="fuel-val tabular-nums">${escapeHtml(usageVal)}</span>`,
+      `    <span class="fuel-sub tabular-nums">${escapeHtml(usageSub)}</span>`,
+      `  </div>`,
+      `</section>`
+    ].join("\n");
+  } else {
+    fuelHtml = [
+      `<section class="panel fuel-strip">`,
+      formatBucketCell("Gemini 5h", g5h),
+      formatBucketCell("Gemini Wk", gWk),
+      formatBucketCell("3P 5h", p3),
+      [
+        `<div class="fuel-cell" data-fuel-level="ok">`,
+        `  <span class="fuel-label">Tree \u0394Quota</span>`,
+        `  <span class="fuel-val tabular-nums">${escapeHtml(treeDelta)}</span>`,
+        `  <span class="fuel-sub tabular-nums">${escapeHtml(resetSub)}</span>`,
+        `</div>`
+      ].join("\n"),
+      `</section>`
+    ].join("\n");
+  }
   const bannerList = [];
   if (input.smartGovernanceBanner?.active && input.smartGovernanceBanner.message) {
     bannerList.push(
@@ -3117,7 +3923,7 @@ function buildStatusCardHtml(input) {
 function tryChmod2(targetPath, mode) {
   if (process.platform === "win32") return;
   try {
-    (0, import_node_fs3.chmodSync)(targetPath, mode);
+    (0, import_node_fs4.chmodSync)(targetPath, mode);
   } catch {
   }
 }
@@ -3137,29 +3943,29 @@ function resolveSafeCardConversationSegment(conversationId) {
 function writeStatusCardFile(input, options = {}) {
   const safeCid = resolveSafeCardConversationSegment(input.conversationId);
   const paths = getStatePaths(options.stateDir);
-  const cardsDir = import_node_path3.default.join(paths.stateDir, "cards");
-  (0, import_node_fs3.mkdirSync)(paths.stateDir, { recursive: true, mode: 448 });
+  const cardsDir = import_node_path4.default.join(paths.stateDir, "cards");
+  (0, import_node_fs4.mkdirSync)(paths.stateDir, { recursive: true, mode: 448 });
   tryChmod2(paths.stateDir, 448);
-  (0, import_node_fs3.mkdirSync)(cardsDir, { recursive: true, mode: 448 });
+  (0, import_node_fs4.mkdirSync)(cardsDir, { recursive: true, mode: 448 });
   tryChmod2(cardsDir, 448);
   const ts = typeof options.timestampMs === "number" && Number.isFinite(options.timestampMs) ? Math.trunc(options.timestampMs) : Date.now();
   const fileName = `${safeCid}-${ts}.html`;
-  const outputPath = import_node_path3.default.join(cardsDir, fileName);
-  const resolvedCardsDir = import_node_path3.default.resolve(cardsDir);
-  const resolvedOut = import_node_path3.default.resolve(outputPath);
-  if (!resolvedOut.startsWith(`${resolvedCardsDir}${import_node_path3.default.sep}`)) {
+  const outputPath = import_node_path4.default.join(cardsDir, fileName);
+  const resolvedCardsDir = import_node_path4.default.resolve(cardsDir);
+  const resolvedOut = import_node_path4.default.resolve(outputPath);
+  if (!resolvedOut.startsWith(`${resolvedCardsDir}${import_node_path4.default.sep}`)) {
     throw new RangeError("Refusing to write status card outside $PULSE_STATE_DIR/cards");
   }
   const html = buildStatusCardHtml(input);
   const tmpPath = `${outputPath}.${process.pid}.${ts}.${(0, import_node_crypto.randomBytes)(4).toString("hex")}.tmp`;
   try {
-    (0, import_node_fs3.writeFileSync)(tmpPath, html, { encoding: "utf8", mode: 384 });
+    (0, import_node_fs4.writeFileSync)(tmpPath, html, { encoding: "utf8", mode: 384 });
     tryChmod2(tmpPath, 384);
-    (0, import_node_fs3.renameSync)(tmpPath, outputPath);
+    (0, import_node_fs4.renameSync)(tmpPath, outputPath);
   } catch (err) {
     try {
-      if ((0, import_node_fs3.existsSync)(tmpPath)) {
-        (0, import_node_fs3.unlinkSync)(tmpPath);
+      if ((0, import_node_fs4.existsSync)(tmpPath)) {
+        (0, import_node_fs4.unlinkSync)(tmpPath);
       }
     } catch {
     }
@@ -3175,7 +3981,7 @@ function writeStatusCardFile(input, options = {}) {
 
 // src/mcp/server.ts
 var MCP_SERVER_NAME = "antigravity-pulse";
-var MCP_SERVER_VERSION = "0.2.0";
+var MCP_SERVER_VERSION = "0.3.0";
 var DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 var SIDECAR_PILL_MARKDOWN = `[Model Pulse](${CANONICAL_HUD_URI})`;
 var MAX_CONTENT_LENGTH_BYTES = 16 * 1024 * 1024;
@@ -3531,15 +4337,17 @@ async function loadMcpTelemetry(options = {}) {
   const generatedAt = new Date(nowMs).toISOString();
   const paths = getStatePaths(options.context?.stateDir);
   const config = loadConfig(paths.stateDir);
-  const antigravityDataDir = options.context?.antigravityDataDir?.trim() || env.ANTIGRAVITY_DATA_DIR?.trim() || import_node_path4.default.join(import_node_os2.default.homedir(), ".gemini", "antigravity");
+  const antigravityDataDir = options.context?.antigravityDataDir?.trim() || env.ANTIGRAVITY_DATA_DIR?.trim() || import_node_path5.default.join(import_node_os3.default.homedir(), ".gemini", "antigravity");
   const snapshot = readJsonSafe(paths.liveSnapshot, null);
   const quotaCache = readJsonSafe(paths.quotaCache, null);
   const modelMap = readJsonSafe(paths.modelMap, null);
   let nodesByCascadeId = snapshot && isPlainRecord2(snapshot.nodesByCascadeId) ? snapshot.nodesByCascadeId : {};
   let quota = snapshot?.quota ?? quotaCache?.quota ?? null;
+  let liveQuotaRaw = null;
   let hostConnected = Boolean(snapshot?.hostConnected);
   let liveRefreshSucceeded = false;
   const warnings = [];
+  const apiProviders = /* @__PURE__ */ new Set();
   const metaCidRaw = typeof options.metaConversationId === "string" ? options.metaConversationId.trim() : "";
   const envCidRaw = typeof env.ANTIGRAVITY_CONVERSATION_ID === "string" ? env.ANTIGRAVITY_CONVERSATION_ID.trim() : "";
   const preferredCid = (options.explicitConversationId && isValidUuid(options.explicitConversationId) ? options.explicitConversationId : null) ?? (metaCidRaw && isValidUuid(metaCidRaw) ? metaCidRaw : null) ?? (envCidRaw && isValidUuid(envCidRaw) ? envCidRaw : null);
@@ -3565,11 +4373,15 @@ async function loadMcpTelemetry(options = {}) {
         hostConnected = true;
       }
       if (quotaRes.status === "fulfilled") {
+        liveQuotaRaw = quotaRes.value;
         const normalized = normalizeQuotaSummary(
           quotaRes.value,
           quotaCache,
           Object.keys(trajectories),
-          generatedAt
+          generatedAt,
+          [],
+          void 0,
+          { env, homeDir: env.HOME?.trim() || import_node_os3.default.homedir() }
         );
         quota = normalized.quota;
         liveRefreshSucceeded = true;
@@ -3591,15 +4403,24 @@ async function loadMcpTelemetry(options = {}) {
         }).slice(0, MAX_LIVE_META_CASCADES);
         const generatorMetadataByCascade = {};
         const stepsByCascade = {};
+        const stepOffsetByCascade = {};
         await Promise.all(
           prioritizedIds.map(async (cid) => {
             const summary = trajectories[cid];
             const metaPromise = lsClient.getCascadeTrajectoryGeneratorMetadata(cid).then((res) => {
-              generatorMetadataByCascade[cid] = res.generatorMetadata ?? [];
+              const entries = res.generatorMetadata ?? [];
+              generatorMetadataByCascade[cid] = entries;
+              for (const entry of entries) {
+                const provider = entry?.chatModel?.usage?.apiProvider;
+                if (typeof provider === "string" && provider.trim()) {
+                  apiProviders.add(provider.trim());
+                }
+              }
             }).catch(() => {
             });
             const stepsPromise = isRunningSummary(summary) ? lsClient.getCascadeTrajectorySteps(cid, summary?.stepCount ?? 0).then((res) => {
               stepsByCascade[cid] = res.steps ?? [];
+              stepOffsetByCascade[cid] = Math.max(0, (summary?.stepCount ?? 0) - 4);
             }).catch(() => {
             }) : Promise.resolve();
             await Promise.all([metaPromise, stepsPromise]);
@@ -3610,6 +4431,7 @@ async function loadMcpTelemetry(options = {}) {
           trajectories,
           generatorMetadataByCascade,
           stepsByCascade,
+          stepOffsetByCascade,
           modelCatalog: catalog,
           quotaBaselines: quotaCache?.cascadeBaselines,
           prevNodesByCascadeId: nodesByCascadeId,
@@ -3666,6 +4488,16 @@ async function loadMcpTelemetry(options = {}) {
     estimatedBurnPctPerMin: quota?.burnRate5hPctPerMin ?? null,
     message: `Smart Governance: ${runningApexCount} concurrent apex nodes active at ${g5hPct !== null ? g5hPct.toFixed(1) : "\u2014"}% 5h quota.`
   } : null;
+  const billingRegime = apiProviders.size > 0 || !quota?.billingRegime ? detectBillingRegime({
+    quotaRaw: liveQuotaRaw,
+    quotaBuckets: quota?.buckets ?? [],
+    apiProviders: Array.from(apiProviders),
+    env,
+    homeDir: env.HOME?.trim() || import_node_os3.default.homedir()
+  }) : quota.billingRegime;
+  if (quota && quota.billingRegime?.regime !== billingRegime.regime) {
+    quota = { ...quota, billingRegime };
+  }
   return {
     nowMs,
     generatedAt,
@@ -3677,6 +4509,7 @@ async function loadMcpTelemetry(options = {}) {
     treeNodes,
     allNodes,
     quota,
+    billingRegime,
     smartGovernanceBanner,
     config,
     warnings
@@ -3716,12 +4549,20 @@ function findBottleneckBucket(quota) {
 }
 function evaluateComputeBudget(params) {
   const { telemetry, plannedSubagentCount, taskKind } = params;
-  const g5h = telemetry.quota?.gemini5h?.remainingPct ?? null;
-  const gWk = telemetry.quota?.geminiWeekly?.remainingPct ?? null;
-  const p3_5h = telemetry.quota?.thirdParty5h?.remainingPct ?? null;
-  const p3_wk = telemetry.quota?.thirdPartyWeekly?.remainingPct ?? null;
-  const resetInLabel = telemetry.quota?.gemini5h?.resetInLabel ?? null;
-  const bottleneckBucket = findBottleneckBucket(telemetry.quota);
+  const billingRegimeView = telemetry.billingRegime ?? telemetry.quota?.billingRegime ?? detectBillingRegime({
+    quotaBuckets: telemetry.quota?.buckets ?? [],
+    env: {}
+  });
+  const billingRegime = billingRegimeView.regime;
+  const isConsumer = billingRegime === "consumer_metered";
+  const showCountdowns = billingRegimeView.showConsumerCountdowns;
+  const isAmountOnlyBucket = (b) => Boolean(b && b.remainingAmount !== void 0);
+  const g5h = isAmountOnlyBucket(telemetry.quota?.gemini5h ?? null) ? null : telemetry.quota?.gemini5h?.remainingPct ?? null;
+  const gWk = isAmountOnlyBucket(telemetry.quota?.geminiWeekly ?? null) ? null : telemetry.quota?.geminiWeekly?.remainingPct ?? null;
+  const p3_5h = isAmountOnlyBucket(telemetry.quota?.thirdParty5h ?? null) ? null : telemetry.quota?.thirdParty5h?.remainingPct ?? null;
+  const p3_wk = isAmountOnlyBucket(telemetry.quota?.thirdPartyWeekly ?? null) ? null : telemetry.quota?.thirdPartyWeekly?.remainingPct ?? null;
+  const resetInLabel = showCountdowns ? telemetry.quota?.gemini5h?.resetInLabel ?? null : null;
+  const bottleneckBucket = showCountdowns ? findBottleneckBucket(telemetry.quota) : null;
   const activeIsClaude = telemetry.activeNode?.servedModel.family === "claude";
   const scopeNodes = telemetry.treeNodes.length > 0 ? telemetry.treeNodes : telemetry.allNodes;
   const runningApexNodes = scopeNodes.filter(
@@ -3733,7 +4574,60 @@ function evaluateComputeBudget(params) {
   let recommendedDisplayModel = telemetry.activeNode?.servedModel.displayName ?? null;
   let crossFamilyFallbackSuggested = false;
   let reason = "";
-  if (g5h !== null && g5h < 15 || gWk !== null && gWk < 10) {
+  const warnings = [];
+  if (billingRegime === "byok_gemini_api") {
+    if (taskKind === "exploration" && planned >= 3) {
+      recommendedSubagentModel = "flash";
+      recommendedDisplayModel = "Gemini Helium (Medium)";
+      reason = "BYOK Gemini API Key active (direct API billing, no automatic fallback to plan quota; third-party Claude unavailable); use flash (Gemini Helium (Medium)) to limit API spend during exploration fan-out.";
+    } else {
+      recommendedSubagentModel = "inherit";
+      recommendedDisplayModel = telemetry.activeNode?.servedModel.displayName ?? null;
+      reason = "BYOK Gemini API Key active: direct API billing with no automatic fallback to plan quota; third-party Claude models are unavailable.";
+    }
+    warnings.push(
+      "BYOK Gemini API Key: billed directly to your API key with no automatic fallback to plan quota."
+    );
+    warnings.push("Third-party Claude models are unavailable under BYOK Gemini API billing.");
+  } else if (billingRegime === "workspace_shared_team") {
+    if (taskKind === "exploration" && planned >= 3) {
+      recommendedSubagentModel = "flash";
+      recommendedDisplayModel = "Gemini Helium (Medium)";
+      reason = "Workspace shared team quota active; use flash (Gemini Helium (Medium)) for exploration fan-out.";
+    } else {
+      recommendedSubagentModel = "inherit";
+      recommendedDisplayModel = telemetry.activeNode?.servedModel.displayName ?? null;
+      reason = "Workspace shared team quota active; defaulting to inherit.";
+    }
+    warnings.push(
+      "Workspace shared team quota active; billing is managed by your organization pool."
+    );
+  } else if (billingRegime === "workspace_or_gcp_payg") {
+    if (taskKind === "exploration" && planned >= 3) {
+      recommendedSubagentModel = "flash";
+      recommendedDisplayModel = "Gemini Helium (Medium)";
+      reason = "PAYG / Vertex token billing active; use flash (Gemini Helium (Medium)) to reduce per-token cost during exploration fan-out.";
+    } else {
+      recommendedSubagentModel = "inherit";
+      recommendedDisplayModel = telemetry.activeNode?.servedModel.displayName ?? null;
+      reason = "PAYG / Vertex token billing active; usage is billed per token.";
+    }
+    warnings.push(
+      "PAYG / Vertex token billing active; usage is billed per token (Shadow USD is an estimate, not an invoice)."
+    );
+  } else if (billingRegime === "count_metered_or_trial") {
+    recommendedSubagentModel = "inherit";
+    recommendedDisplayModel = telemetry.activeNode?.servedModel.displayName ?? null;
+    if (g5h === null && billingRegimeView.label === "Quota info unavailable") {
+      reason = "Live quota telemetry unavailable; defaulting to inherit.";
+      warnings.push("Live quota telemetry unavailable; defaulting to inherit");
+    } else {
+      reason = `Count-metered or trial quota active (${billingRegimeView.label}); defaulting to inherit.`;
+      warnings.push(
+        `Count-metered or trial quota active (${billingRegimeView.label}); percentage depletion alerts omitted.`
+      );
+    }
+  } else if (g5h !== null && g5h < 15 || gWk !== null && gWk < 10) {
     recommendedSubagentModel = "flash_lite";
     recommendedDisplayModel = "Gemini Helium (Low)";
     if (g5h !== null && g5h < 15 && gWk !== null && gWk < 10) {
@@ -3781,36 +4675,37 @@ function evaluateComputeBudget(params) {
     reason = `Gemini 5h quota is healthy (${g5h.toFixed(1)}% >= 45%); safe to inherit active model.`;
   }
   const contextWindowPct = telemetry.activeNode ? Math.round(telemetry.activeNode.contextWindow.pct * 10) / 10 : null;
-  const warnings = [];
-  if (g5h === null) {
-    warnings.push("Live quota telemetry unavailable; defaulting to inherit");
-  } else if (g5h < 15) {
-    warnings.push(
-      `CRITICAL: Gemini 5h quota critically low (${g5h.toFixed(1)}% < 15%); downgrade subagents to flash_lite.`
-    );
-  } else if (g5h < 20) {
-    warnings.push(`CRITICAL: Gemini 5h quota critically low (${g5h.toFixed(1)}% < 20%).`);
-  } else if (g5h < 25) {
-    warnings.push(`Low Gemini 5h quota (${g5h.toFixed(1)}% < 25%); preserve budget with flash.`);
-  }
-  if (gWk !== null) {
-    if (gWk < 10) {
+  if (isConsumer) {
+    if (g5h === null) {
+      warnings.push("Live quota telemetry unavailable; defaulting to inherit");
+    } else if (g5h < 15) {
       warnings.push(
-        `CRITICAL: Gemini weekly quota critically low (${gWk.toFixed(1)}% < 10%); downgrade subagents to flash_lite.`
+        `CRITICAL: Gemini 5h quota critically low (${g5h.toFixed(1)}% < 15%); downgrade subagents to flash_lite.`
       );
-    } else if (gWk < 20) {
-      warnings.push(
-        `Low Gemini weekly quota (${gWk.toFixed(1)}% < 20%); preserve budget with flash.`
-      );
+    } else if (g5h < 20) {
+      warnings.push(`CRITICAL: Gemini 5h quota critically low (${g5h.toFixed(1)}% < 20%).`);
+    } else if (g5h < 25) {
+      warnings.push(`Low Gemini 5h quota (${g5h.toFixed(1)}% < 25%); preserve budget with flash.`);
     }
-  }
-  if (p3_5h !== null && p3_5h < 20) {
-    const bucketId = telemetry.quota?.thirdParty5h?.bucketId || "3p-5h";
-    warnings.push(`Low third-party quota (${bucketId}: ${p3_5h.toFixed(1)}% < 20%).`);
-  }
-  if (p3_wk !== null && p3_wk < 15) {
-    const bucketId = telemetry.quota?.thirdPartyWeekly?.bucketId || "3p-weekly";
-    warnings.push(`Low third-party quota (${bucketId}: ${p3_wk.toFixed(1)}% < 15%).`);
+    if (gWk !== null) {
+      if (gWk < 10) {
+        warnings.push(
+          `CRITICAL: Gemini weekly quota critically low (${gWk.toFixed(1)}% < 10%); downgrade subagents to flash_lite.`
+        );
+      } else if (gWk < 20) {
+        warnings.push(
+          `Low Gemini weekly quota (${gWk.toFixed(1)}% < 20%); preserve budget with flash.`
+        );
+      }
+    }
+    if (p3_5h !== null && p3_5h < 20) {
+      const bucketId = telemetry.quota?.thirdParty5h?.bucketId || "3p-5h";
+      warnings.push(`Low third-party quota (${bucketId}: ${p3_5h.toFixed(1)}% < 20%).`);
+    }
+    if (p3_wk !== null && p3_wk < 15) {
+      const bucketId = telemetry.quota?.thirdPartyWeekly?.bucketId || "3p-weekly";
+      warnings.push(`Low third-party quota (${bucketId}: ${p3_wk.toFixed(1)}% < 15%).`);
+    }
   }
   const activeRespModel = telemetry.activeNode?.servedModel.responseModel ?? "";
   const activeDepInfo = resolveModelDeprecationInfo(activeRespModel);
@@ -3836,6 +4731,7 @@ function evaluateComputeBudget(params) {
   return {
     generatedAt: telemetry.generatedAt,
     conversationId: telemetry.conversationId,
+    billingRegime,
     activeModel: telemetry.activeNode ? {
       displayName: telemetry.activeNode.servedModel.displayName,
       responseModel: telemetry.activeNode.servedModel.responseModel || telemetry.activeNode.servedModel.modelEnum,
@@ -3843,10 +4739,10 @@ function evaluateComputeBudget(params) {
     } : null,
     contextWindowPct,
     quota: {
-      gemini5hRemainingPct: g5h,
-      geminiWeeklyRemainingPct: gWk,
-      thirdParty5hRemainingPct: p3_5h,
-      thirdPartyWeeklyRemainingPct: p3_wk,
+      gemini5hRemainingPct: showCountdowns ? g5h : null,
+      geminiWeeklyRemainingPct: showCountdowns ? gWk : null,
+      thirdParty5hRemainingPct: showCountdowns ? p3_5h : null,
+      thirdPartyWeeklyRemainingPct: showCountdowns ? p3_wk : null,
       resetInLabel
     },
     bottleneckBucket,
@@ -3859,8 +4755,9 @@ function evaluateComputeBudget(params) {
 }
 function buildStatusCardSummary(telemetry) {
   const active = telemetry.activeNode;
+  const regime = telemetry.billingRegime ?? telemetry.quota?.billingRegime;
   const g5h = telemetry.quota?.gemini5h;
-  const quotaStr = g5h ? `Gemini 5h ${formatPct(g5h.remainingPct, 1)} (${g5h.resetInLabel})` : "Gemini 5h \u2014";
+  const quotaStr = regime && !regime.showConsumerCountdowns ? regime.label : g5h ? `Gemini 5h ${formatPct(g5h.remainingPct, 1)} (${g5h.resetInLabel})` : "Gemini 5h \u2014";
   if (!active) {
     const statusLabel = telemetry.hostConnected ? "No active cascade" : "Offline";
     return `Model Pulse \xB7 ${statusLabel} \xB7 ${quotaStr}`;

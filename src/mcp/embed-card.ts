@@ -534,8 +534,16 @@ html, body {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 6px;
 }
+.billing-strip {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
 @media (max-width: 460px) {
   .fuel-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 420px) {
+  .billing-strip { grid-template-columns: minmax(0, 1fr); }
 }
 .fuel-cell {
   background: var(--surface-alt);
@@ -748,20 +756,79 @@ export function buildStatusCardHtml(input: StatusCardInput): string {
     `</section>`,
   ].join('\n');
 
-  const fuelHtml = [
-    `<section class="panel fuel-strip">`,
-    formatBucketCell('Gemini 5h', g5h),
-    formatBucketCell('Gemini Wk', gWk),
-    formatBucketCell('3P 5h', p3),
-    [
-      `<div class="fuel-cell" data-fuel-level="ok">`,
-      `  <span class="fuel-label">Tree ΔQuota</span>`,
-      `  <span class="fuel-val tabular-nums">${escapeHtml(treeDelta)}</span>`,
-      `  <span class="fuel-sub tabular-nums">${escapeHtml(resetSub)}</span>`,
-      `</div>`,
-    ].join('\n'),
-    `</section>`,
-  ].join('\n');
+  const billingRegime = input.quota?.billingRegime;
+  const hideConsumerCountdowns = billingRegime?.showConsumerCountdowns === false;
+
+  let fuelHtml: string;
+  if (hideConsumerCountdowns && billingRegime) {
+    const tokenSourceNodes = nodes.length > 0 ? nodes : active ? [active] : [];
+    let totalIn = 0;
+    let totalOut = 0;
+    let totalCache = 0;
+    for (const node of tokenSourceNodes) {
+      totalIn += Math.max(0, node.tokens.inputTokens);
+      totalOut += Math.max(0, node.tokens.outputTokens);
+      totalCache += Math.max(0, node.tokens.cacheReadTokens);
+    }
+
+    const countBucket = (input.quota?.buckets ?? []).find(
+      (b) => b.remainingAmount !== null && b.remainingAmount !== undefined
+    );
+    const regimeDisplayLabel =
+      billingRegime.regime === 'count_metered_or_trial'
+        ? countBucket
+          ? `${countBucket.remainingAmount} remaining`
+          : 'Quota info unavailable'
+        : billingRegime.label;
+
+    const regimeSub =
+      billingRegime.regime === 'byok_gemini_api'
+        ? 'API Key · No plan fallback'
+        : billingRegime.regime === 'workspace_shared_team'
+          ? 'Shared organization pool'
+          : billingRegime.regime === 'workspace_or_gcp_payg'
+            ? 'Per-token billing'
+            : 'Count-based balance';
+
+    const usageVal =
+      tokenSourceNodes.length > 0
+        ? `In ${formatTokensCompact(totalIn)} / Out ${formatTokensCompact(totalOut)}`
+        : '—';
+    const usageSub =
+      tokenSourceNodes.length > 0
+        ? `Cache ${formatTokensCompact(totalCache)} · ${tokenSourceNodes.length} node${tokenSourceNodes.length === 1 ? '' : 's'}`
+        : 'No token usage recorded';
+
+    fuelHtml = [
+      `<section class="panel billing-strip" data-regime="${escapeHtml(billingRegime.regime)}">`,
+      `  <div class="fuel-cell" data-fuel-level="ok">`,
+      `    <span class="fuel-label">Billing</span>`,
+      `    <span class="fuel-val tabular-nums">${escapeHtml(regimeDisplayLabel)}</span>`,
+      `    <span class="fuel-sub">${escapeHtml(regimeSub)}</span>`,
+      `  </div>`,
+      `  <div class="fuel-cell" data-fuel-level="ok">`,
+      `    <span class="fuel-label">Tree Tokens</span>`,
+      `    <span class="fuel-val tabular-nums">${escapeHtml(usageVal)}</span>`,
+      `    <span class="fuel-sub tabular-nums">${escapeHtml(usageSub)}</span>`,
+      `  </div>`,
+      `</section>`,
+    ].join('\n');
+  } else {
+    fuelHtml = [
+      `<section class="panel fuel-strip">`,
+      formatBucketCell('Gemini 5h', g5h),
+      formatBucketCell('Gemini Wk', gWk),
+      formatBucketCell('3P 5h', p3),
+      [
+        `<div class="fuel-cell" data-fuel-level="ok">`,
+        `  <span class="fuel-label">Tree ΔQuota</span>`,
+        `  <span class="fuel-val tabular-nums">${escapeHtml(treeDelta)}</span>`,
+        `  <span class="fuel-sub tabular-nums">${escapeHtml(resetSub)}</span>`,
+        `</div>`,
+      ].join('\n'),
+      `</section>`,
+    ].join('\n');
+  }
 
   const bannerList: string[] = [];
   if (input.smartGovernanceBanner?.active && input.smartGovernanceBanner.message) {
