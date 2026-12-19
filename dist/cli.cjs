@@ -234,8 +234,14 @@ function resolveStateDir(overrideDir) {
   const envStateDir = process.env.ANTIGRAVITY_PULSE_STATE_DIR?.trim();
   const pluginData = process.env.PLUGIN_DATA?.trim();
   const appDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR?.trim() || process.env.ANTIGRAVITY_DATA_DIR?.trim() || import_node_path.default.join(import_node_os.default.homedir(), ".gemini", "antigravity");
-  const chosen = trimmedOverride || envStateDir || pluginData || import_node_path.default.join(appDataDir, "plugin_data", "antigravity-pulse");
-  return import_node_path.default.resolve(chosen);
+  if (trimmedOverride) return import_node_path.default.resolve(trimmedOverride);
+  if (envStateDir) return import_node_path.default.resolve(envStateDir);
+  if (pluginData) return import_node_path.default.resolve(pluginData);
+  const legacyDir = import_node_path.default.join(appDataDir, "plugin_data", "antigravity-pulse");
+  if ((0, import_node_fs.existsSync)(legacyDir)) {
+    return import_node_path.default.resolve(legacyDir);
+  }
+  return import_node_path.default.resolve(import_node_path.default.join(appDataDir, "plugin_data", "model-pulse"));
 }
 function getStatePaths(overrideDir) {
   const stateDir = resolveStateDir(overrideDir);
@@ -7138,7 +7144,7 @@ async function runStatuslineCommand(args, io = {}) {
 }
 
 // src/cli/main.ts
-var CLI_VERSION = "0.3.0";
+var CLI_VERSION = "1.0.0";
 var REQUIRED_PLUGIN_FILES = [
   "plugin.json",
   "hooks.json",
@@ -7147,6 +7153,8 @@ var REQUIRED_PLUGIN_FILES = [
   "dist/hook-probe.cjs",
   "dist/mcp.cjs",
   "dist/cli.cjs",
+  "dist/mcp-app-cockpit.html",
+  "dist/mcp-app-card.html",
   "sidecars/pulse_cockpit/dist/server.mjs",
   "sidecars/pulse_cockpit/dist/ui.js"
 ];

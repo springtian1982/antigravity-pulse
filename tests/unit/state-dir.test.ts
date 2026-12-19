@@ -50,32 +50,51 @@ afterEach(() => {
 });
 
 describe('state-dir resolution, atomicity, permissions, UUIDs & ring rotation', () => {
-  it('resolves $PULSE_STATE_DIR priority: override > ANTIGRAVITY_PULSE_STATE_DIR > PLUGIN_DATA > ANTIGRAVITY_APP_DATA_DIR/plugin_data', () => {
+  it('resolves $PULSE_STATE_DIR priority: override > ANTIGRAVITY_PULSE_STATE_DIR > PLUGIN_DATA > existing antigravity-pulse > model-pulse', () => {
     const prevPulse = process.env.ANTIGRAVITY_PULSE_STATE_DIR;
     const prevPluginData = process.env.PLUGIN_DATA;
     const prevAppData = process.env.ANTIGRAVITY_APP_DATA_DIR;
     const prevDataDir = process.env.ANTIGRAVITY_DATA_DIR;
+    const fakeDataDir = makeTempDir('pulse-data-dir-');
+    const fakeAppDataDir = makeTempDir('pulse-app-data-dir-');
+    const fakeLegacyDataDir = makeTempDir('pulse-legacy-data-dir-');
+    const fakeLegacyAppDataDir = makeTempDir('pulse-legacy-app-data-dir-');
+    const fakeLegacyDir = path.join(fakeLegacyDataDir, 'plugin_data', 'antigravity-pulse');
+    const fakeLegacyAppDir = path.join(fakeLegacyAppDataDir, 'plugin_data', 'antigravity-pulse');
     try {
       delete process.env.ANTIGRAVITY_PULSE_STATE_DIR;
       delete process.env.PLUGIN_DATA;
       delete process.env.ANTIGRAVITY_APP_DATA_DIR;
       delete process.env.ANTIGRAVITY_DATA_DIR;
+      const defaultLegacy = path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'antigravity-pulse');
+      const expectedDefault = existsSync(defaultLegacy)
+        ? defaultLegacy
+        : path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'model-pulse');
+      assert.equal(resolveStateDir(), expectedDefault);
+
+      // Fresh ANTIGRAVITY_DATA_DIR (no legacy dir) -> model-pulse
+      process.env.ANTIGRAVITY_DATA_DIR = fakeDataDir;
       assert.equal(
         resolveStateDir(),
-        path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'antigravity-pulse')
+        path.join(path.resolve(fakeDataDir), 'plugin_data', 'model-pulse')
       );
 
-      process.env.ANTIGRAVITY_DATA_DIR = '/tmp/agy-data-dir';
+      // Existing legacy antigravity-pulse dir wins over model-pulse (zero split-brain, D-011/D-015)
+      ensureStateDir(fakeLegacyDir);
+      process.env.ANTIGRAVITY_DATA_DIR = fakeLegacyDataDir;
+      assert.equal(resolveStateDir(), path.resolve(fakeLegacyDir));
+
+      // Fresh ANTIGRAVITY_APP_DATA_DIR overrides ANTIGRAVITY_DATA_DIR and falls back to model-pulse
+      process.env.ANTIGRAVITY_APP_DATA_DIR = fakeAppDataDir;
       assert.equal(
         resolveStateDir(),
-        path.join(path.resolve('/tmp/agy-data-dir'), 'plugin_data', 'antigravity-pulse')
+        path.join(path.resolve(fakeAppDataDir), 'plugin_data', 'model-pulse')
       );
 
-      process.env.ANTIGRAVITY_APP_DATA_DIR = '/tmp/agy-app-data-dir';
-      assert.equal(
-        resolveStateDir(),
-        path.join(path.resolve('/tmp/agy-app-data-dir'), 'plugin_data', 'antigravity-pulse')
-      );
+      // Existing legacy dir under ANTIGRAVITY_APP_DATA_DIR wins over model-pulse
+      ensureStateDir(fakeLegacyAppDir);
+      process.env.ANTIGRAVITY_APP_DATA_DIR = fakeLegacyAppDataDir;
+      assert.equal(resolveStateDir(), path.resolve(fakeLegacyAppDir));
 
       process.env.PLUGIN_DATA = '/tmp/plugin-data-dir';
       assert.equal(resolveStateDir(), path.resolve('/tmp/plugin-data-dir'));

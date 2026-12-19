@@ -7,8 +7,16 @@ import { afterEach, describe, it } from 'node:test';
 import {
   dispatchToolCall,
   findBottleneckBucket,
+  handleJsonRpcMessage,
   SIDECAR_PILL_MARKDOWN,
 } from '../../src/mcp/server';
+import {
+  MCP_APP_EXTENSION_KEY,
+  MCP_APP_INIT_PAYLOAD_MAX_BYTES,
+  MCP_APP_MIME_TYPE,
+  type McpAppCardPayload,
+  type McpAppCockpitPayload,
+} from '../../src/types/mcp-app';
 import { loadConfig } from '../../src/state/config-store';
 import { getStatePaths, type LiveSnapshotFile, writeJsonAtomic } from '../../src/state/state-dir';
 import type {
@@ -1197,5 +1205,421 @@ describe('mcp/server tools — compute budget, preferences, status cards & optio
     assert.equal(trial.quota.resetInLabel, null);
     assert.equal(trial.warnings.some((w) => /CRITICAL/i.test(w)), false);
     assert.ok(trial.reason.includes('42 remaining'));
+  });
+
+  it('D-015: pulse_status_card switches between structuredContent (UI) and <agent-embed> fallback (non-UI)', async () => {
+    const nowMs = Date.parse('2026-12-19T10:00:10.000Z');
+    const stateDir = makeTempDir('pulse-mcp-card-ui-');
+    writeSnapshot(stateDir, { nowMs, activeCid: CID_1, nodes: [makeNode(CID_1)], quotaPct: 72.5 });
+
+    // Non-UI session negotiated via initialize (no io.modelcontextprotocol/ui)
+    const nonUiCtx = { stateDir, env: {}, nowMs: () => nowMs };
+    await handleJsonRpcMessage(
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+      nonUiCtx
+    );
+    const nonUiRes = await dispatchToolCall('pulse_status_card', { theme: 'dark' }, undefined, nonUiCtx);
+    assert.notEqual(nonUiRes.isError, true);
+    assert.equal(nonUiRes.structuredContent, undefined);
+    const nonUiPayload = parseToolPayload<{ embedTag: string; sidecarPill: string; outputPath: string }>(nonUiRes);
+    assert.match(nonUiPayload.embedTag, /^<agent-embed src="file:\/\/\/.*"><\/agent-embed>$/);
+    assert.equal(nonUiPayload.sidecarPill, SIDECAR_PILL_MARKDOWN);
+    assert.equal(existsSync(nonUiPayload.outputPath), true);
+
+    // UI session negotiated via initialize (with io.modelcontextprotocol/ui)
+    const uiStateDir = makeTempDir('pulse-mcp-card-ui2-');
+    writeSnapshot(uiStateDir, { nowMs, activeCid: CID_1, nodes: [makeNode(CID_1)], quotaPct: 72.5 });
+    const uiCtx = { stateDir: uiStateDir, env: {}, nowMs: () => nowMs };
+    await handleJsonRpcMessage(
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'initialize',
+        params: {
+          capabilities: {
+            extensions: { [MCP_APP_EXTENSION_KEY]: { mimeTypes: [MCP_APP_MIME_TYPE] } },
+          },
+        },
+      },
+      uiCtx
+    );
+    const uiRes = await dispatchToolCall('pulse_status_card', { theme: 'light', includeTree: true }, undefined, uiCtx);
+    assert.notEqual(uiRes.isError, true);
+    const cardStructured = uiRes.structuredContent as McpAppCardPayload;
+    assert.equal(cardStructured.kind, 'pulse_status_card');
+    assert.equal(cardStructured.theme, 'light');
+    assert.equal(cardStructured.includeTree, true);
+    assert.equal(cardStructured.activeNode?.cascadeId, CID_1);
+    assert.equal(cardStructured.treeNodes.length, 1);
+    assert.equal(cardStructured.sidecarPill, SIDECAR_PILL_MARKDOWN);
+    assert.equal(existsSync(path.join(uiStateDir, 'cards')), false);
+
+    // Explicit context.clientSupportsUi override also works statelessly
+    const overrideRes = await dispatchToolCall(
+      'pulse_status_card',
+      { includeTree: false },
+      undefined,
+      { stateDir: uiStateDir, env: {}, nowMs: () => nowMs, clientSupportsUi: true }
+    );
+    assert.equal((overrideRes.structuredContent as McpAppCardPayload).treeNodes.length, 0);
+  });
+
+  it('D-015: pulse_open_cockpit supports empty {} args and truncates oldest idle trees under < 1 MiB cap', async () => {
+    const nowMs = Date.parse('2026-12-19T10:00:10.000Z');
+    const stateDir = makeTempDir('pulse-mcp-cockpit-');
+    const paths = getStatePaths(stateDir);
+    const generatedAt = new Date(nowMs).toISOString();
+
+    const makeGiantTree = (idx: number, isIdle: boolean) => {
+      const cid = `00000000-0000-4000-8000-${String(idx).padStart(12, '0')}`;
+      const modTime = new Date(nowMs - (100 - idx) * 60_000).toISOString();
+      const pad = 'x'.repeat(24_000);
+      const node = makeNode(cid, {
+        rootCascadeId: cid,
+        parentCascadeId: null,
+        kind: 'root',
+        title: `Tree ${idx} ${pad}`,
+        status: isIdle ? 'CASCADE_RUN_STATUS_IDLE' : 'CASCADE_RUN_STATUS_RUNNING',
+        phase: isIdle ? 'IDLE' : 'THINKING',
+        lastModifiedTime: modTime,
+      });
+      return {
+        rootCascadeId: cid,
+        rootTitle: `Tree ${idx}`,
+        rootPhase: node.phase,
+        activeNodeCount: isIdle ? 0 : 1,
+        totalNodeCount: 1,
+        elapsedMs: (100 - idx) * 60_000,
+        modelMix: { 'Carbon (H)': 1 },
+        nodes: [node],
+        treeDeltaQuota5hPct: 0.01,
+      };
+    };
+
+    const giantTrees = [
+      makeGiantTree(1, false),
+      ...Array.from({ length: 50 }, (_, i) => makeGiantTree(i + 2, true)),
+    ];
+    const nodesByCascadeId: Record<string, CascadeNodeView> = {};
+    for (const t of giantTrees) {
+      nodesByCascadeId[t.rootCascadeId] = t.nodes[0];
+    }
+    const quota = makeQuota(64);
+    writeJsonAtomic(paths.liveSnapshot, {
+      schemaVersion: 1,
+      updatedAt: generatedAt,
+      hostConnected: true,
+      activeConversationId: giantTrees[0].rootCascadeId,
+      nodesByCascadeId,
+      fleet: {
+        etag: 'giant-etag',
+        generatedAt,
+        hostConnected: true,
+        activeHeadline: { runningRoots: 1, runningSubagents: 0, totalRunningNodes: 1, modelHistogram: [] },
+        projects: [
+          {
+            projectKey: 'file:///giant-repo',
+            projectName: 'giant-repo',
+            workspaceUris: ['file:///giant-repo'],
+            runningCount: 1,
+            trees: giantTrees,
+          },
+        ],
+        topQuotaBurners: [],
+        quota,
+      },
+      quota,
+    } satisfies LiveSnapshotFile);
+
+    const res = await dispatchToolCall('pulse_open_cockpit', {}, undefined, {
+      stateDir,
+      env: {},
+      nowMs: () => nowMs,
+    });
+    assert.notEqual(res.isError, true);
+    const payload = res.structuredContent as McpAppCockpitPayload;
+    assert.equal(payload.kind, 'pulse_open_cockpit');
+    assert.equal(payload.initialView, 'hud');
+    assert.equal(payload.theme, 'auto');
+    assert.equal(payload.truncated, true);
+    assert.equal(payload.sidecarPill, SIDECAR_PILL_MARKDOWN);
+    assert.ok(Buffer.byteLength(JSON.stringify(payload), 'utf8') <= MCP_APP_INIT_PAYLOAD_MAX_BYTES - 16384);
+
+    // Active running tree preserved while oldest idle trees were dropped first
+    const remainingIds = (payload.fleet?.projects ?? []).flatMap((p) => p.trees.map((t) => t.rootCascadeId));
+    assert.ok(remainingIds.includes(giantTrees[0].rootCascadeId));
+    assert.equal(remainingIds.includes(giantTrees[1].rootCascadeId), false);
+    assert.equal(remainingIds.includes(giantTrees[2].rootCascadeId), false);
+  });
+
+  it('D-015: pulse_app_poll_snapshot returns 34B ETag hits (immune to L-028 drift) and pulse_app_set_config persists immediately', async () => {
+    const nowMs = Date.parse('2026-12-19T10:00:10.000Z');
+    const stateDir = makeTempDir('pulse-mcp-app-rpc-');
+    writeSnapshot(stateDir, { nowMs, activeCid: CID_1, nodes: [makeNode(CID_1)], quotaPct: 58.0 });
+
+    const ctx = { stateDir, env: {}, nowMs: () => nowMs };
+
+    // HUD poll + 34B hit (even when fetchedAt/resetInSeconds shift by 1s)
+    const hud1 = await dispatchToolCall('pulse_app_poll_snapshot', { view: 'hud', conversationId: CID_1 }, undefined, ctx);
+    assert.notEqual(hud1.isError, true);
+    const hudEtag = (hud1.structuredContent as { etag: string }).etag;
+    assert.equal(typeof hudEtag, 'string');
+
+    const paths = getStatePaths(stateDir);
+    const snap = JSON.parse(readFileSync(paths.liveSnapshot, 'utf8')) as LiveSnapshotFile;
+    snap.quota.fetchedAt = new Date(nowMs + 1000).toISOString();
+    if (snap.quota.gemini5h) snap.quota.gemini5h.resetInSeconds = 7199;
+    snap.fleet.quota.fetchedAt = new Date(nowMs + 1000).toISOString();
+    if (snap.fleet.quota.gemini5h) snap.fleet.quota.gemini5h.resetInSeconds = 7199;
+    writeJsonAtomic(paths.liveSnapshot, snap);
+
+    const hudHit = await dispatchToolCall(
+      'pulse_app_poll_snapshot',
+      { view: 'hud', conversationId: CID_1, etag: hudEtag },
+      undefined,
+      ctx
+    );
+    assert.equal(Buffer.byteLength(hudHit.content[0].text, 'utf8'), 34);
+    assert.deepEqual(hudHit.structuredContent, { unchanged: true, etag: hudEtag });
+
+    // Fleet poll + 34B hit
+    const fleet1 = await dispatchToolCall('pulse_app_poll_snapshot', { view: 'fleet' }, undefined, ctx);
+    const fleetEtag = (fleet1.structuredContent as { etag: string }).etag;
+    const fleetHit = await dispatchToolCall(
+      'pulse_app_poll_snapshot',
+      { view: 'fleet', etag: fleetEtag },
+      undefined,
+      ctx
+    );
+    assert.equal(Buffer.byteLength(fleetHit.content[0].text, 'utf8'), 34);
+    assert.deepEqual(fleetHit.structuredContent, { unchanged: true, etag: fleetEtag });
+
+    // Timeline poll + 34B hit
+    const tl1 = await dispatchToolCall(
+      'pulse_app_poll_snapshot',
+      { view: 'timeline', conversationId: CID_1, scope: 'tree' },
+      undefined,
+      ctx
+    );
+    const tlEtag = (tl1.structuredContent as { etag: string }).etag;
+    const tlHit = await dispatchToolCall(
+      'pulse_app_poll_snapshot',
+      { view: 'timeline', conversationId: CID_1, scope: 'tree', etag: tlEtag },
+      undefined,
+      ctx
+    );
+    assert.equal(Buffer.byteLength(tlHit.content[0].text, 'utf8'), 34);
+    assert.deepEqual(tlHit.structuredContent, { unchanged: true, etag: tlEtag });
+
+    // Invalid poll arguments rejected cleanly
+    assert.equal((await dispatchToolCall('pulse_app_poll_snapshot', { view: 'bogus' }, undefined, ctx)).isError, true);
+    assert.equal(
+      (await dispatchToolCall('pulse_app_poll_snapshot', { view: 'hud', conversationId: '../bad' }, undefined, ctx)).isError,
+      true
+    );
+    assert.equal(
+      (await dispatchToolCall('pulse_app_poll_snapshot', { view: 'hud', extra: true }, undefined, ctx)).isError,
+      true
+    );
+
+    // pulse_app_set_config persists stampOnOrchestratorHandoff & preview2027CachePricing immediately
+    const cfgRes = await dispatchToolCall(
+      'pulse_app_set_config',
+      {
+        inlineStampMode: 'off',
+        stampOnOrchestratorHandoff: true,
+        preview2027CachePricing: true,
+      },
+      undefined,
+      ctx
+    );
+    assert.notEqual(cfgRes.isError, true);
+    const persistedCfg = loadConfig(stateDir);
+    assert.equal(persistedCfg.inlineStampMode, 'off');
+    assert.equal(persistedCfg.stampOnOrchestratorHandoff, true);
+    assert.equal(persistedCfg.preview2027CachePricing, true);
+
+    // Disallowed pricingOverrides / pollIntervalsMs / empty patch rejected
+    assert.equal((await dispatchToolCall('pulse_app_set_config', {}, undefined, ctx)).isError, true);
+    assert.equal(
+      (await dispatchToolCall('pulse_app_set_config', { pricingOverrides: {} }, undefined, ctx)).isError,
+      true
+    );
+    assert.equal(
+      (await dispatchToolCall('pulse_app_set_config', { pollIntervalsMs: { active: 500 } }, undefined, ctx)).isError,
+      true
+    );
+  });
+
+  it('D-015: Hybrid Bus-First (<= 2500ms = 0 LS RPCs) vs On-Demand LS fallback (age 2501ms or missing, L-004 + L-035)', async () => {
+    const nowMs = Date.parse('2026-12-19T10:00:10.000Z');
+    const stateDir = makeTempDir('pulse-mcp-hybrid-');
+    const csrf = 'hybrid-csrf';
+    const rpcCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+
+    const server = http.createServer((req, res) => {
+      if (req.headers['x-codeium-csrf-token'] !== csrf) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end('{}');
+        return;
+      }
+      const method = (req.url || '').split('/').pop() || '';
+      let raw = '';
+      req.on('data', (c) => {
+        raw += c.toString('utf8');
+      });
+      req.on('end', () => {
+        const body = raw.trim() ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        rpcCalls.push({ method, body });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (method === 'GetCascadeModelConfigData') {
+          res.end(
+            JSON.stringify({
+              defaultOverrideModelConfig: { modelOrAlias: { model: 'auto' } },
+              clientModelConfigs: [
+                { label: 'Gemini 4 Carbon (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M427' } },
+              ],
+            })
+          );
+          return;
+        }
+        if (method === 'RetrieveUserQuotaSummary') {
+          res.end(
+            JSON.stringify({
+              response: {
+                groups: [
+                  {
+                    groupId: 'gemini',
+                    displayName: 'Gemini',
+                    buckets: [
+                      {
+                        bucketId: 'gemini-5h',
+                        displayName: 'Gemini 5h',
+                        window: '5h',
+                        remainingFraction: 0.22,
+                        resetTime: '2026-12-19T12:00:00.000Z',
+                      },
+                    ],
+                  },
+                ],
+              },
+            })
+          );
+          return;
+        }
+        if (method === 'GetAllCascadeTrajectories') {
+          res.end(
+            JSON.stringify({
+              trajectorySummaries: {
+                [CID_1]: {
+                  summary: 'Running Hybrid Root',
+                  status: 'CASCADE_RUN_STATUS_RUNNING',
+                  stepCount: 8,
+                  lastModifiedTime: new Date(nowMs - 500).toISOString(),
+                  requestedModel: { model: 'MODEL_PLACEHOLDER_M427' },
+                },
+                [CID_2]: {
+                  summary: 'Idle Hybrid Root',
+                  status: 'CASCADE_RUN_STATUS_IDLE',
+                  stepCount: 5,
+                  lastModifiedTime: new Date(nowMs - 20_000).toISOString(),
+                  requestedModel: { model: 'MODEL_PLACEHOLDER_M427' },
+                },
+              },
+            })
+          );
+          return;
+        }
+        if (method === 'GetCascadeTrajectoryGeneratorMetadata') {
+          res.end(
+            JSON.stringify({
+              generatorMetadata: [
+                {
+                  stepIndices: [1],
+                  chatModel: {
+                    model: 'MODEL_PLACEHOLDER_M427',
+                    modelDisplayName: 'Gemini 4 Carbon (High)',
+                    responseModel: 'gemini-4-carbon',
+                    retryInfos: [{ attempt: 1 }],
+                    usage: {
+                      inputTokens: '1500',
+                      cacheReadTokens: '4500',
+                      outputTokens: '400',
+                      thinkingOutputTokens: '100',
+                      responseOutputTokens: '300',
+                    },
+                    chatStartMetadata: {
+                      contextWindowMetadata: { estimatedTokensUsed: '25000', maxContextTokens: '256000' },
+                    },
+                  },
+                },
+              ],
+            })
+          );
+          return;
+        }
+        if (method === 'GetCascadeTrajectorySteps') {
+          res.end(
+            JSON.stringify({
+              steps: [{ type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', status: 'CORTEX_STEP_STATUS_RUNNING' }],
+            })
+          );
+          return;
+        }
+        res.end('{}');
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== 'string');
+      const lsEnv = {
+        ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${addr.port}`,
+        ANTIGRAVITY_CSRF_TOKEN: csrf,
+      };
+
+      // 1. Fresh Bus snapshot (age = 2500ms) -> 0 LS RPC calls!
+      writeSnapshot(stateDir, { nowMs: nowMs - 2500, activeCid: CID_1, nodes: [makeNode(CID_1)], quotaPct: 77.0 });
+      const freshRes = await dispatchToolCall('pulse_app_poll_snapshot', { view: 'hud' }, undefined, {
+        stateDir,
+        antigravityDataDir: stateDir,
+        env: lsEnv,
+        nowMs: () => nowMs,
+      });
+      assert.notEqual(freshRes.isError, true);
+      assert.equal(rpcCalls.length, 0, 'Bus-First <= 2500ms must make ZERO LS RPC calls');
+      assert.equal(
+        (freshRes.structuredContent as { quota: { gemini5h: { remainingPct: number } } }).quota.gemini5h.remainingPct,
+        77.0
+      );
+
+      // 2. Stale Bus snapshot (age = 2501ms) -> On-Demand LS refresh + timeline built on demand + L-004!
+      writeSnapshot(stateDir, { nowMs: nowMs - 2501, activeCid: CID_1, nodes: [makeNode(CID_1)], quotaPct: 77.0 });
+      const staleTlRes = await dispatchToolCall(
+        'pulse_app_poll_snapshot',
+        { view: 'timeline', conversationId: CID_1, scope: 'tree' },
+        undefined,
+        {
+          stateDir,
+          antigravityDataDir: stateDir,
+          env: lsEnv,
+          nowMs: () => nowMs,
+        }
+      );
+      assert.notEqual(staleTlRes.isError, true);
+      assert.ok(rpcCalls.length > 0, 'Expected LS RPC refresh when Bus age is 2501ms');
+      assert.equal(rpcCalls.some((c) => c.method === 'GetCascadeTrajectory'), false);
+      const stepsCalls = rpcCalls.filter((c) => c.method === 'GetCascadeTrajectorySteps');
+      assert.equal(stepsCalls.length, 1);
+      assert.equal(stepsCalls[0].body.cascadeId, CID_1);
+      assert.equal(stepsCalls[0].body.stepOffset, 4);
+      assert.equal(stepsCalls[0].body.disableRehydration, true);
+      const timelineTurns = (staleTlRes.structuredContent as { turns: unknown[] }).turns;
+      assert.equal(timelineTurns.length, 1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

@@ -1,0 +1,31 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "model-pulse",
+  "displayName": "Model Pulse",
+  "version": "1.0.0",
+  "description": "Multi-agent topology, routing trust, and FinOps cockpit for Google Antigravity 2.0 — real-time model verification, Subagent/Swarm trees, 2027 cache-bust ledger, and SEP-1865 MCP Apps (zero idle tokens).",
+  "author": {
+    "name": "springtian",
+    "url": "https://github.com/springtian1982"
+  },
+  "homepage": "https://github.com/springtian1982/antigravity-pulse",
+  "repository": "https://github.com/springtian1982/antigravity-pulse",
+  "license": "MIT",
+  "keywords": [
+    "model-pulse",
+    "observability",
+    "telemetry",
+    "multi-agent",
+    "subagent",
+    "swarm",
+    "finops",
+    "mcp-apps",
+    "flexoki"
+  ],
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Model Pulse cockpit to inspect active subagents and routing trust",
+    "Show a live Model Pulse status card for this conversation",
+    "Check my 4-bucket quota budget before spawning parallel subagents"
+  ]
+}

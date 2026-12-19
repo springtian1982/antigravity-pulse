@@ -4,8 +4,8 @@
 > **Goal**: Single-View-Core `PulseTransportAdapter`, SEP-1865 `MCP Apps` (`ui://model-pulse/cockpit.html` & `card.html`), App-Only Zero-Token Polling/Config RPC, Hybrid `Bus-First + On-Demand LS 1.5s`, Dual-Track Track A (`antigravity-pulse`) / Track B (`model-pulse`) Marketplace Packaging, Stitch Visual QA & V2 Release Sign-off  
 > **Canonical Blueprint**: [`01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) (§1.3, §2, §3.4, §4, §5 `RTM-47`–`RTM-56`)  
 > **Upstream RFCs**: [`docs/roadmap/architecture-v2-upgrade-design.md`](../roadmap/architecture-v2-upgrade-design.md) (§2, §6) · [`docs/roadmap/ecosystem-analysis-and-proposals.md`](../roadmap/ecosystem-analysis-and-proposals.md) (§2.4, §4, §5 `P2.7`)  
-> **Companion Ledgers**: [`DECISION_LOG.md`](./DECISION_LOG.md) (`D-001`–`D-011`, reserving **`D-015`**) · [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md) (`L-001`–`L-024`)  
-> **Status**: `[ ] Planned` *(MISSION I Step M1.2 — Track B)*
+> **Companion Ledgers**: [`DECISION_LOG.md`](./DECISION_LOG.md) (`D-001`–`D-015`) · [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md) (`L-001`–`L-045`)  
+> **Status**: `[x] Wave 4 Code Done` *(`VERDICT: APPROVED` — [`V2_WAVE_4_AUDIT.md`](./V2_WAVE_4_AUDIT.md), pending atomic Wave 4 commit; `V2-DOC-1` & `V2-FINAL-QA` pending)*
 
 ---
 
@@ -738,25 +738,26 @@ agy-pulse doctor --json
 
 Before committing Wave 4 (`v1.0.0`) and closing V2 Docs Sync:
 
-- [ ] Append approved **`D-015`** record (exact shipped `ui://` URIs, `ext-apps@2.2.0`, Track A/B manifest split, `resolveStateDir()` fallback, actual bundle sizes) to [`DECISION_LOG.md`](./DECISION_LOG.md).
-- [ ] Append any newly discovered SEP-1865 / `ext-apps` / Marketplace quirks (`L-025+`) to [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md).
-- [ ] Update [`01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) §6 commit ledger with Wave 4 SHA, test counts, bundle sizes, and `V2_WAVE_4_AUDIT.md` verdict.
-- [ ] Run `V2-DOC-1`: sync `README.md` (brand disambiguation vs `codavidgarcia/antigravity-pulse`, Track A vs Track B install matrix), `DESIGN.md` (Wave 2–4 visual specs + Stitch exports), `THIRD_PARTY_NOTICES.md` (`@modelcontextprotocol/ext-apps@2.2.0` MIT/Apache license notice), `docs/README.md`, `docs/user-guide/getting-started.md`, `docs/developer-guide/architecture.md`, and `docs/developer-guide/contributing.md`; then re-run `npm run pack:marketplace` so `.marketplace-dist/` ships the updated `THIRD_PARTY_NOTICES.md`.
-- [ ] Verify `.marketplace-dist/` is gitignored while `dist/mcp-app-cockpit.html` & `dist/mcp-app-card.html` are git-tracked (`git status --short`).
-- [ ] Run `node scripts/verify-context.mjs --strict-paths` and `agy-pele check . --strict-mermaid` (`0` errors, `0` warnings).
-- [ ] Complete `V2-FINAL-QA` and commit `docs/plans/V2_FINAL_ACCEPTANCE_AUDIT_REPORT.md` (`RTM-01`–`RTM-56` sign-off).
+- [x] Append approved **`D-015`** record (exact shipped `ui://` URIs, `ext-apps@2.2.0` Option A, Track A/B manifest split, `resolveStateDir()` fallback, actual bundle sizes, `W4-F01`/`W4-F03` addendum) to [`DECISION_LOG.md`](./DECISION_LOG.md).
+- [x] Append newly discovered SEP-1865 / `ext-apps` / Marketplace / Chromium quirks (`L-041`–`L-045`) to [`LESSONS_LEARNED.md`](./LESSONS_LEARNED.md).
+- [x] Update [`01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) §6 commit ledger (`Wave 3` SHA `9c60b97`, `Wave 4` `[x] Done`, test counts, bundle sizes, and `V2_WAVE_4_AUDIT.md` verdict; Wave 4 SHA updated on commit).
+- [ ] Run `V2-DOC-1`: sync `README.md` (brand disambiguation vs `codavidgarcia/antigravity-pulse`, Track A vs Track B install matrix), `DESIGN.md` (Wave 2–4 visual specs + Stitch exports), `THIRD_PARTY_NOTICES.md` (`@modelcontextprotocol/ext-apps@2.2.0` dual Apache-2.0/MIT license notice), `docs/README.md`, `docs/user-guide/getting-started.md`, `docs/developer-guide/architecture.md`, and `docs/developer-guide/contributing.md`; then re-run `npm run pack:marketplace` so `.marketplace-dist/` ships the updated `THIRD_PARTY_NOTICES.md`.
+- [x] Verify `.marketplace-dist/` is gitignored while `dist/mcp-app-cockpit.html` & `dist/mcp-app-card.html` are git-tracked (`git status --short`).
+- [x] Run `node scripts/verify-context.mjs --strict-paths` and `agy-pele check . --strict-mermaid` (`0` errors, `0` warnings).
+- [ ] Complete `V2-FINAL-QA` and commit `docs/plans/V2_FINAL_ACCEPTANCE_AUDIT_REPORT.md` (`RTM-01`–`RTM-56` sign-off, incl. `440×520` `card.html` capture check per `W4-F05`).
 
 ---
 
 ## Implementation Results & Audit Sign-off
 
-> *Populated after Wave 4 execution (`W4-QA` -> `V2-DOC-1` -> `V2-FINAL-QA`).*
+> *Wave 4 populated from independent referee [`V2_WAVE_4_AUDIT.md`](./V2_WAVE_4_AUDIT.md). `V2-DOC-1` & `V2-FINAL-QA` execute next.*
 
-- **Wave 4 Audit Verdict (`docs/plans/V2_WAVE_4_AUDIT.md`)**: `PENDING`
+- **Wave 4 Audit Verdict ([`V2_WAVE_4_AUDIT.md`](./V2_WAVE_4_AUDIT.md))**: **`VERDICT: APPROVED`** (`0` C / `0` H / `0` M / `4` Low / `2` Info)
 - **V2 Final Acceptance Verdict (`docs/plans/V2_FINAL_ACCEPTANCE_AUDIT_REPORT.md`)**: `PENDING`
-- **Commit SHA (`v1.0.0` Wave 4 / Final Docs Sync)**: `PENDING` / `PENDING`
-- **Track Completion**: `W4-STITCH [ ]` · `W4-A [ ]` · `W4-B [ ]` · `W4-C [ ]` · `W4-BUILD [ ]` · `W4-QA [ ]` · `V2-DOC-1 [ ]` · `V2-FINAL-QA [ ]`
-- **Bundle Size Ledger**: `dist/hook-probe.cjs: — B` · `dist/mcp.cjs: — B` · `dist/cli.cjs: — B` · `dist/mcp-app-cockpit.html: — B (< 256,000 B)` · `dist/mcp-app-card.html: — B (< 122,880 B)` · `server.mjs: — B` · `ui.js: — B`
-- **Dual-Track `--strict` Outputs**: Track A `PENDING` · Track B `.marketplace-dist` `PENDING`
-- **Test & Benchmark Counts**: Functional `—/—` · Sequential Hook Benchmark `JS median=—ms | bare=—ms | probe=—ms | delta=—ms`
-- **Visual QA (`W4-V1`–`W4-V7`)**: `PENDING`
+- **Commit SHA (`v1.0.0` Wave 4 / Final Docs Sync)**: `pending` *(on top of `9c60b97`)* / `PENDING`
+- **Track Completion**: `W4-STITCH [x]` · `W4-A [x]` · `W4-B [x]` · `W4-C [x]` · `W4-BUILD [x]` · `W4-QA [x]` · `V2-DOC-1 [ ]` · `V2-FINAL-QA [ ]`
+- **Bundle Size Ledger**: `dist/hook-probe.cjs: 44,708 B` (`0` `node:crypto`) · `dist/mcp.cjs: 272,975 B` · `dist/cli.cjs: 284,158 B` (`0` `node:crypto`) · `dist/mcp-app-cockpit.html: 147,898 B (57.8% of 256,000 B)` · `dist/mcp-app-card.html: 28,072 B (22.8% of 122,880 B)` · `server.mjs: 221,119 B` · `ui.js: 158,224 B` · Track B `.marketplace-dist/: 12 files, 527,353 B`
+- **Dual-Track `--strict` Outputs (`agy 1.6.1`)**: Track A installed `~/.gemini/config/plugins/antigravity-pulse`: **`findings: []`** (`sidecars=1, rules=0, hooks=1, mcpServers=1, skills=1`, `12/12` SHA-256 `MATCH`, `doctor` `ok: true` `5/5`) · Track B `.marketplace-dist/`: **`findings: []`** (`sidecars=0, rules=0, hooks=1, mcpServers=1, skills=1`, `8/8` SHA-256 `MATCH`) · Repo root `.`: `0` errors / `rules=0` / `2` expected warnings (`AGENTS.md` + shadowed `plugin.json`, `W4-F01`/`L-043`)
+- **Test & Benchmark Counts**: Functional **`170/170`** (`37` suites, `0` fail, `0` skipped, `9657.80ms`) · Sequential Hook Benchmark **`2/2`** (`M1 JS median=0.470ms, p95=1.240ms, max=4.086ms` | throttled `scale=2.05x`: `bare=71.598ms`, `probe=99.959ms`, `raw_delta=21.101ms`, `norm_delta=10.315ms`, `ratio=1.396x`)
+- **Visual QA (`w4-vis` 20 checks & `w4-vis-v2` 7 re-tests)**: **`PASS`** — `0` console/page/HTTP/CSP errors, `overflowXOk/overflowYOk: true`, `allTruncated: []` (`v2`), WCAG AA `5.70:1–10.78:1`, `7` PNGs visually inspected (`card.html` `scrollable: false`, `387–429px` tall; click-only `ui/update-model-context` & `maxInFlight <= 2` verified)
+- **Non-Blocking Findings (`W4-F01`–`W4-F06`)**: `W4-F01` (`agy 1.6.1` dual-manifest repo-root precedence, `L-043`); `W4-F02` (Info: `THROTTLED_REGIME`); `W4-F03` (`4` `v1.0.0` version-lock files + Option A split logged in `D-015`); `W4-F04` (`D-015` bundle sizes populated now); `W4-F05` (`W3-F01` fixture label + add `440×520` `card.html` capture in `V2-FINAL-QA`); `W4-F06` (re-pack `.marketplace-dist/` after `V2-DOC-1` `THIRD_PARTY_NOTICES.md` update).

@@ -1601,13 +1601,13 @@ describe('sidecar/telemetry-engine & server — /api/timeline, /api/fleet, live-
       assert.equal(tlAfterCfg.scope, 'tree');
       assert.equal(tlAfterCfg.turns.length, 2);
 
-      // /api/health reports Wave 3 version 0.3.0
+      // /api/health reports Wave 4 version 1.0.0
       const healthJson = (await (await fetch(`${baseUrl}/api/health`)).json()) as {
         ok: boolean;
         version: string;
       };
       assert.equal(healthJson.ok, true);
-      assert.equal(healthJson.version, '0.3.0');
+      assert.equal(healthJson.version, '1.0.0');
 
       // POST /api/config accepts boolean stampOnOrchestratorHandoff and rejects non-boolean with HTTP 400 (L-007)
       const badHandoffRes = await fetch(`${baseUrl}/api/config`, {

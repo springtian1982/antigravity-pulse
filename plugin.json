@@ -1,18 +1,31 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "antigravity-pulse",
   "displayName": "Model Pulse",
-  "version": "0.3.0",
-  "description": "Real-time active model indicator, multi-agent topology HUD, and 5h/weekly quota telemetry for Google Antigravity 2.0 — across main sessions, subagents, workflows, and swarms.",
+  "version": "1.0.0",
+  "description": "Multi-agent topology, routing trust, and FinOps cockpit for Google Antigravity 2.0 — real-time model verification, Subagent/Swarm trees, 2027 cache-bust ledger, Sidecar HUD, and SEP-1865 MCP Apps (zero idle tokens).",
   "author": {
     "name": "springtian",
     "url": "https://github.com/springtian1982"
   },
   "homepage": "https://github.com/springtian1982/antigravity-pulse",
   "repository": "https://github.com/springtian1982/antigravity-pulse",
+  "license": "MIT",
+  "keywords": [
+    "model-pulse",
+    "observability",
+    "telemetry",
+    "multi-agent",
+    "subagent",
+    "swarm",
+    "finops",
+    "mcp-apps",
+    "flexoki"
+  ],
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Show a live Model Pulse snapshot card for this conversation and its subagents",
-    "Check my current 5-hour model quota budget before spawning parallel subagents",
-    "Open the Model Pulse real-time HUD in the side pane"
+    "Open the Model Pulse cockpit (pulse_open_cockpit) to inspect active subagents and routing trust",
+    "Show a live Model Pulse status card (pulse_status_card) for this conversation and its subagents",
+    "Check my 4-bucket quota budget (pulse_get_compute_budget) before spawning parallel subagents"
   ]
 }

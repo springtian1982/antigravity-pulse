@@ -94,6 +94,8 @@ const REQUIRED_PLUGIN_REL_PATHS = [
   'dist/hook-probe.cjs',
   'dist/mcp.cjs',
   'dist/cli.cjs',
+  'dist/mcp-app-cockpit.html',
+  'dist/mcp-app-card.html',
   'sidecars/pulse_cockpit/dist/server.mjs',
   'sidecars/pulse_cockpit/dist/ui.js',
 ];
@@ -118,7 +120,7 @@ describe('cli router, config, doctor, and launchers', () => {
       stderr: verErr.stream,
     });
     assert.equal(verCode, 0);
-    assert.equal(CLI_VERSION, '0.3.0');
+    assert.equal(CLI_VERSION, '1.0.0');
     assert.equal(verOut.readText(), `antigravity-pulse v${CLI_VERSION}\n`);
     assert.equal(verErr.readText(), '');
 

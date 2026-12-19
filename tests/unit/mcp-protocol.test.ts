@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -12,6 +12,13 @@ import {
   McpFrameDecoder,
   serializeJsonRpcMessage,
 } from '../../src/mcp/server';
+import {
+  MCP_APP_AGY_UI_META_KEY,
+  MCP_APP_CARD_URI,
+  MCP_APP_COCKPIT_URI,
+  MCP_APP_EXTENSION_KEY,
+  MCP_APP_MIME_TYPE,
+} from '../../src/types/mcp-app';
 
 const tempDirs: string[] = [];
 
@@ -33,7 +40,8 @@ afterEach(() => {
 describe('mcp/server — dual-framing protocol parser, serializer & JSON-RPC 2.0 router', () => {
   it('L-013: importing server module does not auto-bind stdin or hang test execution', () => {
     assert.equal(typeof handleJsonRpcMessage, 'function');
-    assert.equal(MCP_TOOL_DEFINITIONS.length, 3);
+    assert.equal(MCP_SERVER_VERSION, '1.0.0');
+    assert.equal(MCP_TOOL_DEFINITIONS.length, 6);
   });
 
   it('decodes chunked Content-Length frames with multi-byte UTF-8 CJK/emoji accurately', () => {
@@ -126,9 +134,20 @@ describe('mcp/server — dual-framing protocol parser, serializer & JSON-RPC 2.0
     assert.throws(() => JSON.parse(f3[0].rawJson ?? ''));
   });
 
-  it('handles initialize, notifications, ping, tools/list, and JSON-RPC error codes without stdout noise', async () => {
+  it('handles initialize capability negotiation, resources/list & read, notifications, ping, 6-tool tools/list, and JSON-RPC error codes without stdout noise', async () => {
     const stateDir = makeTempDir();
-    const context = { stateDir };
+    const fakeDist = makeTempDir();
+    writeFileSync(
+      path.join(fakeDist, 'mcp-app-cockpit.html'),
+      '<!-- SPDX-License-Identifier: MIT -->\n<!doctype html><html><body>cockpit-ok</body></html>',
+      'utf8'
+    );
+    writeFileSync(
+      path.join(fakeDist, 'mcp-app-card.html'),
+      '<!-- SPDX-License-Identifier: MIT -->\n<!doctype html><html><body>card-ok-中文🚀</body></html>',
+      'utf8'
+    );
+    const context = { stateDir, distDir: fakeDist };
 
     // Verify handleJsonRpcMessage itself writes zero debug noise to stdout
     let stdoutWrites = 0;
@@ -139,6 +158,17 @@ describe('mcp/server — dual-framing protocol parser, serializer & JSON-RPC 2.0
     }) as typeof process.stdout.write;
 
     try {
+      const expectedCapabilities = {
+        tools: { listChanged: false },
+        resources: { listChanged: false },
+        extensions: {
+          [MCP_APP_EXTENSION_KEY]: {
+            mimeTypes: [MCP_APP_MIME_TYPE],
+          },
+        },
+      };
+
+      // initialize WITHOUT io.modelcontextprotocol/ui
       const initRes = await handleJsonRpcMessage(
         {
           jsonrpc: '2.0',
@@ -153,8 +183,36 @@ describe('mcp/server — dual-framing protocol parser, serializer & JSON-RPC 2.0
         id: 1,
         result: {
           protocolVersion: '2025-03-26',
-          capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION },
+          capabilities: expectedCapabilities,
+          serverInfo: { name: MCP_SERVER_NAME, version: '1.0.0' },
+        },
+      });
+
+      // initialize WITH io.modelcontextprotocol/ui
+      const uiCtx = { stateDir, distDir: fakeDist };
+      const initUiRes = await handleJsonRpcMessage(
+        {
+          jsonrpc: '2.0',
+          id: 'init-ui',
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {
+              extensions: {
+                [MCP_APP_EXTENSION_KEY]: { mimeTypes: [MCP_APP_MIME_TYPE] },
+              },
+            },
+          },
+        },
+        uiCtx
+      );
+      assert.deepEqual(initUiRes, {
+        jsonrpc: '2.0',
+        id: 'init-ui',
+        result: {
+          protocolVersion: '2025-03-26',
+          capabilities: expectedCapabilities,
+          serverInfo: { name: MCP_SERVER_NAME, version: '1.0.0' },
         },
       });
 
@@ -188,19 +246,118 @@ describe('mcp/server — dual-framing protocol parser, serializer & JSON-RPC 2.0
       );
       assert.deepEqual(pingRes, { jsonrpc: '2.0', id: 2, result: {} });
 
+      // resources/list & resources/read (NDJSON + UTF-8 Content-Length framing)
+      const resList = await handleJsonRpcMessage(
+        { jsonrpc: '2.0', id: 'res-list', method: 'resources/list' },
+        context
+      );
+      const resources = (resList?.result as { resources: Array<{ uri: string; mimeType: string }> })
+        .resources;
+      assert.deepEqual(
+        resources.map((r) => ({ uri: r.uri, mimeType: r.mimeType })),
+        [
+          { uri: MCP_APP_COCKPIT_URI, mimeType: MCP_APP_MIME_TYPE },
+          { uri: MCP_APP_CARD_URI, mimeType: MCP_APP_MIME_TYPE },
+        ]
+      );
+
+      const clReq = serializeJsonRpcMessage(
+        {
+          jsonrpc: '2.0',
+          id: 'res-read-cl',
+          method: 'resources/read',
+          params: { uri: MCP_APP_CARD_URI },
+        },
+        'content-length'
+      );
+      const decoder = new McpFrameDecoder();
+      const [clFrame] = [...decoder.push(Buffer.from(clReq, 'utf8')), ...decoder.flushEnd()];
+      assert.equal(clFrame.framing, 'content-length');
+      const resRead = await handleJsonRpcMessage(JSON.parse(clFrame.rawJson ?? ''), context);
+      const clSerialized = serializeJsonRpcMessage(resRead, 'content-length');
+      const clOutDecoder = new McpFrameDecoder();
+      const [clOutFrame] = [
+        ...clOutDecoder.push(Buffer.from(clSerialized, 'utf8')),
+        ...clOutDecoder.flushEnd(),
+      ];
+      const decodedRead = JSON.parse(clOutFrame.rawJson ?? '') as {
+        result: { contents: Array<{ uri: string; mimeType: string; text: string; _meta: Record<string, unknown> }> };
+      };
+      assert.equal(decodedRead.result.contents[0].uri, MCP_APP_CARD_URI);
+      assert.equal(decodedRead.result.contents[0].mimeType, MCP_APP_MIME_TYPE);
+      assert.ok(decodedRead.result.contents[0].text.includes('card-ok-中文🚀'));
+      assert.deepEqual(decodedRead.result.contents[0]._meta[MCP_APP_AGY_UI_META_KEY], {
+        scrollable: false,
+      });
+
+      const unknownRes = await handleJsonRpcMessage(
+        { jsonrpc: '2.0', id: 'res-missing', method: 'resources/read', params: { uri: 'ui://model-pulse/missing.html' } },
+        context
+      );
+      assert.equal(unknownRes?.error?.code, -32002);
+
+      const missingUri = await handleJsonRpcMessage(
+        { jsonrpc: '2.0', id: 'res-empty', method: 'resources/read', params: {} },
+        context
+      );
+      assert.equal(missingUri?.error?.code, -32602);
+
+      // tools/list returns all 6 SEP-1865 tools within 64-char Track A & Track B caps
       const listRes = await handleJsonRpcMessage(
         { jsonrpc: '2.0', id: 3, method: 'tools/list' },
         context
       );
-      const tools = (listRes?.result as { tools: Array<{ name: string }> }).tools;
+      const tools = (
+        listRes?.result as {
+          tools: Array<{
+            name: string;
+            inputSchema: { required?: string[] };
+            _meta?: {
+              ui?: { resourceUri?: string; visibility?: string[] };
+              [key: string]: unknown;
+            };
+          }>;
+        }
+      ).tools;
       assert.deepEqual(
         tools.map((t) => t.name),
-        ['pulse_status_card', 'pulse_get_compute_budget', 'pulse_set_preference']
+        [
+          'pulse_status_card',
+          'pulse_open_cockpit',
+          'pulse_get_compute_budget',
+          'pulse_set_preference',
+          'pulse_app_poll_snapshot',
+          'pulse_app_set_config',
+        ]
       );
+
+      for (const tool of tools) {
+        assert.ok(`mcp_antigravity-pulse_pulse_${tool.name}`.length <= 64, tool.name);
+        assert.ok(`mcp_model-pulse_pulse_${tool.name}`.length <= 64, tool.name);
+      }
+
+      const byName = new Map(tools.map((t) => [t.name, t]));
+      assert.deepEqual(byName.get('pulse_app_poll_snapshot')?._meta?.ui?.visibility, ['app']);
+      assert.deepEqual(byName.get('pulse_app_set_config')?._meta?.ui?.visibility, ['app']);
+      assert.deepEqual(byName.get('pulse_status_card')?._meta?.ui?.visibility, ['model', 'app']);
+      assert.equal(byName.get('pulse_status_card')?._meta?.ui?.resourceUri, MCP_APP_CARD_URI);
+      assert.deepEqual(byName.get('pulse_get_compute_budget')?._meta?.ui?.visibility, ['model', 'app']);
+      assert.deepEqual(byName.get('pulse_set_preference')?._meta?.ui?.visibility, ['model', 'app']);
+
+      const cockpitTool = byName.get('pulse_open_cockpit');
+      assert.equal(cockpitTool?._meta?.ui?.resourceUri, MCP_APP_COCKPIT_URI);
+      assert.deepEqual(cockpitTool?._meta?.ui?.visibility, ['model', 'app']);
+      assert.deepEqual(cockpitTool?.inputSchema.required ?? [], []);
+      assert.deepEqual(cockpitTool?._meta?.[MCP_APP_AGY_UI_META_KEY], {
+        entrypoints: [
+          { type: 'aux_pane', title: 'Model Pulse', hideFloatingComposer: true },
+          { type: 'global', title: 'Pulse Fleet' },
+        ],
+      });
 
       // -32601 Method not found
       const unknownMethod = await handleJsonRpcMessage(
-        { jsonrpc: '2.0', id: 4, method: 'resources/list' },
+        { jsonrpc: '2.0', id: 4, method: 'prompts/list' },
         context
       );
       assert.equal(unknownMethod?.error?.code, -32601);

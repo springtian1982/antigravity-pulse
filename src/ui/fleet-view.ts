@@ -31,6 +31,15 @@ export interface FleetRenderBindings {
   onToggleTree(rootCascadeId: string): void;
   onJumpConversation(cid: string): void;
   onSetBurnerSortMode?: (mode: 'quota' | 'usd') => void;
+  onSwitchView?: (view: 'hud' | 'fleet') => void;
+  activeView?: 'hud' | 'fleet';
+}
+
+function renderFleetViewSwitcherHtml(activeView: 'hud' | 'fleet'): string {
+  return `<div class="pulse-view-switcher" role="group" aria-label="View switch" data-testid="view-switcher">` +
+    `<button type="button" class="pulse-view-switcher-btn" data-action="switch-view" data-view-target="hud" aria-pressed="${activeView === 'hud' ? 'true' : 'false'}">HUD</button>` +
+    `<button type="button" class="pulse-view-switcher-btn" data-action="switch-view" data-view-target="fleet" aria-pressed="${activeView === 'fleet' ? 'true' : 'false'}">Fleet</button>` +
+    `</div>`;
 }
 
 export interface FleetViewController {
@@ -215,7 +224,10 @@ function computeLiveElapsedMs(
   return base + delta;
 }
 
-function renderHeadlineHtml(snapshot: FleetSnapshotResponse): string {
+function renderHeadlineHtml(
+  snapshot: FleetSnapshotResponse,
+  viewSwitcherHtml: string
+): string {
   const { runningRoots, runningSubagents, totalRunningNodes, modelHistogram } =
     snapshot.activeHeadline;
   const isBusy = totalRunningNodes > 0;
@@ -249,6 +261,7 @@ function renderHeadlineHtml(snapshot: FleetSnapshotResponse): string {
           <strong class="pulse-fleet-headline-text" data-testid="fleet-headline-summary">${escapeHtml(headlineText)}</strong>
         </div>
         <div class="pulse-fleet-headline-right tabular-nums">
+          ${viewSwitcherHtml}
           <span class="pulse-pill ${isBusy ? `pulse-tier-${countPillTier}` : ''}" ${isBusy ? `data-tier="${countPillTier}"` : ''} data-testid="fleet-total-active">${totalRunningNodes} active</span>
           <span class="pulse-topbar-status" data-testid="fleet-connection-status">${snapshot.hostConnected ? '● LS Live' : '○ Offline'}</span>
         </div>
@@ -640,6 +653,10 @@ export function createFleetView(
   const gridEl = root.querySelector<HTMLElement>('.pulse-fleet-grid')!;
   const fuelSlot = root.querySelector<HTMLElement>('[data-slot="fleet-fuel"]')!;
 
+  const viewSwitcherHtml = bindings.onSwitchView
+    ? renderFleetViewSwitcherHtml(bindings.activeView ?? 'fleet')
+    : '';
+
   const onRootClick = (ev: MouseEvent) => {
     const actionEl = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-action]');
     if (!actionEl) {
@@ -664,6 +681,13 @@ export function createFleetView(
       const sort = actionEl.getAttribute('data-sort');
       if (sort === 'quota' || sort === 'usd') {
         bindings.onSetBurnerSortMode?.(sort);
+      }
+      return;
+    }
+    if (action === 'switch-view') {
+      const targetView = actionEl.getAttribute('data-view-target');
+      if (targetView === 'hud' || targetView === 'fleet') {
+        bindings.onSwitchView?.(targetView);
       }
     }
   };
@@ -743,7 +767,7 @@ export function createFleetView(
         : renderFleetBillingStatusCardHtml(billingRegime!, snapshot);
 
       gridEl.innerHTML = `
-        ${renderHeadlineHtml(snapshot)}
+        ${renderHeadlineHtml(snapshot, viewSwitcherHtml)}
         <section class="pulse-fleet-col-projects" data-testid="fleet-projects">
           <div class="pulse-section-head">
             <h2 class="pulse-section-title">Cross-Project Matrix (${snapshot.projects.length})</h2>
@@ -794,7 +818,10 @@ export function createFleetView(
     showLoading(message = '正在加载 Pulse Fleet 遥测侧车…') {
       gridEl.innerHTML = `
         <section class="pulse-hero pulse-fleet-headline" data-testid="fleet-headline">
-          <h1 class="pulse-fleet-h1">Pulse Fleet</h1>
+          <div class="pulse-fleet-headline-top">
+            <h1 class="pulse-fleet-h1">Pulse Fleet</h1>
+            ${viewSwitcherHtml}
+          </div>
           <p class="pulse-empty-note">${escapeHtml(message)}</p>
         </section>
       `;
@@ -803,7 +830,10 @@ export function createFleetView(
     showError(message) {
       gridEl.innerHTML = `
         <section class="pulse-hero pulse-fleet-headline" data-testid="fleet-headline">
-          <h1 class="pulse-fleet-h1">Pulse Fleet</h1>
+          <div class="pulse-fleet-headline-top">
+            <h1 class="pulse-fleet-h1">Pulse Fleet</h1>
+            ${viewSwitcherHtml}
+          </div>
           <aside class="pulse-banner pulse-tier-alert" data-tier="alert" role="alert">${escapeHtml(message)}</aside>
         </section>
       `;

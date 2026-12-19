@@ -1,3 +1,4 @@
+import type { PulseTransportAdapter } from '../types/mcp-app';
 import type {
   FleetSnapshotResponse,
   HudSnapshotResponse,
@@ -5,7 +6,6 @@ import type {
   LifecyclePhase,
   PulseUserConfig,
   TimelineSnapshotResponse,
-  UnchangedEtagResponse,
 } from '../types/telemetry';
 import {
   createFleetView,
@@ -31,9 +31,14 @@ const ACTIVE_PHASES = new Set<LifecyclePhase>([
 
 export type PulseViewMode = 'hud' | 'fleet';
 
-type SidecarWindowWithFocus = NonNullable<Window['sidecar']> & {
-  focusConversation?: (conversationId: string) => void;
-};
+export interface MountPulseUiOptions {
+  transport: PulseTransportAdapter;
+  initialView?: PulseViewMode;
+  initialHudSnapshot?: HudSnapshotResponse | null;
+  initialFleetSnapshot?: FleetSnapshotResponse | null;
+  allowViewSwitch?: boolean;
+  onDiagnosticAttached?: (label: string) => void;
+}
 
 export function resolvePulseViewMode(): PulseViewMode {
   const path = window.location.pathname;
@@ -73,29 +78,6 @@ function isDocumentInitiallyHidden(): boolean {
   return false;
 }
 
-async function sidecarFetch(url: string, init?: RequestInit): Promise<globalThis.Response> {
-  if (window.sidecar && typeof window.sidecar.fetch === 'function') {
-    return window.sidecar.fetch(url, init);
-  }
-  return window.fetch(url, init);
-}
-
-function jumpToConversation(cid: string, onFallback: (msg: string) => void): void {
-  if (!UUID_RE.test(cid)) {
-    return;
-  }
-  const bridge = window.sidecar as SidecarWindowWithFocus | undefined;
-  if (typeof bridge?.focusConversation === 'function') {
-    bridge.focusConversation(cid);
-    return;
-  }
-  if (typeof bridge?.ui?.toggleConversation === 'function') {
-    bridge.ui.toggleConversation(cid);
-    return;
-  }
-  onFallback(`宿主面板未挂载，无法切换至会话 ${cid.slice(0, 8)}`);
-}
-
 function computeAdaptivePollMs(snapshot: HudSnapshotResponse | null): number {
   if (!snapshot) {
     return 1500;
@@ -113,22 +95,55 @@ function computeFleetAdaptivePollMs(snapshot: FleetSnapshotResponse | null): num
   return snapshot.activeHeadline.totalRunningNodes > 0 ? 1000 : 2500;
 }
 
-function mountFleetUi(root: HTMLElement): () => void {
+function handleOpenConversation(
+  transport: PulseTransportAdapter,
+  cid: string,
+  isDisposed: () => boolean,
+  onFallback: (msg: string) => void
+): void {
+  if (!UUID_RE.test(cid)) {
+    return;
+  }
+  void transport
+    .openConversation(cid)
+    .then((handled) => {
+      if (handled || isDisposed()) {
+        return;
+      }
+      if (transport.mode === 'mcp-app-bridge') {
+        onFallback('已复制会话 ID — 请在侧边栏切换');
+      } else {
+        onFallback(`宿主面板未挂载，无法切换至会话 ${cid.slice(0, 8)}`);
+      }
+    })
+    .catch(() => {
+      if (!isDisposed()) {
+        onFallback(`无法切换至会话 ${cid.slice(0, 8)}`);
+      }
+    });
+}
+
+function mountFleetUi(
+  root: HTMLElement,
+  transport: PulseTransportAdapter,
+  initialSnapshot: FleetSnapshotResponse | null,
+  onSnapshot: (snap: FleetSnapshotResponse) => void,
+  onSwitchView?: (view: PulseViewMode) => void
+): () => void {
   let disposed = false;
   let paused = isDocumentInitiallyHidden();
-  let lastSnapshot: FleetSnapshotResponse | null = null;
+  let lastSnapshot: FleetSnapshotResponse | null = initialSnapshot;
   let snapshotReceivedAtMs = Date.now();
-  let currentEtag: string | null = null;
+  let currentEtag: string | null = initialSnapshot?.etag ?? null;
   let pollTimer: number | null = null;
   let stopwatchTimer: number | null = null;
-  let inFlightAbort: AbortController | null = null;
   let requestSeq = 0;
 
   const uiState: FleetUiLocalState = {
     expandedTreeIds: new Set<string>(),
     activeWorkspaceUris: [],
     statusMessage: null,
-    isLoading: true,
+    isLoading: !initialSnapshot,
     burnerSortMode: undefined,
   };
 
@@ -179,30 +194,10 @@ function mountFleetUi(root: HTMLElement): () => void {
     if (disposed || paused) {
       return;
     }
-    if (inFlightAbort) {
-      inFlightAbort.abort();
-    }
-    const abortController = new AbortController();
-    inFlightAbort = abortController;
     const seq = ++requestSeq;
 
     try {
-      const params = new URLSearchParams();
-      if (currentEtag) {
-        params.set('etag', currentEtag);
-      }
-      const query = params.toString();
-      const response = await sidecarFetch(`/api/fleet${query ? `?${query}` : ''}`, {
-        method: 'GET',
-        signal: abortController.signal,
-      });
-      if (disposed || seq !== requestSeq) {
-        return;
-      }
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-      const payload = (await response.json()) as FleetSnapshotResponse | UnchangedEtagResponse;
+      const payload = await transport.fetchFleet({ etag: currentEtag });
       if (disposed || seq !== requestSeq) {
         return;
       }
@@ -212,13 +207,14 @@ function mountFleetUi(root: HTMLElement): () => void {
         return;
       }
       lastSnapshot = payload;
+      onSnapshot(payload);
       currentEtag = payload.etag;
       snapshotReceivedAtMs = Date.now();
       uiState.isLoading = false;
       uiState.statusMessage = null;
       renderCurrent();
     } catch (err) {
-      if (abortController.signal.aborted || disposed || seq !== requestSeq) {
+      if (disposed || seq !== requestSeq) {
         return;
       }
       const msg = err instanceof Error ? err.message : String(err);
@@ -230,9 +226,6 @@ function mountFleetUi(root: HTMLElement): () => void {
         renderCurrent();
       }
     } finally {
-      if (inFlightAbort === abortController) {
-        inFlightAbort = null;
-      }
       scheduleNextPoll();
     }
   };
@@ -247,10 +240,15 @@ function mountFleetUi(root: HTMLElement): () => void {
       renderCurrent();
     },
     onJumpConversation(cid) {
-      jumpToConversation(cid, (fallbackMsg) => {
-        uiState.statusMessage = fallbackMsg;
-        renderCurrent();
-      });
+      handleOpenConversation(
+        transport,
+        cid,
+        () => disposed,
+        (fallbackMsg) => {
+          uiState.statusMessage = fallbackMsg;
+          renderCurrent();
+        }
+      );
     },
     onSetBurnerSortMode(mode) {
       if (uiState.burnerSortMode === mode) {
@@ -259,9 +257,11 @@ function mountFleetUi(root: HTMLElement): () => void {
       uiState.burnerSortMode = mode;
       renderCurrent();
     },
+    onSwitchView,
+    activeView: 'fleet',
   });
 
-  if (typeof window.sidecar?.getWorkspaceUris === 'function') {
+  if (transport.mode === 'sidecar-http' && typeof window.sidecar?.getWorkspaceUris === 'function') {
     void window.sidecar
       .getWorkspaceUris()
       .then((uris) => {
@@ -278,7 +278,7 @@ function mountFleetUi(root: HTMLElement): () => void {
   }
 
   const unsubscribeWorkspace =
-    typeof window.sidecar?.onWorkspaceChange === 'function'
+    transport.mode === 'sidecar-http' && typeof window.sidecar?.onWorkspaceChange === 'function'
       ? window.sidecar.onWorkspaceChange((uris) => {
           if (!disposed && Array.isArray(uris)) {
             uiState.activeWorkspaceUris = uris;
@@ -294,7 +294,6 @@ function mountFleetUi(root: HTMLElement): () => void {
     if (nowHidden) {
       paused = true;
       clearTimers();
-      inFlightAbort?.abort();
       return;
     }
     if (paused) {
@@ -305,42 +304,53 @@ function mountFleetUi(root: HTMLElement): () => void {
   };
 
   document.addEventListener('visibilitychange', onVisibilityChange);
-  view.showLoading();
+  if (lastSnapshot) {
+    renderCurrent();
+  } else {
+    view.showLoading(
+      transport.mode === 'mcp-app-bridge'
+        ? '正在加载 Pulse Fleet 遥测…'
+        : '正在加载 Pulse Fleet 遥测侧车…'
+    );
+  }
 
   if (!paused) {
     startStopwatch();
-    void pollOnce();
+    if (lastSnapshot) {
+      scheduleNextPoll();
+    } else {
+      void pollOnce();
+    }
   }
 
   return () => {
     disposed = true;
     clearTimers();
-    inFlightAbort?.abort();
     unsubscribeWorkspace?.();
     document.removeEventListener('visibilitychange', onVisibilityChange);
     view.destroy();
   };
 }
 
-export function mountPulseUi(root: HTMLElement): () => void {
-  const viewMode = resolvePulseViewMode();
-  if (viewMode === 'fleet') {
-    return mountFleetUi(root);
-  }
-
+function mountHudUi(
+  root: HTMLElement,
+  transport: PulseTransportAdapter,
+  initialSnapshot: HudSnapshotResponse | null,
+  onSnapshot: (snap: HudSnapshotResponse) => void,
+  onSwitchView?: (view: PulseViewMode) => void,
+  onDiagnosticAttached?: (label: string) => void
+): () => void {
   let disposed = false;
   let paused = isDocumentInitiallyHidden();
-  let lastSnapshot: HudSnapshotResponse | null = null;
+  let lastSnapshot: HudSnapshotResponse | null = initialSnapshot;
   let snapshotReceivedAtMs = Date.now();
-  let currentEtag: string | null = null;
+  let currentEtag: string | null = initialSnapshot?.etag ?? null;
   let pollTimer: number | null = null;
   let stopwatchTimer: number | null = null;
-  let inFlightAbort: AbortController | null = null;
   let requestSeq = 0;
 
   let timelineEtag: string | null = null;
   let timelinePollTimer: number | null = null;
-  let timelineAbort: AbortController | null = null;
   let timelineEpoch = 0;
   let lastTimelineCid: string | null = null;
 
@@ -364,14 +374,10 @@ export function mountPulseUi(root: HTMLElement): () => void {
     }
   };
 
-  const clearTimelineTimerAndAbort = () => {
+  const clearTimelineTimerAndBump = () => {
     if (timelinePollTimer !== null) {
       window.clearTimeout(timelinePollTimer);
       timelinePollTimer = null;
-    }
-    if (timelineAbort) {
-      timelineAbort.abort();
-      timelineAbort = null;
     }
     uiState.timelineLoading = false;
     timelineEpoch += 1;
@@ -433,8 +439,8 @@ export function mountPulseUi(root: HTMLElement): () => void {
     return resolveRequestedConversationId() ?? lastSnapshot?.activeConversationId ?? null;
   };
 
-  const resolveEffectiveTimelineScope = (): 'conversation' | 'tree' | null => {
-    return uiState.timelineScope ?? lastSnapshot?.config.timelineScope ?? null;
+  const resolveEffectiveTimelineScope = (): 'conversation' | 'tree' => {
+    return uiState.timelineScope ?? lastSnapshot?.config.timelineScope ?? 'tree';
   };
 
   const pollTimelineOnce = async (opts?: { forceOneShot?: boolean }) => {
@@ -442,15 +448,10 @@ export function mountPulseUi(root: HTMLElement): () => void {
     if (disposed || paused || (!forceOneShot && uiState.activeTab !== 'timeline')) {
       return;
     }
-    if (timelineAbort) {
-      timelineAbort.abort();
-    }
     if (timelinePollTimer !== null) {
       window.clearTimeout(timelinePollTimer);
       timelinePollTimer = null;
     }
-    const abortController = new AbortController();
-    timelineAbort = abortController;
     const epoch = ++timelineEpoch;
 
     const effectiveCid = resolveEffectiveTimelineCid();
@@ -458,32 +459,11 @@ export function mountPulseUi(root: HTMLElement): () => void {
     lastTimelineCid = effectiveCid;
 
     try {
-      const params = new URLSearchParams();
-      if (effectiveCid) {
-        params.set('conversationId', effectiveCid);
-      }
-      if (effectiveScope) {
-        params.set('scope', effectiveScope);
-      }
-      if (timelineEtag) {
-        params.set('etag', timelineEtag);
-      }
-      const query = params.toString();
-      const response = await sidecarFetch(`/api/timeline${query ? `?${query}` : ''}`, {
-        method: 'GET',
-        signal: abortController.signal,
-      });
-      if (
-        disposed ||
-        epoch !== timelineEpoch ||
-        (!forceOneShot && uiState.activeTab !== 'timeline')
-      ) {
-        return;
-      }
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-      const payload = (await response.json()) as TimelineSnapshotResponse | UnchangedEtagResponse;
+      const payload = (await transport.fetchTimeline({
+        conversationId: effectiveCid,
+        scope: effectiveScope,
+        etag: timelineEtag,
+      })) as TimelineSnapshotResponse | { unchanged: true; etag: string };
       if (
         disposed ||
         epoch !== timelineEpoch ||
@@ -509,7 +489,6 @@ export function mountPulseUi(root: HTMLElement): () => void {
       renderCurrent();
     } catch (err) {
       if (
-        abortController.signal.aborted ||
         disposed ||
         epoch !== timelineEpoch ||
         (!forceOneShot && uiState.activeTab !== 'timeline')
@@ -521,9 +500,6 @@ export function mountPulseUi(root: HTMLElement): () => void {
       uiState.timelineError = `无法读取调用时间轴 (${msg})`;
       renderCurrent();
     } finally {
-      if (timelineAbort === abortController) {
-        timelineAbort = null;
-      }
       if (!forceOneShot) {
         scheduleNextTimelinePoll();
       }
@@ -534,34 +510,14 @@ export function mountPulseUi(root: HTMLElement): () => void {
     if (disposed || paused) {
       return;
     }
-    if (inFlightAbort) {
-      inFlightAbort.abort();
-    }
-    const abortController = new AbortController();
-    inFlightAbort = abortController;
     const seq = ++requestSeq;
 
     try {
-      const params = new URLSearchParams();
       const requestedCid = resolveRequestedConversationId();
-      if (requestedCid) {
-        params.set('conversationId', requestedCid);
-      }
-      if (currentEtag) {
-        params.set('etag', currentEtag);
-      }
-      const query = params.toString();
-      const response = await sidecarFetch(`/api/hud${query ? `?${query}` : ''}`, {
-        method: 'GET',
-        signal: abortController.signal,
+      const payload = await transport.fetchHud({
+        conversationId: requestedCid,
+        etag: currentEtag,
       });
-      if (disposed || seq !== requestSeq) {
-        return;
-      }
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-      const payload = (await response.json()) as HudSnapshotResponse | UnchangedEtagResponse;
       if (disposed || seq !== requestSeq) {
         return;
       }
@@ -570,6 +526,7 @@ export function mountPulseUi(root: HTMLElement): () => void {
         return;
       }
       lastSnapshot = payload;
+      onSnapshot(payload);
       currentEtag = payload.etag;
       snapshotReceivedAtMs = Date.now();
       uiState.statusMessage = null;
@@ -592,7 +549,7 @@ export function mountPulseUi(root: HTMLElement): () => void {
         void pollTimelineOnce({ forceOneShot: true });
       }
     } catch (err) {
-      if (abortController.signal.aborted || disposed) {
+      if (disposed || seq !== requestSeq) {
         return;
       }
       const msg = err instanceof Error ? err.message : String(err);
@@ -603,9 +560,6 @@ export function mountPulseUi(root: HTMLElement): () => void {
         renderCurrent();
       }
     } finally {
-      if (inFlightAbort === abortController) {
-        inFlightAbort = null;
-      }
       scheduleNextPoll();
     }
   };
@@ -644,17 +598,7 @@ export function mountPulseUi(root: HTMLElement): () => void {
     renderCurrent();
 
     try {
-      const response = await sidecarFetch('/api/config', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(patch),
-      });
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-      const updatedConfig = (await response.json()) as PulseUserConfig;
+      const updatedConfig = await transport.updateConfig(patch);
       if (disposed) {
         return;
       }
@@ -663,6 +607,7 @@ export function mountPulseUi(root: HTMLElement): () => void {
           ...lastSnapshot,
           config: updatedConfig,
         };
+        onSnapshot(lastSnapshot);
       }
       uiState.isUpdatingConfig = false;
       renderCurrent();
@@ -715,27 +660,21 @@ export function mountPulseUi(root: HTMLElement): () => void {
     }
 
     try {
-      const response = await sidecarFetch('/api/config', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ timelineScope: nextScope }),
-      });
-      if (!disposed && response.ok) {
-        const updatedConfig = (await response.json()) as PulseUserConfig;
-        if (!disposed && lastSnapshot) {
-          lastSnapshot = {
-            ...lastSnapshot,
-            config: updatedConfig,
-          };
-          renderCurrent();
-        }
+      const updatedConfig = await transport.updateConfig({ timelineScope: nextScope });
+      if (!disposed && lastSnapshot) {
+        lastSnapshot = {
+          ...lastSnapshot,
+          config: updatedConfig,
+        };
+        onSnapshot(lastSnapshot);
+        renderCurrent();
       }
     } catch {
       // Keep local scope toggle responsive in standalone browser preview without token
     }
   };
+
+  const attachDiagnosticsFn = transport.attachNodeDiagnostics;
 
   view = createHudView(root, {
     onTabChange(tab: HudTabId) {
@@ -750,7 +689,7 @@ export function mountPulseUi(root: HTMLElement): () => void {
             void pollTimelineOnce();
           }
         } else if (tab === 'quota') {
-          clearTimelineTimerAndAbort();
+          clearTimelineTimerAndBump();
           if (!uiState.timelineSnapshot && !uiState.timelineLoading && !paused) {
             uiState.timelineLoading = true;
             renderCurrent();
@@ -759,7 +698,7 @@ export function mountPulseUi(root: HTMLElement): () => void {
             renderCurrent();
           }
         } else {
-          clearTimelineTimerAndAbort();
+          clearTimelineTimerAndBump();
           renderCurrent();
         }
       }
@@ -775,10 +714,15 @@ export function mountPulseUi(root: HTMLElement): () => void {
       renderCurrent();
     },
     onJumpConversation(cid) {
-      jumpToConversation(cid, (fallbackMsg) => {
-        uiState.statusMessage = fallbackMsg;
-        renderCurrent();
-      });
+      handleOpenConversation(
+        transport,
+        cid,
+        () => disposed,
+        (fallbackMsg) => {
+          uiState.statusMessage = fallbackMsg;
+          renderCurrent();
+        }
+      );
     },
     onInspectNode(nodeId) {
       uiState.openPopoverNodeId = nodeId;
@@ -806,6 +750,26 @@ export function mountPulseUi(root: HTMLElement): () => void {
       const current = Boolean(lastSnapshot?.config.preview2027CachePricing);
       void applyConfigPatch({ preview2027CachePricing: !current });
     },
+    onAttachDiagnostics: attachDiagnosticsFn
+      ? ({ label, summaryText }) => {
+          void attachDiagnosticsFn(summaryText, label)
+            .then(() => {
+              if (!disposed) {
+                uiState.statusMessage = '已附加诊断到下一条消息';
+                onDiagnosticAttached?.(label);
+                renderCurrent();
+              }
+            })
+            .catch((err) => {
+              if (!disposed) {
+                uiState.statusMessage = `诊断附加失败: ${err instanceof Error ? err.message : String(err)}`;
+                renderCurrent();
+              }
+            });
+        }
+      : undefined,
+    onSwitchView,
+    activeView: 'hud',
   });
 
   const onVisibilityChange = () => {
@@ -813,8 +777,6 @@ export function mountPulseUi(root: HTMLElement): () => void {
     if (nowHidden) {
       paused = true;
       clearTimers();
-      inFlightAbort?.abort();
-      timelineAbort?.abort();
       return;
     }
     if (paused) {
@@ -828,19 +790,93 @@ export function mountPulseUi(root: HTMLElement): () => void {
   };
 
   document.addEventListener('visibilitychange', onVisibilityChange);
-  view.showLoading();
+  if (lastSnapshot) {
+    renderCurrent();
+  } else {
+    view.showLoading(
+      transport.mode === 'mcp-app-bridge'
+        ? '正在连接 Model Pulse…'
+        : '正在连接 Model Pulse Sidecar…'
+    );
+  }
 
   if (!paused) {
     startStopwatch();
-    void pollOnce();
+    if (lastSnapshot) {
+      scheduleNextPoll();
+    } else {
+      void pollOnce();
+    }
   }
 
   return () => {
     disposed = true;
     clearTimers();
-    inFlightAbort?.abort();
-    clearTimelineTimerAndAbort();
+    clearTimelineTimerAndBump();
     document.removeEventListener('visibilitychange', onVisibilityChange);
     view.destroy();
+  };
+}
+
+export function mountPulseUi(root: HTMLElement, options: MountPulseUiOptions): () => void {
+  const { transport, allowViewSwitch = false, onDiagnosticAttached } = options;
+  let disposed = false;
+  let currentView: PulseViewMode = options.initialView ?? resolvePulseViewMode();
+  let cachedHudSnapshot: HudSnapshotResponse | null = options.initialHudSnapshot ?? null;
+  let cachedFleetSnapshot: FleetSnapshotResponse | null = options.initialFleetSnapshot ?? null;
+  let activeUnmount: (() => void) | null = null;
+
+  const setRootViewAttr = (viewMode: PulseViewMode) => {
+    const rootWrapper =
+      typeof document !== 'undefined' ? document.getElementById('pulse-app') : null;
+    if (rootWrapper) {
+      rootWrapper.setAttribute('data-view', viewMode);
+    }
+  };
+
+  const mountActive = (viewMode: PulseViewMode) => {
+    activeUnmount?.();
+    activeUnmount = null;
+    currentView = viewMode;
+    setRootViewAttr(viewMode);
+
+    const onSwitchView = allowViewSwitch
+      ? (nextView: PulseViewMode) => {
+          if (!disposed && nextView !== currentView) {
+            mountActive(nextView);
+          }
+        }
+      : undefined;
+
+    if (viewMode === 'fleet') {
+      activeUnmount = mountFleetUi(
+        root,
+        transport,
+        cachedFleetSnapshot,
+        (snap) => {
+          cachedFleetSnapshot = snap;
+        },
+        onSwitchView
+      );
+    } else {
+      activeUnmount = mountHudUi(
+        root,
+        transport,
+        cachedHudSnapshot,
+        (snap) => {
+          cachedHudSnapshot = snap;
+        },
+        onSwitchView,
+        onDiagnosticAttached
+      );
+    }
+  };
+
+  mountActive(currentView);
+
+  return () => {
+    disposed = true;
+    activeUnmount?.();
+    activeUnmount = null;
   };
 }

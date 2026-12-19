@@ -14,7 +14,7 @@ Model Pulse delivers **100% local (`127.0.0.1`), read-only** active model observ
 
 - Before spawning parallel subagents or swarm workers, to avoid exhausting 5h quota or pushing high-cost reasoning models on lightweight exploration.
 - When the user asks which model actually served a turn (`Requested -> Served`), what phase an agent or subagent is stuck in, or why quota dropped.
-- To render an inline Flexoki telemetry snapshot card (`<agent-embed>`) in chat or configure inline turn stamp / HUD preferences.
+- To render an inline Flexoki telemetry snapshot card (`ui://model-pulse/card.html` on SEP-1865 UI hosts, or `<agent-embed>` fallback in CLI/non-UI hosts), open the interactive cockpit (`pulse_open_cockpit`), or configure inline turn stamp / HUD preferences.
 
 ## 1. Adaptive Compute Governance (`pulse_get_compute_budget`)
 
@@ -26,7 +26,7 @@ Before creating subagents or delegating bulk exploration, call `pulse_get_comput
 
 Returned `ComputeBudgetAdvice` payload fields:
 
-- `generatedAt`, `conversationId`
+- `generatedAt`, `conversationId`, `billingRegime`
 - `activeModel`: `{ displayName, responseModel, tier } | null`
 - `contextWindowPct`: `number | null`
 - `quota`: `{ gemini5hRemainingPct, geminiWeeklyRemainingPct, thirdParty5hRemainingPct, thirdPartyWeeklyRemainingPct, resetInLabel }`
@@ -51,15 +51,19 @@ Decision rules evaluated in strict short-circuit order for `recommendedSubagentM
 
 Also inspect `contextWindowPct` and `warnings`: above `85%`, compact conversation context before spawning child runs.
 
-## 2. Inline Telemetry Card (`pulse_status_card`)
+## 2. Interactive Cockpit & Inline Telemetry Card (`pulse_open_cockpit`, `pulse_status_card`)
 
-Call `pulse_status_card` (`{ conversationId?, theme?: "auto" | "light" | "dark", includeTree?: boolean }`) to write a self-contained Flexoki HTML card under `$PULSE_STATE_DIR/cards/` and receive:
-
-- `embedTag`: embed verbatim in Markdown as `<agent-embed src="file:///..."></agent-embed>`.
-- `sidecarPill`: `[Model Pulse](sidecar://antigravity-pulse/pulse_cockpit/hud)` — surface alongside the card so the user can open live HUD details in one click.
-- `summary`, `hostConnected`, `stale`, `nodeCount`.
+- **`pulse_open_cockpit`** (`{ view?: "hud" | "fleet", conversationId?, theme?: "auto" | "light" | "dark" }`): all arguments are optional (supports empty `{}` entrypoint launch). Opens the interactive SEP-1865 MCP App cockpit (`ui://model-pulse/cockpit.html`) mounted in `aux_pane` (`Model Pulse`, `hideFloatingComposer: true`) and `global` (`Pulse Fleet`), with `HUD`, `Timeline`, and `Fleet` views and click-only `[+ 附加诊断]` node context attachment (`app.updateModelContext`).
+- **`pulse_status_card`** (`{ conversationId?, theme?: "auto" | "light" | "dark", includeTree?: boolean }`): upgraded to SEP-1865 `ui://model-pulse/card.html` (`scrollable: false`).
+  - When the host negotiates `io.modelcontextprotocol/ui`, returns compact text summary alongside `structuredContent` (`kind: "pulse_status_card"`) for inline MCP App rendering.
+  - On CLI or non-UI MCP hosts without `io.modelcontextprotocol/ui`, falls back to writing a self-contained Flexoki HTML card under `$PULSE_STATE_DIR/cards/` and returning:
+    - `embedTag`: embed verbatim in Markdown as `<agent-embed src="file:///..."></agent-embed>`.
+    - `sidecarPill`: `[Model Pulse](sidecar://antigravity-pulse/pulse_cockpit/hud)` — surface alongside the card so the user can open live HUD details in one click.
+    - `summary`, `hostConnected`, `stale`, `nodeCount`.
 
 Never pass untrusted or malformed paths into `conversationId` (must be a canonical UUID).
+
+App-only MCP App RPCs (`pulse_app_poll_snapshot` for `34B` ETag polling and `pulse_app_set_config` for immediate persistence) carry `_meta.ui.visibility: ["app"]` so hosts hide them from LLM tool schemas (**0 idle prompt tokens**).
 
 ## 3. Preferences (`pulse_set_preference`)
 

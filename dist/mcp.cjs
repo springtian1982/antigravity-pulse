@@ -48,7 +48,7 @@ __export(server_exports, {
 });
 module.exports = __toCommonJS(server_exports);
 var import_node_os3 = __toESM(require("node:os"), 1);
-var import_node_path5 = __toESM(require("node:path"), 1);
+var import_node_path6 = __toESM(require("node:path"), 1);
 
 // src/core/billing-regime.ts
 var import_node_fs = require("node:fs");
@@ -250,6 +250,112 @@ function detectBillingRegime(input) {
   };
 }
 
+// src/core/etag.ts
+var import_node_crypto = require("node:crypto");
+function canonicalize(value, seen = /* @__PURE__ */ new WeakSet()) {
+  if (value === null || value === void 0) {
+    return null;
+  }
+  const t = typeof value;
+  if (t === "boolean" || t === "string") {
+    return value;
+  }
+  if (t === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (t === "bigint") {
+    return String(value);
+  }
+  if (t !== "object") {
+    return null;
+  }
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? value.toISOString() : null;
+  }
+  if (seen.has(value)) {
+    return "[Circular]";
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => item === void 0 ? null : canonicalize(item, seen));
+    }
+    const sorted = {};
+    for (const [key, prop] of Object.entries(value).sort(
+      ([a], [b]) => a < b ? -1 : a > b ? 1 : 0
+    )) {
+      if (prop === void 0 || typeof prop === "function" || typeof prop === "symbol") {
+        continue;
+      }
+      sorted[key] = canonicalize(prop, seen);
+    }
+    return sorted;
+  } finally {
+    seen.delete(value);
+  }
+}
+function computeDeterministicEtag(payload) {
+  const canonicalJson = JSON.stringify(canonicalize(payload));
+  return (0, import_node_crypto.createHash)("sha256").update(canonicalJson).digest("base64url").slice(0, 6);
+}
+function makeUnchangedResponse(etag) {
+  return { unchanged: true, etag };
+}
+function isEtagMatch(clientEtag, serverEtag) {
+  if (typeof clientEtag !== "string") {
+    return false;
+  }
+  const trimmed = clientEtag.trim();
+  return trimmed.length > 0 && trimmed === serverEtag;
+}
+function stripNodeVolatileFields(node) {
+  const { phaseElapsedMs: _ignored, ...rest } = node;
+  return rest;
+}
+function stripBucketVolatileFields(bucket) {
+  if (!bucket) {
+    return null;
+  }
+  const { resetInSeconds: _ignored, ...rest } = bucket;
+  return rest;
+}
+function stripQuotaVolatileFields(quota) {
+  const {
+    fetchedAt: _ignoredFetchedAt,
+    buckets,
+    gemini5h,
+    geminiWeekly,
+    thirdParty5h,
+    thirdPartyWeekly,
+    ...rest
+  } = quota;
+  return {
+    ...rest,
+    buckets: buckets.map((bucket) => stripBucketVolatileFields(bucket)),
+    gemini5h: stripBucketVolatileFields(gemini5h),
+    geminiWeekly: stripBucketVolatileFields(geminiWeekly),
+    thirdParty5h: stripBucketVolatileFields(thirdParty5h),
+    thirdPartyWeekly: stripBucketVolatileFields(thirdPartyWeekly)
+  };
+}
+function stripVolatileHudFields(snapshot) {
+  return {
+    hostConnected: snapshot.hostConnected,
+    activeConversationId: snapshot.activeConversationId,
+    rootCascadeId: snapshot.rootCascadeId,
+    breadcrumb: snapshot.breadcrumb,
+    activeNode: snapshot.activeNode ? stripNodeVolatileFields(snapshot.activeNode) : null,
+    treeNodes: snapshot.treeNodes.map(stripNodeVolatileFields),
+    smartGovernanceBanner: snapshot.smartGovernanceBanner,
+    quota: stripQuotaVolatileFields(snapshot.quota),
+    config: snapshot.config,
+    warnings: snapshot.warnings
+  };
+}
+function computeHudSemanticEtag(snapshot) {
+  return computeDeterministicEtag(stripVolatileHudFields(snapshot));
+}
+
 // src/core/formatters.ts
 var CANONICAL_HUD_URI = "sidecar://antigravity-pulse/pulse_cockpit/hud";
 function toIntToken(v) {
@@ -373,6 +479,326 @@ function formatDeltaQuotaPct(consumedPct) {
 function escapeHtml(raw) {
   const str = raw === null || raw === void 0 ? "" : String(raw);
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+// src/core/finops-calculator.ts
+var CACHE_POLICY_2027_EFFECTIVE_MS = Date.parse("2027-01-12T00:00:00Z");
+var MIN_CACHE_TTL_MS = 3e5;
+var CACHE_BUST_DROP_RATIO = 0.5;
+var CACHE_BUST_MIN_INPUT_TOKENS = 8e3;
+var STRICT_APEX_THINKING_RATIO_PCT = 80;
+var STRICT_APEX_MAX_RESPONSE_TOKENS = 500;
+var LEGACY_CACHE_WRITE_MULTIPLIER = 1;
+var POLICY_2027_CACHE_WRITE_MULTIPLIER = 1.25;
+var PROTO_POLLUTION_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+var BASELINE_MODEL_PRICING = {
+  "gemini-4-carbon": {
+    modelKey: "gemini-4-carbon",
+    inputUsdPer1M: 4,
+    outputUsdPer1M: 20,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: false
+  },
+  "gemini-4-neon": {
+    modelKey: "gemini-4-neon",
+    inputUsdPer1M: 3,
+    outputUsdPer1M: 15,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: false
+  },
+  "gemini-helium": {
+    modelKey: "gemini-helium",
+    inputUsdPer1M: 1.5,
+    outputUsdPer1M: 7.5,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: false
+  },
+  "gemini-4-hydrogen": {
+    modelKey: "gemini-4-hydrogen",
+    inputUsdPer1M: 1.5,
+    outputUsdPer1M: 7.5,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: false
+  },
+  "gemini-3.5-flash-lite": {
+    modelKey: "gemini-3.5-flash-lite",
+    inputUsdPer1M: 0.25,
+    outputUsdPer1M: 1.5,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: true
+  },
+  "gemini-3.1-flash-lite": {
+    modelKey: "gemini-3.1-flash-lite",
+    inputUsdPer1M: 0.25,
+    outputUsdPer1M: 1.5,
+    cacheReadMultiplier: 0.05,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: true
+  },
+  "claude-opus-5-5": {
+    modelKey: "claude-opus-5-5",
+    inputUsdPer1M: 15,
+    outputUsdPer1M: 75,
+    cacheReadMultiplier: 0.1,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: true
+  },
+  "claude-sonnet-5-5": {
+    modelKey: "claude-sonnet-5-5",
+    inputUsdPer1M: 3,
+    outputUsdPer1M: 15,
+    cacheReadMultiplier: 0.1,
+    cacheWriteMultiplier: 1,
+    minCacheTtlMs: MIN_CACHE_TTL_MS,
+    pricingEstimated: true
+  }
+};
+function roundUsd(value) {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  const rounded = Math.round(value * 1e8) / 1e8;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+function safeNonNegative(value) {
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+function isSafeOverrideKey(key) {
+  return Boolean(key) && !PROTO_POLLUTION_KEYS.has(key);
+}
+function canonicalizePricingKey(rawModel) {
+  const cleaned = rawModel.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  if (!cleaned) {
+    return { modelKey: "gemini-helium", unknownFallback: true };
+  }
+  if (/\bargon\b/.test(cleaned) || /argon/.test(cleaned)) {
+    return { modelKey: "gemini-4-carbon", unknownFallback: false };
+  }
+  if (/carbon/.test(cleaned)) {
+    return { modelKey: "gemini-4-carbon", unknownFallback: false };
+  }
+  if (/neon/.test(cleaned)) {
+    return { modelKey: "gemini-4-neon", unknownFallback: false };
+  }
+  if (/helium/.test(cleaned)) {
+    return { modelKey: "gemini-helium", unknownFallback: false };
+  }
+  if (/hydrogen/.test(cleaned)) {
+    return { modelKey: "gemini-4-hydrogen", unknownFallback: false };
+  }
+  if (/claude/.test(cleaned) || /opus/.test(cleaned) || /sonnet/.test(cleaned)) {
+    if (/opus/.test(cleaned)) {
+      return { modelKey: "claude-opus-5-5", unknownFallback: false };
+    }
+    if (/sonnet/.test(cleaned)) {
+      return { modelKey: "claude-sonnet-5-5", unknownFallback: false };
+    }
+  }
+  if (/3[.-]1/.test(cleaned) && /flash/.test(cleaned)) {
+    return { modelKey: "gemini-3.1-flash-lite", unknownFallback: false };
+  }
+  if (/3[.-]5/.test(cleaned) && /flash/.test(cleaned)) {
+    return { modelKey: "gemini-3.5-flash-lite", unknownFallback: false };
+  }
+  if (/flash/.test(cleaned)) {
+    return { modelKey: "gemini-3.5-flash-lite", unknownFallback: false };
+  }
+  return { modelKey: "gemini-helium", unknownFallback: true };
+}
+function getSafeOverride(overrides, key) {
+  if (!overrides || !isSafeOverrideKey(key) || !Object.hasOwn(overrides, key)) {
+    return void 0;
+  }
+  const entry = overrides[key];
+  return entry && typeof entry === "object" && !Array.isArray(entry) ? entry : void 0;
+}
+function applyPricingOverride(base, override) {
+  if (!override) {
+    return { ...base };
+  }
+  const out = { ...base };
+  if (typeof override.inputUsdPer1M === "number" && Number.isFinite(override.inputUsdPer1M) && override.inputUsdPer1M >= 0) {
+    out.inputUsdPer1M = override.inputUsdPer1M;
+  }
+  if (typeof override.outputUsdPer1M === "number" && Number.isFinite(override.outputUsdPer1M) && override.outputUsdPer1M >= 0) {
+    out.outputUsdPer1M = override.outputUsdPer1M;
+  }
+  if (typeof override.cacheReadMultiplier === "number" && Number.isFinite(override.cacheReadMultiplier) && override.cacheReadMultiplier >= 0 && override.cacheReadMultiplier <= 10) {
+    out.cacheReadMultiplier = override.cacheReadMultiplier;
+  }
+  if (typeof override.cacheWriteMultiplier === "number" && Number.isFinite(override.cacheWriteMultiplier) && override.cacheWriteMultiplier >= 0 && override.cacheWriteMultiplier <= 10) {
+    out.cacheWriteMultiplier = override.cacheWriteMultiplier;
+  }
+  if (typeof override.minCacheTtlMs === "number" && Number.isFinite(override.minCacheTtlMs) && override.minCacheTtlMs >= 0 && override.minCacheTtlMs <= 864e5) {
+    out.minCacheTtlMs = override.minCacheTtlMs;
+  }
+  if (typeof override.pricingEstimated === "boolean") {
+    out.pricingEstimated = override.pricingEstimated;
+  }
+  return out;
+}
+function hasExplicitWriteMultiplierOverride(rawModel, canonicalKey, overrides) {
+  const candidates = [rawModel.trim(), rawModel.trim().toLowerCase(), canonicalKey];
+  for (const key of candidates) {
+    const ov = getSafeOverride(overrides, key);
+    if (ov && typeof ov.cacheWriteMultiplier === "number" && Number.isFinite(ov.cacheWriteMultiplier) && ov.cacheWriteMultiplier >= 0 && ov.cacheWriteMultiplier <= 10) {
+      return true;
+    }
+  }
+  return false;
+}
+function resolveEffectiveCachePolicy(tsMs, policyMode, preview2027CachePricing) {
+  if (policyMode === "legacy") {
+    return "legacy";
+  }
+  if (policyMode === "2027-01-12") {
+    return "2027-01-12";
+  }
+  if (preview2027CachePricing === true) {
+    return "2027-01-12";
+  }
+  return Number.isFinite(tsMs) && tsMs >= CACHE_POLICY_2027_EFFECTIVE_MS ? "2027-01-12" : "legacy";
+}
+function resolveModelPricing(rawModel, overrides) {
+  const trimmed = rawModel.trim();
+  const lower = trimmed.toLowerCase();
+  const { modelKey, unknownFallback } = canonicalizePricingKey(trimmed);
+  const baseTemplate = BASELINE_MODEL_PRICING[modelKey] ?? BASELINE_MODEL_PRICING["gemini-helium"];
+  const base = {
+    ...baseTemplate,
+    pricingEstimated: unknownFallback ? true : baseTemplate.pricingEstimated
+  };
+  const canonicalOverride = getSafeOverride(overrides, modelKey);
+  const lowerOverride = lower !== modelKey ? getSafeOverride(overrides, lower) : void 0;
+  const exactOverride = trimmed !== modelKey && trimmed !== lower ? getSafeOverride(overrides, trimmed) : void 0;
+  let resolved = applyPricingOverride(base, canonicalOverride);
+  resolved = applyPricingOverride(resolved, lowerOverride);
+  resolved = applyPricingOverride(resolved, exactOverride);
+  return resolved;
+}
+function computeTurnFinOpsMetrics(input) {
+  const lookupName = input.responseModel?.trim() || input.modelDisplayName?.trim() || "";
+  const pricing = resolveModelPricing(lookupName, input.pricingOverrides);
+  const policyMode = input.policyMode ?? "auto";
+  const effectiveTsMs = input.tsMs !== null && Number.isFinite(input.tsMs) ? input.tsMs : Number.NaN;
+  const cachePolicyApplied = resolveEffectiveCachePolicy(
+    effectiveTsMs,
+    policyMode,
+    input.preview2027CachePricing
+  );
+  const inputTokens = safeNonNegative(input.inputTokens);
+  const cacheReadTokens = safeNonNegative(input.cacheReadTokens);
+  const outputTokens = safeNonNegative(input.outputTokens);
+  const responseOutputTokens = safeNonNegative(input.responseOutputTokens);
+  const explicitWriteMult = hasExplicitWriteMultiplierOverride(
+    lookupName,
+    pricing.modelKey,
+    input.pricingOverrides
+  );
+  const effectiveWriteMult = explicitWriteMult ? pricing.cacheWriteMultiplier : cachePolicyApplied === "2027-01-12" ? POLICY_2027_CACHE_WRITE_MULTIPLIER : LEGACY_CACHE_WRITE_MULTIPLIER;
+  const writeCostUsd = inputTokens / 1e6 * pricing.inputUsdPer1M * effectiveWriteMult;
+  const readCostUsd = cacheReadTokens / 1e6 * pricing.inputUsdPer1M * pricing.cacheReadMultiplier;
+  const outputCostUsd = outputTokens / 1e6 * pricing.outputUsdPer1M;
+  const shadowCostUsd = writeCostUsd + readCostUsd + outputCostUsd;
+  const noCacheBaselineUsd = (inputTokens + cacheReadTokens) / 1e6 * pricing.inputUsdPer1M;
+  const cacheSavedUsd = noCacheBaselineUsd - (writeCostUsd + readCostUsd);
+  const interTurnGapMs = input.tsMs !== null && input.prevTurnTsMs !== null && Number.isFinite(input.tsMs) && Number.isFinite(input.prevTurnTsMs) && input.tsMs >= input.prevTurnTsMs ? input.tsMs - input.prevTurnTsMs : null;
+  let cacheBustKind = "none";
+  if (input.prevTurnCacheReadTokens !== null && Number.isFinite(input.prevTurnCacheReadTokens) && input.prevTurnCacheReadTokens > 0 && cacheReadTokens < input.prevTurnCacheReadTokens * CACHE_BUST_DROP_RATIO && inputTokens > CACHE_BUST_MIN_INPUT_TOKENS) {
+    const ttlMs = pricing.minCacheTtlMs || MIN_CACHE_TTL_MS;
+    cacheBustKind = interTurnGapMs !== null && interTurnGapMs > ttlMs ? "ttl_cold_rewrite" : "prefix_mutation_bust";
+  }
+  const isStrictApexOverthinking = input.tier === "apex" && Number.isFinite(input.thinkingRatioPct) && input.thinkingRatioPct >= STRICT_APEX_THINKING_RATIO_PCT && responseOutputTokens <= STRICT_APEX_MAX_RESPONSE_TOKENS && outputTokens > 0;
+  let estimatedHeliumSavingsUsd = 0;
+  if (isStrictApexOverthinking) {
+    const heliumPricing = resolveModelPricing("gemini-helium", input.pricingOverrides);
+    const heliumExplicitWrite = hasExplicitWriteMultiplierOverride(
+      "gemini-helium",
+      heliumPricing.modelKey,
+      input.pricingOverrides
+    );
+    const heliumWriteMult = heliumExplicitWrite ? heliumPricing.cacheWriteMultiplier : cachePolicyApplied === "2027-01-12" ? POLICY_2027_CACHE_WRITE_MULTIPLIER : LEGACY_CACHE_WRITE_MULTIPLIER;
+    const heliumCostUsd = inputTokens / 1e6 * heliumPricing.inputUsdPer1M * heliumWriteMult + cacheReadTokens / 1e6 * heliumPricing.inputUsdPer1M * heliumPricing.cacheReadMultiplier + outputTokens / 1e6 * heliumPricing.outputUsdPer1M;
+    estimatedHeliumSavingsUsd = Math.max(0, shadowCostUsd - heliumCostUsd);
+  }
+  return {
+    modelKey: pricing.modelKey,
+    cachePolicyApplied,
+    writeCostUsd: roundUsd(writeCostUsd),
+    readCostUsd: roundUsd(readCostUsd),
+    outputCostUsd: roundUsd(outputCostUsd),
+    shadowCostUsd: roundUsd(shadowCostUsd),
+    cacheSavedUsd: roundUsd(cacheSavedUsd),
+    interTurnGapMs,
+    cacheBustKind,
+    isStrictApexOverthinking,
+    estimatedHeliumSavingsUsd: roundUsd(estimatedHeliumSavingsUsd),
+    pricingEstimated: Boolean(pricing.pricingEstimated)
+  };
+}
+function aggregateFinOpsSummary(entries, windowLabel, cachePolicy) {
+  let totalInputTokens = 0;
+  let totalCacheReadTokens = 0;
+  let totalShadowCostUsd = 0;
+  let totalCacheSavedUsd = 0;
+  let ttlColdRewriteCount = 0;
+  let prefixMutationBustCount = 0;
+  let overthinkingTurnCount = 0;
+  let estimatedHeliumSavingsUsd = 0;
+  let plannerShadowCostUsd = 0;
+  let executorShadowCostUsd = 0;
+  let hasEstimatedPricing = false;
+  for (const entry of entries) {
+    totalInputTokens += safeNonNegative(entry.inputTokens);
+    totalCacheReadTokens += safeNonNegative(entry.cacheReadTokens);
+    const shadow = Number.isFinite(entry.shadowCostUsd) ? entry.shadowCostUsd : 0;
+    const saved = Number.isFinite(entry.cacheSavedUsd) ? entry.cacheSavedUsd : 0;
+    totalShadowCostUsd += shadow;
+    totalCacheSavedUsd += saved;
+    if (entry.cacheBustKind === "ttl_cold_rewrite") {
+      ttlColdRewriteCount += 1;
+    } else if (entry.cacheBustKind === "prefix_mutation_bust") {
+      prefixMutationBustCount += 1;
+    }
+    if (entry.isStrictApexOverthinking) {
+      overthinkingTurnCount += 1;
+      estimatedHeliumSavingsUsd += safeNonNegative(entry.estimatedHeliumSavingsUsd);
+    }
+    if (entry.orchestratorRole === "planner") {
+      plannerShadowCostUsd += shadow;
+    } else if (entry.orchestratorRole === "executor") {
+      executorShadowCostUsd += shadow;
+    }
+    if (entry.pricingEstimated) {
+      hasEstimatedPricing = true;
+    }
+  }
+  return {
+    windowLabel,
+    cachePolicy,
+    totalShadowCostUsd: roundUsd(totalShadowCostUsd),
+    totalCacheSavedUsd: roundUsd(totalCacheSavedUsd),
+    avgCacheHitPct: computeCacheHitPct(totalInputTokens, totalCacheReadTokens),
+    ttlColdRewriteCount,
+    prefixMutationBustCount,
+    overthinkingTurnCount,
+    estimatedHeliumSavingsUsd: roundUsd(estimatedHeliumSavingsUsd),
+    plannerShadowCostUsd: roundUsd(plannerShadowCostUsd),
+    executorShadowCostUsd: roundUsd(executorShadowCostUsd),
+    hasEstimatedPricing
+  };
 }
 
 // src/core/orchestrator-detector.ts
@@ -515,7 +941,7 @@ function compareRankDesc(a, b) {
   }
   return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
 }
-function safeNonNegative(value) {
+function safeNonNegative2(value) {
   return Number.isFinite(value) && value > 0 ? value : 0;
 }
 function makeEmptySplitSummary() {
@@ -723,12 +1149,12 @@ function detectOrchestratorSessionTurns(chronologicalTurns) {
     }
     if (attr.meta.orchestratorRole === "planner") {
       plannerTurns += 1;
-      plannerMs += safeNonNegative(turn.totalMs);
-      plannerTokens += safeNonNegative(turn.totalTokens);
+      plannerMs += safeNonNegative2(turn.totalMs);
+      plannerTokens += safeNonNegative2(turn.totalTokens);
     } else if (attr.meta.orchestratorRole === "executor") {
       executorTurns += 1;
-      executorMs += safeNonNegative(turn.totalMs);
-      executorTokens += safeNonNegative(turn.totalTokens);
+      executorMs += safeNonNegative2(turn.totalMs);
+      executorTokens += safeNonNegative2(turn.totalTokens);
     }
     if (attr.meta.transitionKind === "orchestrator_handoff") {
       handoffCount += 1;
@@ -1372,257 +1798,6 @@ function reconcileRequestedVsServed(params) {
   };
 }
 
-// src/core/quota-calculator.ts
-var FIVE_MIN_MS = 5 * 60 * 1e3;
-var RESET_HYSTERESIS = 5e-3;
-function round8(value) {
-  if (!Number.isFinite(value)) {
-    return 0;
-  }
-  return Math.round(value * 1e8) / 1e8;
-}
-function formatResetCountdown(resetTime, nowMs = Date.now()) {
-  if (!resetTime || typeof resetTime !== "string") {
-    return { resetInSeconds: null, resetInLabel: "\u2014" };
-  }
-  const targetMs = Date.parse(resetTime);
-  if (!Number.isFinite(targetMs)) {
-    return { resetInSeconds: null, resetInLabel: "\u2014" };
-  }
-  const diffSec = Math.max(0, Math.floor((targetMs - nowMs) / 1e3));
-  if (diffSec <= 0) {
-    return { resetInSeconds: 0, resetInLabel: "0m" };
-  }
-  if (diffSec < 3600) {
-    return { resetInSeconds: diffSec, resetInLabel: `${Math.ceil(diffSec / 60)}m` };
-  }
-  if (diffSec < 86400) {
-    const hours2 = Math.floor(diffSec / 3600);
-    const mins = Math.floor(diffSec % 3600 / 60);
-    return { resetInSeconds: diffSec, resetInLabel: `${hours2}h ${mins}m` };
-  }
-  const days = Math.floor(diffSec / 86400);
-  const hours = Math.floor(diffSec % 86400 / 3600);
-  return { resetInSeconds: diffSec, resetInLabel: `${days}d ${hours}h` };
-}
-function computeBurnRate5hPctPerMin(samples, nowMs) {
-  if (!Array.isArray(samples) || samples.length < 2) {
-    return null;
-  }
-  const valid = samples.filter(
-    (s) => Number.isFinite(s.tsMs) && Number.isFinite(s.remainingFraction) && s.remainingFraction >= 0 && s.remainingFraction <= 1
-  ).sort((a, b) => a.tsMs - b.tsMs);
-  if (valid.length < 2) {
-    return null;
-  }
-  const refMs = nowMs !== void 0 && Number.isFinite(nowMs) ? nowMs : valid[valid.length - 1].tsMs;
-  const windowSamples = valid.filter((s) => s.tsMs >= refMs - FIVE_MIN_MS && s.tsMs <= refMs);
-  if (windowSamples.length < 2) {
-    return null;
-  }
-  const elapsedMs = windowSamples[windowSamples.length - 1].tsMs - windowSamples[0].tsMs;
-  if (elapsedMs < 1e4) {
-    return null;
-  }
-  let positiveDropsPct = 0;
-  for (let i = 1; i < windowSamples.length; i += 1) {
-    const drop = windowSamples[i - 1].remainingFraction - windowSamples[i].remainingFraction;
-    if (drop > 0) {
-      positiveDropsPct += drop * 100;
-    }
-  }
-  if (positiveDropsPct <= 0) {
-    return null;
-  }
-  const elapsedMinutes = elapsedMs / 6e4;
-  return elapsedMinutes > 0 ? round8(positiveDropsPct / elapsedMinutes) : null;
-}
-function updateCascadeQuotaBaselines(input) {
-  const nextBaselines = {};
-  for (const [cid, entry] of Object.entries(input.prevBaselines)) {
-    nextBaselines[cid] = { ...entry };
-  }
-  const dedupedSignals = /* @__PURE__ */ new Map();
-  for (const signal of input.activeCascades) {
-    if (!signal.cascadeId) continue;
-    const prev = dedupedSignals.get(signal.cascadeId);
-    if (!prev) {
-      dedupedSignals.set(signal.cascadeId, { ...signal });
-    } else {
-      dedupedSignals.set(signal.cascadeId, {
-        cascadeId: signal.cascadeId,
-        isRunning: prev.isRunning || signal.isRunning,
-        stepCountIncremented: Boolean(prev.stepCountIncremented || signal.stepCountIncremented),
-        tokenDelta: Math.max(0, prev.tokenDelta ?? 0) + Math.max(0, signal.tokenDelta ?? 0)
-      });
-    }
-  }
-  const ensureBaseline = (cid) => {
-    const existing = nextBaselines[cid];
-    if (existing) {
-      return existing;
-    }
-    const created = {
-      firstSeenAt: input.nowIso,
-      baseline5hFraction: input.currGlobal5hFraction,
-      last5hFraction: input.currGlobal5hFraction,
-      delta5hPct: 0
-    };
-    nextBaselines[cid] = created;
-    return created;
-  };
-  for (const cid of dedupedSignals.keys()) {
-    ensureBaseline(cid);
-  }
-  for (const cid of input.allKnownCascadeIds ?? []) {
-    if (cid) ensureBaseline(cid);
-  }
-  const prevGlobal = input.prevGlobal5hFraction;
-  const currGlobal = input.currGlobal5hFraction;
-  if (currGlobal === null || !Number.isFinite(currGlobal)) {
-    return nextBaselines;
-  }
-  if (prevGlobal === null || !Number.isFinite(prevGlobal)) {
-    for (const entry of Object.values(nextBaselines)) {
-      if (entry.baseline5hFraction === null) {
-        entry.baseline5hFraction = currGlobal;
-      }
-      entry.last5hFraction = currGlobal;
-    }
-    return nextBaselines;
-  }
-  if (currGlobal > prevGlobal + RESET_HYSTERESIS) {
-    for (const entry of Object.values(nextBaselines)) {
-      entry.baseline5hFraction = currGlobal;
-      entry.last5hFraction = currGlobal;
-      entry.delta5hPct = Math.max(0, entry.delta5hPct);
-    }
-    return nextBaselines;
-  }
-  if (currGlobal <= prevGlobal) {
-    const tickDropPct = round8(Math.max(0, (prevGlobal - currGlobal) * 100));
-    if (tickDropPct > 0) {
-      const attributed = Array.from(dedupedSignals.values()).filter(
-        (c) => c.isRunning || c.stepCountIncremented || (c.tokenDelta ?? 0) > 0
-      );
-      if (attributed.length > 0) {
-        const totalTokenDelta = attributed.reduce(
-          (sum, c) => sum + Math.max(0, c.tokenDelta ?? 0),
-          0
-        );
-        for (const sig of attributed) {
-          const entry = ensureBaseline(sig.cascadeId);
-          const share = totalTokenDelta > 0 ? tickDropPct * (Math.max(0, sig.tokenDelta ?? 0) / totalTokenDelta) : tickDropPct / attributed.length;
-          entry.delta5hPct = round8(Math.max(0, entry.delta5hPct + share));
-        }
-      }
-    }
-  }
-  for (const entry of Object.values(nextBaselines)) {
-    entry.last5hFraction = currGlobal;
-  }
-  return nextBaselines;
-}
-function toBucketView(rawBucket, groupId, nowMs) {
-  const bucketId = (rawBucket.bucketId ?? "").trim();
-  const displayName = (rawBucket.displayName ?? bucketId) || "Quota";
-  const hasNumericFraction = typeof rawBucket.remainingFraction === "number" && Number.isFinite(rawBucket.remainingFraction);
-  const rawFraction = hasNumericFraction ? rawBucket.remainingFraction : 0;
-  const remainingFraction = Math.min(1, Math.max(0, rawFraction));
-  const remainingPct = remainingFraction * 100;
-  let remainingAmount;
-  let hasAmountWithoutFraction = false;
-  if (rawBucket.remainingAmount !== void 0) {
-    const parsedAmount = typeof rawBucket.remainingAmount === "number" ? rawBucket.remainingAmount : typeof rawBucket.remainingAmount === "string" && rawBucket.remainingAmount.trim() !== "" ? Number(rawBucket.remainingAmount.trim()) : Number.NaN;
-    remainingAmount = Number.isFinite(parsedAmount) && parsedAmount >= 0 ? parsedAmount : null;
-    if (!hasNumericFraction) {
-      hasAmountWithoutFraction = true;
-    }
-  }
-  const resetTime = rawBucket.resetTime ?? null;
-  const { resetInSeconds, resetInLabel } = formatResetCountdown(resetTime, nowMs);
-  const inferredWindow = rawBucket.window?.trim() || (/week/i.test(`${bucketId} ${displayName}`) ? "weekly" : "5h");
-  return {
-    bucketId,
-    ...groupId ? { groupId } : {},
-    displayName,
-    window: inferredWindow,
-    remainingFraction,
-    ...remainingAmount !== void 0 ? { remainingAmount } : {},
-    remainingPct,
-    resetTime,
-    resetInSeconds,
-    resetInLabel,
-    isLowAlert: hasAmountWithoutFraction ? false : remainingPct < 15
-  };
-}
-function normalizeQuotaSummary(raw, prevCache, activeTreeNodeIds = [], fetchedAt = (/* @__PURE__ */ new Date()).toISOString(), burnSamples = [], activeCascades, billingInput) {
-  const parsedMs = Date.parse(fetchedAt);
-  const nowMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
-  const groups = raw?.response?.groups ?? raw?.groups ?? [];
-  const buckets = [];
-  for (const group of groups) {
-    for (const rawBucket of group.buckets ?? []) {
-      buckets.push(toBucketView(rawBucket, group.groupId, nowMs));
-    }
-  }
-  const findSlot = (exactId, fallbackRe) => buckets.find((b) => b.bucketId === exactId) ?? buckets.find((b) => fallbackRe.test(`${b.bucketId} ${b.displayName}`)) ?? null;
-  const gemini5h = findSlot("gemini-5h", /gemini.*5h/i);
-  const geminiWeekly = findSlot("gemini-weekly", /gemini.*week/i);
-  const thirdParty5h = findSlot("3p-5h", /(?:3p|third[-_ ]?party|claude).*5h/i);
-  const thirdPartyWeekly = findSlot("3p-weekly", /(?:3p|third[-_ ]?party|claude).*week/i);
-  const uniqueTreeIds = Array.from(new Set(activeTreeNodeIds.filter(Boolean)));
-  const effectiveSignals = activeCascades !== void 0 ? activeCascades : uniqueTreeIds.map((cascadeId) => ({
-    cascadeId,
-    isRunning: true
-  }));
-  const prevGlobal5hFraction = prevCache?.quota?.gemini5h?.remainingFraction ?? null;
-  const currGlobal5hFraction = gemini5h?.remainingFraction ?? null;
-  const cascadeBaselines = updateCascadeQuotaBaselines({
-    prevBaselines: prevCache?.cascadeBaselines ?? {},
-    prevGlobal5hFraction,
-    currGlobal5hFraction,
-    activeCascades: effectiveSignals,
-    allKnownCascadeIds: uniqueTreeIds,
-    nowIso: fetchedAt
-  });
-  let treeNetDelta5hPct = null;
-  if (uniqueTreeIds.length > 0) {
-    let hasAnyBaseline = false;
-    let totalDelta = 0;
-    for (const cid of uniqueTreeIds) {
-      const entry = cascadeBaselines[cid];
-      if (entry) {
-        hasAnyBaseline = true;
-        totalDelta += Math.max(0, entry.delta5hPct);
-      }
-    }
-    if (hasAnyBaseline) {
-      treeNetDelta5hPct = round8(totalDelta);
-    }
-  }
-  const burnRate5hPctPerMin = computeBurnRate5hPctPerMin(burnSamples, nowMs);
-  const billingRegime = detectBillingRegime({
-    quotaRaw: raw,
-    quotaBuckets: buckets,
-    ...billingInput ?? {}
-  });
-  return {
-    quota: {
-      fetchedAt,
-      buckets,
-      gemini5h,
-      geminiWeekly,
-      thirdParty5h,
-      thirdPartyWeekly,
-      treeNetDelta5hPct,
-      burnRate5hPctPerMin,
-      billingRegime
-    },
-    cascadeBaselines
-  };
-}
-
 // src/core/topology-builder.ts
 var import_node_fs2 = require("node:fs");
 var import_node_path2 = __toESM(require("node:path"), 1);
@@ -2067,6 +2242,31 @@ function readParentRefsFromSqliteReadOnly(dbPath) {
     }
   }
   return null;
+}
+function buildBreadcrumb(rootCascadeId, activeConversationId, nodesByCascadeId) {
+  if (!activeConversationId) {
+    return [];
+  }
+  const active = nodesByCascadeId[activeConversationId];
+  if (!active) {
+    return [];
+  }
+  const trail = [];
+  const visited = /* @__PURE__ */ new Set();
+  let curr = active;
+  while (curr && !visited.has(curr.cascadeId)) {
+    visited.add(curr.cascadeId);
+    trail.push({
+      cascadeId: curr.cascadeId,
+      title: curr.title,
+      role: curr.role
+    });
+    if (!curr.parentCascadeId || curr.cascadeId === rootCascadeId) {
+      break;
+    }
+    curr = nodesByCascadeId[curr.parentCascadeId];
+  }
+  return trail.reverse();
 }
 function buildTopologyGraph(input) {
   const nowMs = input.nowMs ?? Date.now();
@@ -2550,6 +2750,1257 @@ function buildTopologyGraph(input) {
   };
 }
 
+// src/core/fleet-builder.ts
+var ROLLING_5H_WINDOW_MS = 5 * 60 * 60 * 1e3;
+var TIER_WEIGHT2 = {
+  alert: 0,
+  fast: 1,
+  orchestrator: 2,
+  workhorse: 3,
+  apex: 4
+};
+var EFFORT_SHORT_MAP = {
+  xhigh: "(XH)",
+  high: "(H)",
+  medium: "(M)",
+  med: "(M)",
+  low: "(L)",
+  minimal: "(Min)"
+};
+function compareStringAsc(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+function round8(value) {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  return Math.round(value * 1e8) / 1e8;
+}
+function parseValidMs2(iso) {
+  if (!iso || typeof iso !== "string") {
+    return null;
+  }
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+function isNodeRunning(node) {
+  return node.status === "CASCADE_RUN_STATUS_RUNNING" || node.phase !== "IDLE" && node.phase !== "ERROR_OR_QUOTA";
+}
+function isRootNode(node) {
+  return node.kind === "root" || node.parentCascadeId === null;
+}
+function compactModelLabel(servedModel) {
+  let label = (servedModel.displayName || servedModel.responseModel || servedModel.modelEnum || "Unknown").trim();
+  if (!label) {
+    return "Unknown";
+  }
+  const pendingStripped = label.replace(/\s*\(pending\)\s*$/i, "").trim();
+  if (pendingStripped) {
+    label = pendingStripped;
+  }
+  let effortSuffix = "";
+  const effortMatch = /\s*\((xhigh|high|medium|med|low|minimal)\)\s*$/i.exec(label);
+  if (effortMatch?.[1]) {
+    effortSuffix = EFFORT_SHORT_MAP[effortMatch[1].toLowerCase()] ?? "";
+    label = label.slice(0, effortMatch.index).trim();
+  }
+  label = label.replace(/^(?:Gemini|Claude)\s+(?:\d+(?:\.\d+)*\s+)?/i, "").replace(/^OpenAI\s+/i, "").replace(
+    /^(Opus|Sonnet|Haiku|Carbon|Neon|Helium|Argon|Hydrogen|Flash(?:\s+Lite)?)\s+\d+(?:\.\d+)*$/i,
+    "$1"
+  ).trim();
+  if (!label) {
+    label = "Unknown";
+  }
+  return `${label}${effortSuffix}`;
+}
+function normalizeUriKey(uri) {
+  return uri.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+function collectWorkspacesFromNodes(rootCascadeId, treeNodes, trajectories) {
+  const rootWorkspaces = trajectories[rootCascadeId]?.workspaces;
+  if (Array.isArray(rootWorkspaces) && rootWorkspaces.length > 0) {
+    return rootWorkspaces;
+  }
+  for (const node of treeNodes) {
+    const childWorkspaces = trajectories[node.cascadeId]?.workspaces;
+    if (Array.isArray(childWorkspaces) && childWorkspaces.length > 0) {
+      return childWorkspaces;
+    }
+  }
+  return [];
+}
+function resolveProjectIdentity(rootCascadeId, treeNodes, trajectories) {
+  const workspaces = collectWorkspacesFromNodes(rootCascadeId, treeNodes, trajectories);
+  const rawUris = [];
+  const repoNames = [];
+  for (const ws of workspaces) {
+    const uri = ws.workspaceFolderAbsoluteUri?.trim() || ws.gitRootAbsoluteUri?.trim() || "";
+    if (uri && !rawUris.includes(uri)) {
+      rawUris.push(uri);
+    }
+    const repoName = ws.repository?.computedName?.trim() || "";
+    if (repoName && !repoNames.includes(repoName)) {
+      repoNames.push(repoName);
+    }
+  }
+  if (rawUris.length > 0) {
+    const normalizedKeys = Array.from(new Set(rawUris.map(normalizeUriKey))).sort(compareStringAsc);
+    const projectKey = normalizedKeys.join("|");
+    const firstBase = extractWorkspaceBasename(rawUris[0]);
+    const projectName = firstBase || repoNames[0] || "Workspace Unavailable";
+    return {
+      projectKey,
+      projectName,
+      workspaceUris: rawUris
+    };
+  }
+  if (repoNames.length > 0) {
+    return {
+      projectKey: `repo:${repoNames[0].toLowerCase()}`,
+      projectName: repoNames[0],
+      workspaceUris: []
+    };
+  }
+  return {
+    projectKey: "__global__",
+    projectName: "Workspace Unavailable",
+    workspaceUris: []
+  };
+}
+function computeTreeDelta5hPct(treeNodes, cascadeBaselines) {
+  let hasBaseline = false;
+  let total = 0;
+  for (const node of treeNodes) {
+    const baseline = cascadeBaselines[node.cascadeId];
+    if (baseline) {
+      hasBaseline = true;
+      total += Math.max(0, baseline.delta5hPct);
+    } else if (node.deltaQuota5hPct !== null && node.deltaQuota5hPct !== void 0 && Number.isFinite(node.deltaQuota5hPct)) {
+      hasBaseline = true;
+      total += Math.max(0, node.deltaQuota5hPct);
+    }
+  }
+  const rounded = round8(Math.max(0, total));
+  return {
+    treeDeltaQuota5hPct: hasBaseline ? rounded : null,
+    positiveConsumedPct: rounded
+  };
+}
+function nodeTotalTokens(node) {
+  return Math.max(0, node.tokens.inputTokens) + Math.max(0, node.tokens.cacheReadTokens) + Math.max(0, node.tokens.outputTokens);
+}
+function selectDominantNode(treeNodes, rootCascadeId) {
+  let best = treeNodes[0];
+  for (let i = 1; i < treeNodes.length; i += 1) {
+    const candidate = treeNodes[i];
+    const bestTok = nodeTotalTokens(best);
+    const candTok = nodeTotalTokens(candidate);
+    if (candTok !== bestTok) {
+      if (candTok > bestTok) {
+        best = candidate;
+      }
+      continue;
+    }
+    const bestTierWeight = TIER_WEIGHT2[best.servedModel.tier] ?? 0;
+    const candTierWeight = TIER_WEIGHT2[candidate.servedModel.tier] ?? 0;
+    if (candTierWeight !== bestTierWeight) {
+      if (candTierWeight > bestTierWeight) {
+        best = candidate;
+      }
+      continue;
+    }
+    const bestIsRoot = best.cascadeId === rootCascadeId ? 1 : 0;
+    const candIsRoot = candidate.cascadeId === rootCascadeId ? 1 : 0;
+    if (candIsRoot !== bestIsRoot) {
+      if (candIsRoot > bestIsRoot) {
+        best = candidate;
+      }
+      continue;
+    }
+    if (compareStringAsc(candidate.cascadeId, best.cascadeId) < 0) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+function computeCascadeFinOpsEntries(cascadeId, node, entries, modelCatalog, policyMode, preview2027CachePricing, pricingOverrides) {
+  const ordered = entries.map((entry, entryIndex) => ({ entry, entryIndex })).filter((x) => Boolean(x.entry?.chatModel)).sort((a, b) => {
+    const ac = a.entry.chatModel;
+    const bc = b.entry.chatModel;
+    const am = Date.parse(ac.chatStartMetadata?.createdAt ?? ac.createdAt ?? ac.timestamp ?? "") || 0;
+    const bm = Date.parse(bc.chatStartMetadata?.createdAt ?? bc.createdAt ?? bc.timestamp ?? "") || 0;
+    if (am !== bm) return am - bm;
+    const af = Array.isArray(a.entry.stepIndices) && typeof a.entry.stepIndices[0] === "number" ? Math.trunc(a.entry.stepIndices[0]) : Number.MAX_SAFE_INTEGER;
+    const bf = Array.isArray(b.entry.stepIndices) && typeof b.entry.stepIndices[0] === "number" ? Math.trunc(b.entry.stepIndices[0]) : Number.MAX_SAFE_INTEGER;
+    if (af !== bf) return af - bf;
+    return a.entryIndex - b.entryIndex;
+  });
+  if (ordered.length === 0) {
+    return { items: [], shadowCostUsd: 0, cacheSavedUsd: 0 };
+  }
+  const parsedRecords = ordered.map(({ entry }) => {
+    const cm = entry.chatModel;
+    const reqRaw = cm.customMetadata?.model_enum?.trim() || (node?.requestedModel?.raw && node.requestedModel.raw !== "unknown" ? node.requestedModel.raw : null);
+    const routing = reconcileRequestedVsServed({
+      catalog: modelCatalog,
+      requestedModelRaw: reqRaw,
+      requestedSource: node?.requestedModel?.source,
+      latestGenMeta: entry
+    });
+    const usage = cm.usage;
+    const inputTokens = toIntToken(usage?.inputTokens);
+    const cacheReadTokens = toIntToken(usage?.cacheReadTokens);
+    const outputTokens = toIntToken(usage?.outputTokens);
+    const thinkingOutputTokens = toIntToken(usage?.thinkingOutputTokens);
+    const responseOutputTokens = toIntToken(usage?.responseOutputTokens) || Math.max(0, outputTokens - thinkingOutputTokens);
+    const thinkingRatioPct = outputTokens > 0 ? Math.min(100, thinkingOutputTokens / outputTokens * 100) : 0;
+    const rawTs = cm.chatStartMetadata?.createdAt ?? cm.createdAt ?? cm.timestamp ?? null;
+    const parsedMs = rawTs ? Date.parse(rawTs) : Number.NaN;
+    const tsMs = Number.isFinite(parsedMs) ? parsedMs : null;
+    const stepIndices = Array.isArray(entry.stepIndices) ? entry.stepIndices.filter((idx) => typeof idx === "number" && Number.isFinite(idx)).map((idx) => Math.trunc(idx)) : [];
+    const totalMs = parseDurationMs(cm.timeToFirstToken) + parseDurationMs(cm.streamingDuration);
+    return {
+      reqRaw,
+      routing,
+      inputTokens,
+      cacheReadTokens,
+      outputTokens,
+      thinkingOutputTokens,
+      responseOutputTokens,
+      thinkingRatioPct,
+      tsMs,
+      stepIndices,
+      totalMs
+    };
+  });
+  const signals = parsedRecords.map((rec) => ({
+    cascadeId,
+    requestedRaw: rec.reqRaw,
+    requestedDisplayName: rec.routing.requestedModel.displayName,
+    servedDisplayName: rec.routing.servedModel.displayName,
+    responseModel: rec.routing.servedModel.responseModel,
+    tier: rec.routing.servedModel.tier,
+    effortTier: rec.routing.servedModel.effortTier,
+    retryCount: rec.routing.retryCount,
+    routingStatus: rec.routing.routingStatus,
+    stepIndices: rec.stepIndices,
+    totalMs: rec.totalMs,
+    totalTokens: rec.inputTokens + rec.cacheReadTokens + rec.outputTokens
+  }));
+  const detected = detectOrchestratorSessionTurns(signals);
+  const items = [];
+  let prevTsMs = null;
+  let prevCacheRead = null;
+  let shadowCostUsd = 0;
+  let cacheSavedUsd = 0;
+  for (let i = 0; i < parsedRecords.length; i += 1) {
+    const rec = parsedRecords[i];
+    const metrics = computeTurnFinOpsMetrics({
+      responseModel: rec.routing.servedModel.responseModel,
+      modelDisplayName: rec.routing.servedModel.displayName,
+      tier: rec.routing.servedModel.tier,
+      inputTokens: rec.inputTokens,
+      cacheReadTokens: rec.cacheReadTokens,
+      outputTokens: rec.outputTokens,
+      thinkingOutputTokens: rec.thinkingOutputTokens,
+      responseOutputTokens: rec.responseOutputTokens,
+      thinkingRatioPct: rec.thinkingRatioPct,
+      tsMs: rec.tsMs,
+      prevTurnTsMs: prevTsMs,
+      prevTurnCacheReadTokens: prevCacheRead,
+      policyMode,
+      preview2027CachePricing,
+      pricingOverrides
+    });
+    prevTsMs = rec.tsMs;
+    prevCacheRead = rec.cacheReadTokens;
+    shadowCostUsd += metrics.shadowCostUsd;
+    cacheSavedUsd += metrics.cacheSavedUsd;
+    items.push({
+      inputTokens: rec.inputTokens,
+      cacheReadTokens: rec.cacheReadTokens,
+      cacheBustKind: metrics.cacheBustKind,
+      shadowCostUsd: metrics.shadowCostUsd,
+      cacheSavedUsd: metrics.cacheSavedUsd,
+      isStrictApexOverthinking: metrics.isStrictApexOverthinking,
+      estimatedHeliumSavingsUsd: metrics.estimatedHeliumSavingsUsd,
+      orchestratorRole: detected.perTurn[i]?.meta.orchestratorRole ?? "standalone",
+      pricingEstimated: metrics.pricingEstimated
+    });
+  }
+  return {
+    items,
+    shadowCostUsd: round8(shadowCostUsd),
+    cacheSavedUsd: round8(cacheSavedUsd)
+  };
+}
+function buildFleetSnapshot(input) {
+  const nowMs = input.nowMs ?? Date.now();
+  const generatedAt = new Date(nowMs).toISOString();
+  const recentIdleWindowMs = input.recentIdleWindowMs ?? ROLLING_5H_WINDOW_MS;
+  const maxIdleTreesPerProject = input.maxIdleTreesPerProject ?? 5;
+  const allNodes = Object.values(input.nodesByCascadeId);
+  const hasFinOpsSource = input.generatorMetadataByCascade !== void 0;
+  const effectivePolicyMode = input.cachePolicy ?? (input.preview2027CachePricing ? "2027-01-12" : "auto");
+  const effectiveCatalog = input.modelCatalog ?? buildModelCatalog(null);
+  if (allNodes.length === 0) {
+    return {
+      generatedAt,
+      hostConnected: input.hostConnected,
+      activeHeadline: {
+        runningRoots: 0,
+        runningSubagents: 0,
+        totalRunningNodes: 0,
+        modelHistogram: []
+      },
+      projects: [],
+      topQuotaBurners: [],
+      ...hasFinOpsSource ? {
+        topCostBurners: [],
+        finOpsSummary: aggregateFinOpsSummary([], "5h Window", effectivePolicyMode)
+      } : {},
+      quota: input.quota
+    };
+  }
+  let runningRoots = 0;
+  let runningSubagents = 0;
+  const histogramMap = /* @__PURE__ */ new Map();
+  for (const node of allNodes) {
+    if (!isNodeRunning(node)) {
+      continue;
+    }
+    if (isRootNode(node)) {
+      runningRoots += 1;
+    } else {
+      runningSubagents += 1;
+    }
+    const label = compactModelLabel(node.servedModel);
+    const key = `${label}\0${node.servedModel.tier}`;
+    const prev = histogramMap.get(key);
+    if (prev) {
+      prev.count += 1;
+    } else {
+      histogramMap.set(key, { label, tier: node.servedModel.tier, count: 1 });
+    }
+  }
+  const modelHistogram = Array.from(histogramMap.values()).sort((a, b) => {
+    if (b.count !== a.count) {
+      return b.count - a.count;
+    }
+    const labelCmp = compareStringAsc(a.label, b.label);
+    if (labelCmp !== 0) {
+      return labelCmp;
+    }
+    return compareStringAsc(a.tier, b.tier);
+  });
+  const nodesByRoot = /* @__PURE__ */ new Map();
+  for (const node of allNodes) {
+    const rootId = node.rootCascadeId || node.cascadeId;
+    const list = nodesByRoot.get(rootId);
+    if (list) {
+      list.push(node);
+    } else {
+      nodesByRoot.set(rootId, [node]);
+    }
+  }
+  const treeRecords = [];
+  for (const [rootCascadeId, rawTreeNodes] of nodesByRoot.entries()) {
+    const rootNode = rawTreeNodes.find((n) => n.cascadeId === rootCascadeId) ?? rawTreeNodes.find((n) => n.parentCascadeId === null) ?? rawTreeNodes[0];
+    const activeNodes = rawTreeNodes.filter(isNodeRunning);
+    const activeNodeCount = activeNodes.length;
+    const totalNodeCount = rawTreeNodes.length;
+    let elapsedMs = 0;
+    if (activeNodeCount > 0) {
+      let earliestMs = null;
+      for (const active of activeNodes) {
+        const tsMs = parseValidMs2(active.phaseStartedAt) ?? parseValidMs2(active.lastModifiedTime);
+        if (tsMs !== null && (earliestMs === null || tsMs < earliestMs)) {
+          earliestMs = tsMs;
+        }
+      }
+      elapsedMs = earliestMs !== null ? Math.max(0, nowMs - earliestMs) : Math.max(0, ...activeNodes.map((n) => n.phaseElapsedMs));
+    }
+    const mixSourceNodes = activeNodeCount > 0 ? activeNodes : rawTreeNodes;
+    const mixCounts = /* @__PURE__ */ new Map();
+    for (const n of mixSourceNodes) {
+      const label = compactModelLabel(n.servedModel);
+      mixCounts.set(label, (mixCounts.get(label) ?? 0) + 1);
+    }
+    const modelMix = {};
+    for (const label of Array.from(mixCounts.keys()).sort(compareStringAsc)) {
+      modelMix[label] = mixCounts.get(label) ?? 0;
+    }
+    const sortedNodes = [...rawTreeNodes].sort((a, b) => {
+      const activeDiff = (isNodeRunning(b) ? 1 : 0) - (isNodeRunning(a) ? 1 : 0);
+      if (activeDiff !== 0) {
+        return activeDiff;
+      }
+      if (a.depth !== b.depth) {
+        return a.depth - b.depth;
+      }
+      const titleCmp = compareStringAsc(a.title.toLowerCase(), b.title.toLowerCase());
+      if (titleCmp !== 0) {
+        return titleCmp;
+      }
+      return compareStringAsc(a.cascadeId, b.cascadeId);
+    });
+    const { treeDeltaQuota5hPct, positiveConsumedPct } = computeTreeDelta5hPct(
+      rawTreeNodes,
+      input.cascadeBaselines
+    );
+    let maxLastModifiedMs = 0;
+    let maxLastModifiedIso = rootNode.lastModifiedTime || generatedAt;
+    let totalTokens = 0;
+    for (const n of rawTreeNodes) {
+      totalTokens += nodeTotalTokens(n);
+      const ms = parseValidMs2(n.lastModifiedTime);
+      if (ms !== null && ms > maxLastModifiedMs) {
+        maxLastModifiedMs = ms;
+        maxLastModifiedIso = n.lastModifiedTime;
+      }
+    }
+    const trajModMs = parseValidMs2(input.trajectories[rootCascadeId]?.lastModifiedTime);
+    if (trajModMs !== null && trajModMs > maxLastModifiedMs) {
+      maxLastModifiedMs = trajModMs;
+      maxLastModifiedIso = input.trajectories[rootCascadeId]?.lastModifiedTime ?? maxLastModifiedIso;
+    }
+    const dominantNode = selectDominantNode(rawTreeNodes, rootCascadeId);
+    const projectIdentity = resolveProjectIdentity(
+      rootCascadeId,
+      rawTreeNodes,
+      input.trajectories
+    );
+    let treeShadowCostUsd = 0;
+    let treeCacheSavedUsd = 0;
+    const treeFinOpsEntries = [];
+    if (hasFinOpsSource && input.generatorMetadataByCascade) {
+      for (const node of rawTreeNodes) {
+        const genEntries = input.generatorMetadataByCascade[node.cascadeId];
+        if (!Array.isArray(genEntries) || genEntries.length === 0) {
+          continue;
+        }
+        const computed = computeCascadeFinOpsEntries(
+          node.cascadeId,
+          node,
+          genEntries,
+          effectiveCatalog,
+          effectivePolicyMode,
+          input.preview2027CachePricing,
+          input.pricingOverrides
+        );
+        treeShadowCostUsd += computed.shadowCostUsd;
+        treeCacheSavedUsd += computed.cacheSavedUsd;
+        treeFinOpsEntries.push(...computed.items);
+      }
+      treeShadowCostUsd = round8(treeShadowCostUsd);
+      treeCacheSavedUsd = round8(treeCacheSavedUsd);
+    }
+    treeRecords.push({
+      summary: {
+        rootCascadeId,
+        rootTitle: rootNode.title,
+        rootPhase: rootNode.phase,
+        activeNodeCount,
+        totalNodeCount,
+        elapsedMs,
+        modelMix,
+        nodes: sortedNodes,
+        treeDeltaQuota5hPct,
+        ...hasFinOpsSource ? {
+          shadowCostUsd: treeShadowCostUsd,
+          cacheSavedUsd: treeCacheSavedUsd
+        } : {}
+      },
+      projectIdentity,
+      maxLastModifiedMs,
+      maxLastModifiedIso,
+      positiveConsumed5hPct: positiveConsumedPct,
+      totalTokens,
+      dominantModel: compactModelLabel(dominantNode.servedModel),
+      dominantTier: dominantNode.servedModel.tier,
+      shadowCostUsd: treeShadowCostUsd,
+      cacheSavedUsd: treeCacheSavedUsd,
+      finOpsEntries: treeFinOpsEntries
+    });
+  }
+  const idleCutoffMs = nowMs - recentIdleWindowMs;
+  const projectMap = /* @__PURE__ */ new Map();
+  for (const rec of treeRecords) {
+    const isTreeActive = rec.summary.activeNodeCount > 0;
+    if (!isTreeActive && rec.maxLastModifiedMs < idleCutoffMs) {
+      continue;
+    }
+    const { projectKey, projectName, workspaceUris } = rec.projectIdentity;
+    let bucket = projectMap.get(projectKey);
+    if (!bucket) {
+      bucket = {
+        projectKey,
+        projectName,
+        workspaceUris: /* @__PURE__ */ new Set(),
+        activeTrees: [],
+        idleTrees: [],
+        maxLastModifiedMs: 0
+      };
+      projectMap.set(projectKey, bucket);
+    }
+    for (const uri of workspaceUris) {
+      bucket.workspaceUris.add(uri);
+    }
+    if (rec.maxLastModifiedMs > bucket.maxLastModifiedMs) {
+      bucket.maxLastModifiedMs = rec.maxLastModifiedMs;
+    }
+    if (isTreeActive) {
+      bucket.activeTrees.push(rec);
+    } else {
+      bucket.idleTrees.push(rec);
+    }
+  }
+  const sortTreesDesc = (a, b) => {
+    const activeDiff = (b.summary.activeNodeCount > 0 ? 1 : 0) - (a.summary.activeNodeCount > 0 ? 1 : 0);
+    if (activeDiff !== 0) {
+      return activeDiff;
+    }
+    if (b.summary.activeNodeCount !== a.summary.activeNodeCount) {
+      return b.summary.activeNodeCount - a.summary.activeNodeCount;
+    }
+    if (b.maxLastModifiedMs !== a.maxLastModifiedMs) {
+      return b.maxLastModifiedMs - a.maxLastModifiedMs;
+    }
+    const titleCmp = compareStringAsc(
+      a.summary.rootTitle.toLowerCase(),
+      b.summary.rootTitle.toLowerCase()
+    );
+    if (titleCmp !== 0) {
+      return titleCmp;
+    }
+    return compareStringAsc(a.summary.rootCascadeId, b.summary.rootCascadeId);
+  };
+  const projectsWithMeta = [];
+  for (const bucket of projectMap.values()) {
+    bucket.activeTrees.sort(sortTreesDesc);
+    bucket.idleTrees.sort(sortTreesDesc);
+    const cappedIdle = maxIdleTreesPerProject > 0 ? bucket.idleTrees.slice(0, maxIdleTreesPerProject) : [];
+    const combinedTrees = [...bucket.activeTrees, ...cappedIdle];
+    if (combinedTrees.length === 0) {
+      continue;
+    }
+    const runningCount = combinedTrees.reduce(
+      (sum, t) => sum + t.summary.activeNodeCount,
+      0
+    );
+    const projectShadowCostUsd = round8(
+      combinedTrees.reduce((sum, t) => sum + t.shadowCostUsd, 0)
+    );
+    const projectCacheSavedUsd = round8(
+      combinedTrees.reduce((sum, t) => sum + t.cacheSavedUsd, 0)
+    );
+    projectsWithMeta.push({
+      group: {
+        projectKey: bucket.projectKey,
+        projectName: bucket.projectName,
+        workspaceUris: Array.from(bucket.workspaceUris),
+        runningCount,
+        trees: combinedTrees.map((t) => t.summary),
+        ...hasFinOpsSource ? {
+          shadowCostUsd: projectShadowCostUsd,
+          cacheSavedUsd: projectCacheSavedUsd
+        } : {}
+      },
+      maxLastModifiedMs: bucket.maxLastModifiedMs
+    });
+  }
+  projectsWithMeta.sort((a, b) => {
+    const activeDiff = (b.group.runningCount > 0 ? 1 : 0) - (a.group.runningCount > 0 ? 1 : 0);
+    if (activeDiff !== 0) {
+      return activeDiff;
+    }
+    if (b.group.runningCount !== a.group.runningCount) {
+      return b.group.runningCount - a.group.runningCount;
+    }
+    if (b.maxLastModifiedMs !== a.maxLastModifiedMs) {
+      return b.maxLastModifiedMs - a.maxLastModifiedMs;
+    }
+    const nameCmp = compareStringAsc(
+      a.group.projectName.toLowerCase(),
+      b.group.projectName.toLowerCase()
+    );
+    if (nameCmp !== 0) {
+      return nameCmp;
+    }
+    return compareStringAsc(a.group.projectKey, b.group.projectKey);
+  });
+  const rollingCutoffMs = nowMs - ROLLING_5H_WINDOW_MS;
+  const burnerCandidates = treeRecords.filter((rec) => {
+    const in5hWindow = rec.summary.activeNodeCount > 0 || rec.maxLastModifiedMs >= rollingCutoffMs;
+    const hasConsumption = rec.positiveConsumed5hPct > 0 || rec.totalTokens > 0;
+    return (in5hWindow || rec.positiveConsumed5hPct > 0) && hasConsumption;
+  });
+  burnerCandidates.sort((a, b) => {
+    if (b.positiveConsumed5hPct !== a.positiveConsumed5hPct) {
+      return b.positiveConsumed5hPct - a.positiveConsumed5hPct;
+    }
+    if (b.totalTokens !== a.totalTokens) {
+      return b.totalTokens - a.totalTokens;
+    }
+    if (b.maxLastModifiedMs !== a.maxLastModifiedMs) {
+      return b.maxLastModifiedMs - a.maxLastModifiedMs;
+    }
+    return compareStringAsc(a.summary.rootCascadeId, b.summary.rootCascadeId);
+  });
+  const topQuotaBurners = burnerCandidates.slice(0, 5).map((rec, idx) => ({
+    rank: idx + 1,
+    rootCascadeId: rec.summary.rootCascadeId,
+    title: rec.summary.rootTitle,
+    projectName: rec.projectIdentity.projectName,
+    dominantModel: rec.dominantModel,
+    dominantTier: rec.dominantTier,
+    consumed5hPct: rec.positiveConsumed5hPct,
+    delta5hPct: rec.positiveConsumed5hPct,
+    totalTokens: rec.totalTokens,
+    lastActiveAt: rec.maxLastModifiedIso,
+    isRunning: rec.summary.activeNodeCount > 0,
+    ...hasFinOpsSource ? {
+      shadowCostUsd: rec.shadowCostUsd,
+      cacheSavedUsd: rec.cacheSavedUsd
+    } : {}
+  }));
+  let topCostBurners;
+  let finOpsSummary;
+  if (hasFinOpsSource) {
+    const windowEntries = [];
+    for (const rec of treeRecords) {
+      const in5hWindow = rec.summary.activeNodeCount > 0 || rec.maxLastModifiedMs >= rollingCutoffMs;
+      if (in5hWindow) {
+        windowEntries.push(...rec.finOpsEntries);
+      }
+    }
+    finOpsSummary = aggregateFinOpsSummary(windowEntries, "5h Window", effectivePolicyMode);
+    const costCandidates = [...burnerCandidates].sort((a, b) => {
+      if (b.shadowCostUsd !== a.shadowCostUsd) {
+        return b.shadowCostUsd - a.shadowCostUsd;
+      }
+      if (b.totalTokens !== a.totalTokens) {
+        return b.totalTokens - a.totalTokens;
+      }
+      if (b.maxLastModifiedMs !== a.maxLastModifiedMs) {
+        return b.maxLastModifiedMs - a.maxLastModifiedMs;
+      }
+      return compareStringAsc(a.summary.rootCascadeId, b.summary.rootCascadeId);
+    });
+    topCostBurners = costCandidates.slice(0, 5).map((rec, idx) => ({
+      rank: idx + 1,
+      rootCascadeId: rec.summary.rootCascadeId,
+      title: rec.summary.rootTitle,
+      projectName: rec.projectIdentity.projectName,
+      dominantModel: rec.dominantModel,
+      dominantTier: rec.dominantTier,
+      consumed5hPct: rec.positiveConsumed5hPct,
+      delta5hPct: rec.positiveConsumed5hPct,
+      totalTokens: rec.totalTokens,
+      lastActiveAt: rec.maxLastModifiedIso,
+      isRunning: rec.summary.activeNodeCount > 0,
+      shadowCostUsd: rec.shadowCostUsd,
+      cacheSavedUsd: rec.cacheSavedUsd
+    }));
+  }
+  return {
+    generatedAt,
+    hostConnected: input.hostConnected,
+    activeHeadline: {
+      runningRoots,
+      runningSubagents,
+      totalRunningNodes: runningRoots + runningSubagents,
+      modelHistogram
+    },
+    projects: projectsWithMeta.map((p) => p.group),
+    topQuotaBurners,
+    ...topCostBurners !== void 0 ? { topCostBurners } : {},
+    ...finOpsSummary !== void 0 ? { finOpsSummary } : {},
+    quota: input.quota
+  };
+}
+
+// src/core/quota-calculator.ts
+var FIVE_MIN_MS = 5 * 60 * 1e3;
+var RESET_HYSTERESIS = 5e-3;
+function round82(value) {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  return Math.round(value * 1e8) / 1e8;
+}
+function formatResetCountdown(resetTime, nowMs = Date.now()) {
+  if (!resetTime || typeof resetTime !== "string") {
+    return { resetInSeconds: null, resetInLabel: "\u2014" };
+  }
+  const targetMs = Date.parse(resetTime);
+  if (!Number.isFinite(targetMs)) {
+    return { resetInSeconds: null, resetInLabel: "\u2014" };
+  }
+  const diffSec = Math.max(0, Math.floor((targetMs - nowMs) / 1e3));
+  if (diffSec <= 0) {
+    return { resetInSeconds: 0, resetInLabel: "0m" };
+  }
+  if (diffSec < 3600) {
+    return { resetInSeconds: diffSec, resetInLabel: `${Math.ceil(diffSec / 60)}m` };
+  }
+  if (diffSec < 86400) {
+    const hours2 = Math.floor(diffSec / 3600);
+    const mins = Math.floor(diffSec % 3600 / 60);
+    return { resetInSeconds: diffSec, resetInLabel: `${hours2}h ${mins}m` };
+  }
+  const days = Math.floor(diffSec / 86400);
+  const hours = Math.floor(diffSec % 86400 / 3600);
+  return { resetInSeconds: diffSec, resetInLabel: `${days}d ${hours}h` };
+}
+function computeBurnRate5hPctPerMin(samples, nowMs) {
+  if (!Array.isArray(samples) || samples.length < 2) {
+    return null;
+  }
+  const valid = samples.filter(
+    (s) => Number.isFinite(s.tsMs) && Number.isFinite(s.remainingFraction) && s.remainingFraction >= 0 && s.remainingFraction <= 1
+  ).sort((a, b) => a.tsMs - b.tsMs);
+  if (valid.length < 2) {
+    return null;
+  }
+  const refMs = nowMs !== void 0 && Number.isFinite(nowMs) ? nowMs : valid[valid.length - 1].tsMs;
+  const windowSamples = valid.filter((s) => s.tsMs >= refMs - FIVE_MIN_MS && s.tsMs <= refMs);
+  if (windowSamples.length < 2) {
+    return null;
+  }
+  const elapsedMs = windowSamples[windowSamples.length - 1].tsMs - windowSamples[0].tsMs;
+  if (elapsedMs < 1e4) {
+    return null;
+  }
+  let positiveDropsPct = 0;
+  for (let i = 1; i < windowSamples.length; i += 1) {
+    const drop = windowSamples[i - 1].remainingFraction - windowSamples[i].remainingFraction;
+    if (drop > 0) {
+      positiveDropsPct += drop * 100;
+    }
+  }
+  if (positiveDropsPct <= 0) {
+    return null;
+  }
+  const elapsedMinutes = elapsedMs / 6e4;
+  return elapsedMinutes > 0 ? round82(positiveDropsPct / elapsedMinutes) : null;
+}
+function updateCascadeQuotaBaselines(input) {
+  const nextBaselines = {};
+  for (const [cid, entry] of Object.entries(input.prevBaselines)) {
+    nextBaselines[cid] = { ...entry };
+  }
+  const dedupedSignals = /* @__PURE__ */ new Map();
+  for (const signal of input.activeCascades) {
+    if (!signal.cascadeId) continue;
+    const prev = dedupedSignals.get(signal.cascadeId);
+    if (!prev) {
+      dedupedSignals.set(signal.cascadeId, { ...signal });
+    } else {
+      dedupedSignals.set(signal.cascadeId, {
+        cascadeId: signal.cascadeId,
+        isRunning: prev.isRunning || signal.isRunning,
+        stepCountIncremented: Boolean(prev.stepCountIncremented || signal.stepCountIncremented),
+        tokenDelta: Math.max(0, prev.tokenDelta ?? 0) + Math.max(0, signal.tokenDelta ?? 0)
+      });
+    }
+  }
+  const ensureBaseline = (cid) => {
+    const existing = nextBaselines[cid];
+    if (existing) {
+      return existing;
+    }
+    const created = {
+      firstSeenAt: input.nowIso,
+      baseline5hFraction: input.currGlobal5hFraction,
+      last5hFraction: input.currGlobal5hFraction,
+      delta5hPct: 0
+    };
+    nextBaselines[cid] = created;
+    return created;
+  };
+  for (const cid of dedupedSignals.keys()) {
+    ensureBaseline(cid);
+  }
+  for (const cid of input.allKnownCascadeIds ?? []) {
+    if (cid) ensureBaseline(cid);
+  }
+  const prevGlobal = input.prevGlobal5hFraction;
+  const currGlobal = input.currGlobal5hFraction;
+  if (currGlobal === null || !Number.isFinite(currGlobal)) {
+    return nextBaselines;
+  }
+  if (prevGlobal === null || !Number.isFinite(prevGlobal)) {
+    for (const entry of Object.values(nextBaselines)) {
+      if (entry.baseline5hFraction === null) {
+        entry.baseline5hFraction = currGlobal;
+      }
+      entry.last5hFraction = currGlobal;
+    }
+    return nextBaselines;
+  }
+  if (currGlobal > prevGlobal + RESET_HYSTERESIS) {
+    for (const entry of Object.values(nextBaselines)) {
+      entry.baseline5hFraction = currGlobal;
+      entry.last5hFraction = currGlobal;
+      entry.delta5hPct = Math.max(0, entry.delta5hPct);
+    }
+    return nextBaselines;
+  }
+  if (currGlobal <= prevGlobal) {
+    const tickDropPct = round82(Math.max(0, (prevGlobal - currGlobal) * 100));
+    if (tickDropPct > 0) {
+      const attributed = Array.from(dedupedSignals.values()).filter(
+        (c) => c.isRunning || c.stepCountIncremented || (c.tokenDelta ?? 0) > 0
+      );
+      if (attributed.length > 0) {
+        const totalTokenDelta = attributed.reduce(
+          (sum, c) => sum + Math.max(0, c.tokenDelta ?? 0),
+          0
+        );
+        for (const sig of attributed) {
+          const entry = ensureBaseline(sig.cascadeId);
+          const share = totalTokenDelta > 0 ? tickDropPct * (Math.max(0, sig.tokenDelta ?? 0) / totalTokenDelta) : tickDropPct / attributed.length;
+          entry.delta5hPct = round82(Math.max(0, entry.delta5hPct + share));
+        }
+      }
+    }
+  }
+  for (const entry of Object.values(nextBaselines)) {
+    entry.last5hFraction = currGlobal;
+  }
+  return nextBaselines;
+}
+function toBucketView(rawBucket, groupId, nowMs) {
+  const bucketId = (rawBucket.bucketId ?? "").trim();
+  const displayName = (rawBucket.displayName ?? bucketId) || "Quota";
+  const hasNumericFraction = typeof rawBucket.remainingFraction === "number" && Number.isFinite(rawBucket.remainingFraction);
+  const rawFraction = hasNumericFraction ? rawBucket.remainingFraction : 0;
+  const remainingFraction = Math.min(1, Math.max(0, rawFraction));
+  const remainingPct = remainingFraction * 100;
+  let remainingAmount;
+  let hasAmountWithoutFraction = false;
+  if (rawBucket.remainingAmount !== void 0) {
+    const parsedAmount = typeof rawBucket.remainingAmount === "number" ? rawBucket.remainingAmount : typeof rawBucket.remainingAmount === "string" && rawBucket.remainingAmount.trim() !== "" ? Number(rawBucket.remainingAmount.trim()) : Number.NaN;
+    remainingAmount = Number.isFinite(parsedAmount) && parsedAmount >= 0 ? parsedAmount : null;
+    if (!hasNumericFraction) {
+      hasAmountWithoutFraction = true;
+    }
+  }
+  const resetTime = rawBucket.resetTime ?? null;
+  const { resetInSeconds, resetInLabel } = formatResetCountdown(resetTime, nowMs);
+  const inferredWindow = rawBucket.window?.trim() || (/week/i.test(`${bucketId} ${displayName}`) ? "weekly" : "5h");
+  return {
+    bucketId,
+    ...groupId ? { groupId } : {},
+    displayName,
+    window: inferredWindow,
+    remainingFraction,
+    ...remainingAmount !== void 0 ? { remainingAmount } : {},
+    remainingPct,
+    resetTime,
+    resetInSeconds,
+    resetInLabel,
+    isLowAlert: hasAmountWithoutFraction ? false : remainingPct < 15
+  };
+}
+function normalizeQuotaSummary(raw, prevCache, activeTreeNodeIds = [], fetchedAt = (/* @__PURE__ */ new Date()).toISOString(), burnSamples = [], activeCascades, billingInput) {
+  const parsedMs = Date.parse(fetchedAt);
+  const nowMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
+  const groups = raw?.response?.groups ?? raw?.groups ?? [];
+  const buckets = [];
+  for (const group of groups) {
+    for (const rawBucket of group.buckets ?? []) {
+      buckets.push(toBucketView(rawBucket, group.groupId, nowMs));
+    }
+  }
+  const findSlot = (exactId, fallbackRe) => buckets.find((b) => b.bucketId === exactId) ?? buckets.find((b) => fallbackRe.test(`${b.bucketId} ${b.displayName}`)) ?? null;
+  const gemini5h = findSlot("gemini-5h", /gemini.*5h/i);
+  const geminiWeekly = findSlot("gemini-weekly", /gemini.*week/i);
+  const thirdParty5h = findSlot("3p-5h", /(?:3p|third[-_ ]?party|claude).*5h/i);
+  const thirdPartyWeekly = findSlot("3p-weekly", /(?:3p|third[-_ ]?party|claude).*week/i);
+  const uniqueTreeIds = Array.from(new Set(activeTreeNodeIds.filter(Boolean)));
+  const effectiveSignals = activeCascades !== void 0 ? activeCascades : uniqueTreeIds.map((cascadeId) => ({
+    cascadeId,
+    isRunning: true
+  }));
+  const prevGlobal5hFraction = prevCache?.quota?.gemini5h?.remainingFraction ?? null;
+  const currGlobal5hFraction = gemini5h?.remainingFraction ?? null;
+  const cascadeBaselines = updateCascadeQuotaBaselines({
+    prevBaselines: prevCache?.cascadeBaselines ?? {},
+    prevGlobal5hFraction,
+    currGlobal5hFraction,
+    activeCascades: effectiveSignals,
+    allKnownCascadeIds: uniqueTreeIds,
+    nowIso: fetchedAt
+  });
+  let treeNetDelta5hPct = null;
+  if (uniqueTreeIds.length > 0) {
+    let hasAnyBaseline = false;
+    let totalDelta = 0;
+    for (const cid of uniqueTreeIds) {
+      const entry = cascadeBaselines[cid];
+      if (entry) {
+        hasAnyBaseline = true;
+        totalDelta += Math.max(0, entry.delta5hPct);
+      }
+    }
+    if (hasAnyBaseline) {
+      treeNetDelta5hPct = round82(totalDelta);
+    }
+  }
+  const burnRate5hPctPerMin = computeBurnRate5hPctPerMin(burnSamples, nowMs);
+  const billingRegime = detectBillingRegime({
+    quotaRaw: raw,
+    quotaBuckets: buckets,
+    ...billingInput ?? {}
+  });
+  return {
+    quota: {
+      fetchedAt,
+      buckets,
+      gemini5h,
+      geminiWeekly,
+      thirdParty5h,
+      thirdPartyWeekly,
+      treeNetDelta5hPct,
+      burnRate5hPctPerMin,
+      billingRegime
+    },
+    cascadeBaselines
+  };
+}
+function evaluateSmartGovernanceBanner(treeNodes, gemini5hRemainingPct, burnRatePctPerMin, config) {
+  const heavyConcurrentCount = treeNodes.filter(
+    (node) => node.phase !== "IDLE" && node.phase !== "ERROR_OR_QUOTA" && node.servedModel.tier === "apex"
+  ).length;
+  const alertCount = config.smartThresholds.heavyConcurrentAlertCount;
+  const quotaThreshold = config.smartThresholds.heavyQuotaThresholdPct;
+  const effectiveRemaining = gemini5hRemainingPct ?? 100;
+  const active = heavyConcurrentCount >= alertCount && effectiveRemaining < quotaThreshold;
+  if (!active) {
+    return {
+      active: false,
+      heavyConcurrentCount,
+      gemini5hRemainingPct,
+      estimatedBurnPctPerMin: burnRatePctPerMin,
+      message: null
+    };
+  }
+  const burnSuffix = burnRatePctPerMin !== null && Number.isFinite(burnRatePctPerMin) && burnRatePctPerMin > 0 ? `\u9884\u8BA1\u6BCF\u5206\u949F\u6D88\u8017 ~${burnRatePctPerMin.toFixed(1)}% 5h \u914D\u989D` : "\u5EFA\u8BAE\u5C06\u63A2\u7D22\u7C7B\u5B50\u4EE3\u7406\u5207\u6362\u4E3A Helium / Flash";
+  return {
+    active: true,
+    heavyConcurrentCount,
+    gemini5hRemainingPct,
+    estimatedBurnPctPerMin: burnRatePctPerMin,
+    message: `\u{1F4A1} \u5F53\u524D\u6709 ${heavyConcurrentCount} \u4E2A\u8282\u70B9\u5E76\u53D1\u8FD0\u884C\u4E8E Apex \u65D7\u8230\u6A21\u578B\uFF085h \u4F59\u91CF ${effectiveRemaining.toFixed(1)}%\uFF09\uFF0C${burnSuffix}`
+  };
+}
+
+// src/core/timeline-builder.ts
+function parseTimestamp(raw) {
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) {
+      return { ms: null, iso: null };
+    }
+    const ms = raw < 1e11 ? raw * 1e3 : raw;
+    return { ms, iso: new Date(ms).toISOString() };
+  }
+  if (typeof raw !== "string") {
+    return { ms: null, iso: null };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ms: null, iso: null };
+  }
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isFinite(num) && num > 0) {
+      const ms = num < 1e11 ? num * 1e3 : num;
+      return { ms, iso: new Date(ms).toISOString() };
+    }
+    return { ms: null, iso: null };
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) {
+    return { ms: null, iso: null };
+  }
+  return { ms: parsedMs, iso: trimmed };
+}
+function parseValidMs3(iso) {
+  if (!iso || typeof iso !== "string") {
+    return null;
+  }
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+function compareStringAsc2(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+function compareSortableTurnsAsc(a, b) {
+  if (a.sortTimeMs !== b.sortTimeMs) {
+    return a.sortTimeMs - b.sortTimeMs;
+  }
+  if (a.depth !== b.depth) {
+    return a.depth - b.depth;
+  }
+  if (a.spawnStepIndex !== b.spawnStepIndex) {
+    return a.spawnStepIndex - b.spawnStepIndex;
+  }
+  const roleCmp = compareStringAsc2(a.roleKey, b.roleKey);
+  if (roleCmp !== 0) {
+    return roleCmp;
+  }
+  const cidCmp = compareStringAsc2(a.cascadeId, b.cascadeId);
+  if (cidCmp !== 0) {
+    return cidCmp;
+  }
+  if (a.firstStepIndex !== b.firstStepIndex) {
+    return a.firstStepIndex - b.firstStepIndex;
+  }
+  if (a.minStepIndex !== b.minStepIndex) {
+    return a.minStepIndex - b.minStepIndex;
+  }
+  return a.entryIndex - b.entryIndex;
+}
+function buildTimelineTurns(input) {
+  const activeCid = input.activeConversationId?.trim() ?? "";
+  if (!activeCid) {
+    return {
+      rootCascadeId: null,
+      scope: input.scope,
+      turns: []
+    };
+  }
+  const activeNode = input.nodesByCascadeId[activeCid];
+  const rootCascadeId = activeNode?.rootCascadeId ?? activeCid;
+  let candidateIds;
+  if (input.scope === "conversation") {
+    candidateIds = [activeCid];
+  } else {
+    const treeIds = Object.values(input.nodesByCascadeId).filter((node) => node.rootCascadeId === rootCascadeId).map((node) => node.cascadeId);
+    if (!treeIds.includes(activeCid)) {
+      treeIds.push(activeCid);
+    }
+    candidateIds = Array.from(new Set(treeIds));
+  }
+  const records = [];
+  for (const cascadeId of candidateIds) {
+    const entries = input.generatorMetadataByCascade[cascadeId];
+    if (!Array.isArray(entries) || entries.length === 0) {
+      continue;
+    }
+    const node = input.nodesByCascadeId[cascadeId];
+    const cascadeTitle = node?.title || `Cascade ${cascadeId.slice(0, 8)}`;
+    const role = node?.role ?? null;
+    const nodeModifiedMs = parseValidMs3(node?.lastModifiedTime) ?? 0;
+    const depth = node?.depth ?? 0;
+    const spawnStepIndex = node?.spawnStepIndex ?? Number.MAX_SAFE_INTEGER;
+    const roleKey = (role || cascadeTitle || cascadeId).toLowerCase();
+    for (let entryIndex = 0; entryIndex < entries.length; entryIndex += 1) {
+      const entry = entries[entryIndex];
+      const chatModel = entry?.chatModel;
+      if (!chatModel) {
+        continue;
+      }
+      const stepIndices = Array.isArray(entry.stepIndices) ? entry.stepIndices.filter((idx) => typeof idx === "number" && Number.isFinite(idx)).map((idx) => Math.trunc(idx)) : [];
+      const firstStepIndex = stepIndices.length > 0 ? stepIndices[0] : Number.MAX_SAFE_INTEGER;
+      const minStepIndex = stepIndices.length > 0 ? Math.min(...stepIndices) : Number.MAX_SAFE_INTEGER;
+      const rawTs = chatModel.chatStartMetadata?.createdAt ?? chatModel.createdAt ?? chatModel.timestamp ?? null;
+      const parsedTs = parseTimestamp(rawTs);
+      const sortTimeMs = parsedTs.ms ?? nodeModifiedMs;
+      const reqRaw = chatModel.customMetadata?.model_enum?.trim() || (node?.requestedModel?.raw && node.requestedModel.raw !== "unknown" ? node.requestedModel.raw : null);
+      const routing = reconcileRequestedVsServed({
+        catalog: input.modelCatalog,
+        requestedModelRaw: reqRaw,
+        requestedSource: node?.requestedModel?.source,
+        latestGenMeta: entry
+      });
+      const requestedLabel = routing.requestedModel.raw !== "unknown" ? routing.requestedModel.displayName : node?.requestedModel?.displayName && node.requestedModel.displayName !== "Unknown" ? node.requestedModel.displayName : routing.requestedModel.displayName;
+      const ttftMs = parseDurationMs(chatModel.timeToFirstToken);
+      const streamingMs = parseDurationMs(chatModel.streamingDuration);
+      const totalMs = ttftMs + streamingMs;
+      const usage = chatModel.usage;
+      const inputTokens = toIntToken(usage?.inputTokens);
+      const cacheReadTokens = toIntToken(usage?.cacheReadTokens);
+      const cacheHitPct = computeCacheHitPct(inputTokens, cacheReadTokens);
+      const outputTokens = toIntToken(usage?.outputTokens);
+      const thinkingOutputTokens = toIntToken(usage?.thinkingOutputTokens);
+      const responseOutputTokens = toIntToken(usage?.responseOutputTokens) || Math.max(0, outputTokens - thinkingOutputTokens);
+      const thinkingRatioPct = outputTokens > 0 ? Math.min(100, thinkingOutputTokens / outputTokens * 100) : 0;
+      const ctxMeta = chatModel.chatStartMetadata?.contextWindowMetadata;
+      const contextUsedTokens = toIntToken(ctxMeta?.estimatedTokensUsed);
+      const contextMaxTokens = toIntToken(ctxMeta?.maxContextTokens);
+      const contextPct = contextMaxTokens > 0 ? Math.min(100, Math.max(0, contextUsedTokens / contextMaxTokens * 100)) : 0;
+      const deltaKey = stepIndices.length > 0 ? `${cascadeId}:${minStepIndex}` : `${cascadeId}:${entryIndex}`;
+      const rawTurnDelta = input.turnDeltaQuotaByKey?.[deltaKey];
+      const deltaQuota5hPct = typeof rawTurnDelta === "number" && Number.isFinite(rawTurnDelta) && rawTurnDelta >= 0 ? rawTurnDelta : null;
+      const apiProvider = typeof usage?.apiProvider === "string" && usage.apiProvider.trim() ? usage.apiProvider.trim() : null;
+      records.push({
+        cascadeId,
+        sortTimeMs,
+        turnTimestampMs: parsedTs.ms,
+        depth,
+        spawnStepIndex,
+        roleKey,
+        firstStepIndex,
+        minStepIndex,
+        entryIndex,
+        requestedRaw: reqRaw,
+        effortTier: routing.servedModel.effortTier,
+        routingStatus: routing.routingStatus,
+        turn: {
+          cascadeId,
+          cascadeTitle,
+          role,
+          stepIndices,
+          timestamp: parsedTs.iso,
+          requestedLabel,
+          servedModelDisplayName: routing.servedModel.displayName,
+          responseModel: routing.servedModel.responseModel,
+          tier: routing.servedModel.tier,
+          ttftMs,
+          streamingMs,
+          totalMs,
+          inputTokens,
+          cacheReadTokens,
+          cacheHitPct,
+          outputTokens,
+          thinkingOutputTokens,
+          responseOutputTokens,
+          thinkingRatioPct,
+          retryCount: routing.retryCount,
+          contextUsedTokens,
+          contextMaxTokens,
+          contextPct,
+          deltaQuota5hPct,
+          apiProvider
+        }
+      });
+    }
+  }
+  if (records.length === 0) {
+    return {
+      rootCascadeId,
+      scope: input.scope,
+      turns: []
+    };
+  }
+  records.sort(compareSortableTurnsAsc);
+  const prevServedKeyByCascade = /* @__PURE__ */ new Map();
+  const prevTurnTsMsByCascade = /* @__PURE__ */ new Map();
+  const prevTurnCacheReadByCascade = /* @__PURE__ */ new Map();
+  const chronologicalTurns = records.map((rec, idx) => {
+    const servedKey = (rec.turn.responseModel || rec.turn.servedModelDisplayName || "").trim().toLowerCase();
+    const hadPrev = prevServedKeyByCascade.has(rec.cascadeId);
+    const prevKey = prevServedKeyByCascade.get(rec.cascadeId);
+    const routingChangedFromPrevTurn = hadPrev && prevKey !== servedKey;
+    prevServedKeyByCascade.set(rec.cascadeId, servedKey);
+    const prevTurnTsMs = prevTurnTsMsByCascade.get(rec.cascadeId) ?? null;
+    const prevTurnCacheReadTokens = prevTurnCacheReadByCascade.get(rec.cascadeId) ?? null;
+    const turnFinOps = computeTurnFinOpsMetrics({
+      responseModel: rec.turn.responseModel,
+      modelDisplayName: rec.turn.servedModelDisplayName,
+      tier: rec.turn.tier,
+      inputTokens: rec.turn.inputTokens,
+      cacheReadTokens: rec.turn.cacheReadTokens,
+      outputTokens: rec.turn.outputTokens,
+      thinkingOutputTokens: rec.turn.thinkingOutputTokens,
+      responseOutputTokens: rec.turn.responseOutputTokens,
+      thinkingRatioPct: rec.turn.thinkingRatioPct,
+      tsMs: rec.turnTimestampMs,
+      prevTurnTsMs,
+      prevTurnCacheReadTokens,
+      policyMode: input.cachePolicy ?? "auto",
+      preview2027CachePricing: input.preview2027CachePricing,
+      pricingOverrides: input.pricingOverrides
+    });
+    prevTurnTsMsByCascade.set(rec.cascadeId, rec.turnTimestampMs);
+    prevTurnCacheReadByCascade.set(rec.cascadeId, rec.turn.cacheReadTokens);
+    return {
+      turnIndex: idx + 1,
+      ...rec.turn,
+      routingChangedFromPrevTurn,
+      turnFinOps
+    };
+  });
+  const indicesByCascade = /* @__PURE__ */ new Map();
+  for (let i = 0; i < records.length; i += 1) {
+    const cid = records[i].cascadeId;
+    const list = indicesByCascade.get(cid);
+    if (list) {
+      list.push(i);
+    } else {
+      indicesByCascade.set(cid, [i]);
+    }
+  }
+  const splitByCascade = /* @__PURE__ */ new Map();
+  for (const [cid, indices] of indicesByCascade.entries()) {
+    const steps = input.stepsByCascade?.[cid];
+    const rawStepOffset = input.stepOffsetByCascade?.[cid];
+    const stepOffset = typeof rawStepOffset === "number" && Number.isFinite(rawStepOffset) && rawStepOffset > 0 ? Math.trunc(rawStepOffset) : 0;
+    const signals = indices.map((recIdx) => {
+      const rec = records[recIdx];
+      const localIndices = stepOffset > 0 ? rec.turn.stepIndices.map((sIdx) => sIdx - stepOffset) : rec.turn.stepIndices;
+      const stepSig = extractTurnStepSignals(steps, localIndices);
+      return {
+        cascadeId: cid,
+        requestedRaw: rec.requestedRaw,
+        requestedDisplayName: rec.turn.requestedLabel,
+        servedDisplayName: rec.turn.servedModelDisplayName,
+        responseModel: rec.turn.responseModel,
+        tier: rec.turn.tier,
+        effortTier: rec.effortTier,
+        retryCount: rec.turn.retryCount,
+        routingStatus: rec.routingStatus,
+        stepIndices: rec.turn.stepIndices,
+        totalMs: rec.turn.totalMs,
+        totalTokens: rec.turn.inputTokens + rec.turn.cacheReadTokens + rec.turn.outputTokens,
+        currTurnStepNames: stepSig.toolNames,
+        currTurnTextHint: stepSig.hasPlanReviewHint ? "[plan review due]" : null
+      };
+    });
+    const detected = detectOrchestratorSessionTurns(signals);
+    splitByCascade.set(cid, detected.splitSummary);
+    for (let j = 0; j < indices.length; j += 1) {
+      const recIdx = indices[j];
+      const meta = detected.perTurn[j].meta;
+      chronologicalTurns[recIdx].orchestratorRole = meta.orchestratorRole;
+      chronologicalTurns[recIdx].transitionKind = meta.transitionKind;
+      chronologicalTurns[recIdx].plannerModelLabel = meta.plannerModelLabel;
+      chronologicalTurns[recIdx].executorModelLabel = meta.executorModelLabel;
+    }
+  }
+  let orchestratorSplit;
+  if (input.scope === "conversation") {
+    orchestratorSplit = splitByCascade.get(activeCid);
+  } else {
+    const activeSplit = splitByCascade.get(activeCid);
+    const rootSplit = splitByCascade.get(rootCascadeId);
+    if (activeSplit?.isOrchestratorSession) {
+      orchestratorSplit = activeSplit;
+    } else if (rootSplit?.isOrchestratorSession) {
+      orchestratorSplit = rootSplit;
+    } else {
+      for (const candidate of splitByCascade.values()) {
+        if (candidate.isOrchestratorSession) {
+          orchestratorSplit = candidate;
+          break;
+        }
+      }
+      if (!orchestratorSplit) {
+        orchestratorSplit = activeSplit ?? rootSplit;
+      }
+    }
+  }
+  return {
+    rootCascadeId,
+    scope: input.scope,
+    turns: chronologicalTurns.reverse(),
+    ...orchestratorSplit ? { orchestratorSplit } : {}
+  };
+}
+
 // src/rpc/ls-client.ts
 var READONLY_LS_METHODS = /* @__PURE__ */ new Set([
   "GetCascadeModelConfigData",
@@ -2732,8 +4183,14 @@ function resolveStateDir(overrideDir) {
   const envStateDir = process.env.ANTIGRAVITY_PULSE_STATE_DIR?.trim();
   const pluginData = process.env.PLUGIN_DATA?.trim();
   const appDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR?.trim() || process.env.ANTIGRAVITY_DATA_DIR?.trim() || import_node_path3.default.join(import_node_os2.default.homedir(), ".gemini", "antigravity");
-  const chosen = trimmedOverride || envStateDir || pluginData || import_node_path3.default.join(appDataDir, "plugin_data", "antigravity-pulse");
-  return import_node_path3.default.resolve(chosen);
+  if (trimmedOverride) return import_node_path3.default.resolve(trimmedOverride);
+  if (envStateDir) return import_node_path3.default.resolve(envStateDir);
+  if (pluginData) return import_node_path3.default.resolve(pluginData);
+  const legacyDir = import_node_path3.default.join(appDataDir, "plugin_data", "antigravity-pulse");
+  if ((0, import_node_fs3.existsSync)(legacyDir)) {
+    return import_node_path3.default.resolve(legacyDir);
+  }
+  return import_node_path3.default.resolve(import_node_path3.default.join(appDataDir, "plugin_data", "model-pulse"));
 }
 function getStatePaths(overrideDir) {
   const stateDir = resolveStateDir(overrideDir);
@@ -2812,7 +4269,7 @@ var VALID_TIMELINE_SCOPES = /* @__PURE__ */ new Set([
   "conversation",
   "tree"
 ]);
-var PROTO_POLLUTION_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+var PROTO_POLLUTION_KEYS2 = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
 var SAFE_MODEL_KEY_RE = /^[a-z0-9._-]{1,64}$/i;
 var ALLOWED_ROOT_KEYS = /* @__PURE__ */ new Set([
   "version",
@@ -2892,7 +4349,7 @@ function validateConfigPatch(patch) {
   }
   const out = {};
   for (const key of Object.getOwnPropertyNames(patch)) {
-    if (PROTO_POLLUTION_KEYS.has(key)) {
+    if (PROTO_POLLUTION_KEYS2.has(key)) {
       continue;
     }
     if (!ALLOWED_ROOT_KEYS.has(key)) {
@@ -2951,7 +4408,7 @@ function validateConfigPatch(patch) {
     const rawOverrides = patch.pricingOverrides;
     const validatedOverrides = {};
     for (const modelKey of Object.getOwnPropertyNames(rawOverrides)) {
-      if (PROTO_POLLUTION_KEYS.has(modelKey)) {
+      if (PROTO_POLLUTION_KEYS2.has(modelKey)) {
         continue;
       }
       if (!SAFE_MODEL_KEY_RE.test(modelKey)) {
@@ -2965,7 +4422,7 @@ function validateConfigPatch(patch) {
       }
       const validatedEntry = {};
       for (const field of Object.getOwnPropertyNames(rawEntry)) {
-        if (PROTO_POLLUTION_KEYS.has(field)) {
+        if (PROTO_POLLUTION_KEYS2.has(field)) {
           continue;
         }
         if (!ALLOWED_PRICING_OVERRIDE_KEYS.has(field)) {
@@ -3018,7 +4475,7 @@ function validateConfigPatch(patch) {
     const rawThresholds = patch.smartThresholds;
     const validatedThresholds = {};
     for (const key of Object.getOwnPropertyNames(rawThresholds)) {
-      if (PROTO_POLLUTION_KEYS.has(key)) {
+      if (PROTO_POLLUTION_KEYS2.has(key)) {
         continue;
       }
       if (key === "heavyConcurrentAlertCount") {
@@ -3050,7 +4507,7 @@ function validateConfigPatch(patch) {
     const rawPolls = patch.pollIntervalsMs;
     const validatedPolls = {};
     for (const key of Object.getOwnPropertyNames(rawPolls)) {
-      if (PROTO_POLLUTION_KEYS.has(key)) {
+      if (PROTO_POLLUTION_KEYS2.has(key)) {
         continue;
       }
       if (POLL_INTERVAL_KEYS.has(key)) {
@@ -3075,7 +4532,7 @@ function clonePricingOverrides(source) {
     return out;
   }
   for (const key of Object.getOwnPropertyNames(source)) {
-    if (PROTO_POLLUTION_KEYS.has(key)) {
+    if (PROTO_POLLUTION_KEYS2.has(key)) {
       continue;
     }
     out[key] = { ...source[key] };
@@ -3086,7 +4543,7 @@ function mergeConfig(base, patch) {
   const mergedOverrides = clonePricingOverrides(base.pricingOverrides);
   if (patch.pricingOverrides) {
     for (const key of Object.getOwnPropertyNames(patch.pricingOverrides)) {
-      if (PROTO_POLLUTION_KEYS.has(key)) {
+      if (PROTO_POLLUTION_KEYS2.has(key)) {
         continue;
       }
       mergedOverrides[key] = {
@@ -3151,51 +4608,141 @@ function updateConfigPartial(patch, overrideDir) {
   return next;
 }
 
-// src/mcp/embed-card.ts
-var import_node_crypto = require("node:crypto");
+// src/types/mcp-app.ts
+var MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
+var MCP_APP_EXTENSION_KEY = "io.modelcontextprotocol/ui";
+var MCP_APP_AGY_UI_META_KEY = "com.google.antigravity/ui";
+var MCP_APP_COCKPIT_URI = "ui://model-pulse/cockpit.html";
+var MCP_APP_CARD_URI = "ui://model-pulse/card.html";
+var MCP_APP_COCKPIT_MAX_BYTES = 250 * 1024;
+var MCP_APP_CARD_MAX_BYTES = 120 * 1024;
+var MCP_APP_INIT_PAYLOAD_MAX_BYTES = 1024 * 1024;
+
+// src/mcp/app-resources.ts
 var import_node_fs4 = require("node:fs");
 var import_node_path4 = __toESM(require("node:path"), 1);
-var import_node_url = require("node:url");
-
-// src/core/finops-calculator.ts
-var CACHE_POLICY_2027_EFFECTIVE_MS = Date.parse("2027-01-12T00:00:00Z");
-
-// src/core/fleet-builder.ts
-var ROLLING_5H_WINDOW_MS = 5 * 60 * 60 * 1e3;
-var EFFORT_SHORT_MAP = {
-  xhigh: "(XH)",
-  high: "(H)",
-  medium: "(M)",
-  med: "(M)",
-  low: "(L)",
-  minimal: "(Min)"
+var MCP_RESOURCE_NOT_FOUND_CODE = -32002;
+var McpResourceNotFoundError = class extends Error {
+  code = MCP_RESOURCE_NOT_FOUND_CODE;
+  constructor(uri) {
+    super(`Resource not found: ${uri}`);
+    this.name = "McpResourceNotFoundError";
+  }
 };
-function compactModelLabel(servedModel) {
-  let label = (servedModel.displayName || servedModel.responseModel || servedModel.modelEnum || "Unknown").trim();
-  if (!label) {
-    return "Unknown";
+var RESOURCE_SPECS = [
+  {
+    descriptor: {
+      uri: MCP_APP_COCKPIT_URI,
+      name: "model-pulse-cockpit",
+      title: "Model Pulse Cockpit",
+      description: "Interactive SEP-1865 MCP App cockpit for Model Pulse HUD, Timeline, and Fleet telemetry (Flexoki Light/Dark, zero external requests).",
+      mimeType: MCP_APP_MIME_TYPE,
+      _meta: {
+        ui: {
+          prefersBorder: false,
+          csp: {
+            connectDomains: [],
+            resourceDomains: []
+          }
+        }
+      }
+    },
+    fileName: "mcp-app-cockpit.html",
+    maxBytes: MCP_APP_COCKPIT_MAX_BYTES
+  },
+  {
+    descriptor: {
+      uri: MCP_APP_CARD_URI,
+      name: "model-pulse-card",
+      title: "Model Pulse Status Card",
+      description: "Compact non-scrolling SEP-1865 inline telemetry status card for Model Pulse (Flexoki Light/Dark, zero external requests).",
+      mimeType: MCP_APP_MIME_TYPE,
+      _meta: {
+        ui: {
+          prefersBorder: false,
+          csp: {
+            connectDomains: [],
+            resourceDomains: []
+          }
+        },
+        [MCP_APP_AGY_UI_META_KEY]: {
+          scrollable: false
+        }
+      }
+    },
+    fileName: "mcp-app-card.html",
+    maxBytes: MCP_APP_CARD_MAX_BYTES
   }
-  const pendingStripped = label.replace(/\s*\(pending\)\s*$/i, "").trim();
-  if (pendingStripped) {
-    label = pendingStripped;
+];
+function cloneResourceMeta(meta) {
+  const cloned = {
+    ui: {
+      prefersBorder: meta.ui.prefersBorder,
+      ...meta.ui.csp ? {
+        csp: {
+          connectDomains: [...meta.ui.csp.connectDomains],
+          resourceDomains: [...meta.ui.csp.resourceDomains]
+        }
+      } : {}
+    }
+  };
+  const agyUi = meta[MCP_APP_AGY_UI_META_KEY];
+  if (agyUi) {
+    cloned[MCP_APP_AGY_UI_META_KEY] = { ...agyUi };
   }
-  let effortSuffix = "";
-  const effortMatch = /\s*\((xhigh|high|medium|med|low|minimal)\)\s*$/i.exec(label);
-  if (effortMatch?.[1]) {
-    effortSuffix = EFFORT_SHORT_MAP[effortMatch[1].toLowerCase()] ?? "";
-    label = label.slice(0, effortMatch.index).trim();
+  return cloned;
+}
+function resolveResourceFilePath(fileName, distDirOverride) {
+  const trimmedOverride = distDirOverride?.trim();
+  if (trimmedOverride) {
+    return import_node_path4.default.join(import_node_path4.default.resolve(trimmedOverride), fileName);
   }
-  label = label.replace(/^(?:Gemini|Claude)\s+(?:\d+(?:\.\d+)*\s+)?/i, "").replace(/^OpenAI\s+/i, "").replace(
-    /^(Opus|Sonnet|Haiku|Carbon|Neon|Helium|Argon|Hydrogen|Flash(?:\s+Lite)?)\s+\d+(?:\.\d+)*$/i,
-    "$1"
-  ).trim();
-  if (!label) {
-    label = "Unknown";
+  if (typeof __dirname === "string" && __dirname.length > 0) {
+    const siblingCandidate = import_node_path4.default.join(import_node_path4.default.resolve(__dirname), fileName);
+    if ((0, import_node_fs4.existsSync)(siblingCandidate)) {
+      return siblingCandidate;
+    }
   }
-  return `${label}${effortSuffix}`;
+  return import_node_path4.default.join(import_node_path4.default.resolve(process.cwd(), "dist"), fileName);
+}
+function listMcpAppResources() {
+  return RESOURCE_SPECS.map((spec) => ({
+    ...spec.descriptor,
+    _meta: cloneResourceMeta(spec.descriptor._meta)
+  }));
+}
+function readMcpAppResource(uri, options) {
+  const spec = RESOURCE_SPECS.find((entry) => entry.descriptor.uri === uri);
+  if (!spec) {
+    throw new McpResourceNotFoundError(uri);
+  }
+  const filePath = resolveResourceFilePath(spec.fileName, options?.distDir);
+  if (!(0, import_node_fs4.existsSync)(filePath)) {
+    throw new Error(`MCP App resource bundle missing for ${uri}: ${filePath}`);
+  }
+  const rawBuffer = (0, import_node_fs4.readFileSync)(filePath);
+  if (rawBuffer.byteLength > spec.maxBytes) {
+    throw new Error(
+      `MCP App resource ${uri} exceeds byte cap (${rawBuffer.byteLength} > ${spec.maxBytes} bytes)`
+    );
+  }
+  return {
+    contents: [
+      {
+        uri: spec.descriptor.uri,
+        mimeType: MCP_APP_MIME_TYPE,
+        text: rawBuffer.toString("utf8"),
+        _meta: cloneResourceMeta(spec.descriptor._meta)
+      }
+    ]
+  };
 }
 
 // src/mcp/embed-card.ts
+var import_node_crypto2 = require("node:crypto");
+var import_node_fs5 = require("node:fs");
+var import_node_path5 = __toESM(require("node:path"), 1);
+var import_node_url = require("node:url");
 var VALID_TIERS = /* @__PURE__ */ new Set(["apex", "workhorse", "fast", "orchestrator", "alert"]);
 function sanitizeTier(tier) {
   return tier && VALID_TIERS.has(tier) ? tier : "workhorse";
@@ -3923,7 +5470,7 @@ function buildStatusCardHtml(input) {
 function tryChmod2(targetPath, mode) {
   if (process.platform === "win32") return;
   try {
-    (0, import_node_fs4.chmodSync)(targetPath, mode);
+    (0, import_node_fs5.chmodSync)(targetPath, mode);
   } catch {
   }
 }
@@ -3943,29 +5490,29 @@ function resolveSafeCardConversationSegment(conversationId) {
 function writeStatusCardFile(input, options = {}) {
   const safeCid = resolveSafeCardConversationSegment(input.conversationId);
   const paths = getStatePaths(options.stateDir);
-  const cardsDir = import_node_path4.default.join(paths.stateDir, "cards");
-  (0, import_node_fs4.mkdirSync)(paths.stateDir, { recursive: true, mode: 448 });
+  const cardsDir = import_node_path5.default.join(paths.stateDir, "cards");
+  (0, import_node_fs5.mkdirSync)(paths.stateDir, { recursive: true, mode: 448 });
   tryChmod2(paths.stateDir, 448);
-  (0, import_node_fs4.mkdirSync)(cardsDir, { recursive: true, mode: 448 });
+  (0, import_node_fs5.mkdirSync)(cardsDir, { recursive: true, mode: 448 });
   tryChmod2(cardsDir, 448);
   const ts = typeof options.timestampMs === "number" && Number.isFinite(options.timestampMs) ? Math.trunc(options.timestampMs) : Date.now();
   const fileName = `${safeCid}-${ts}.html`;
-  const outputPath = import_node_path4.default.join(cardsDir, fileName);
-  const resolvedCardsDir = import_node_path4.default.resolve(cardsDir);
-  const resolvedOut = import_node_path4.default.resolve(outputPath);
-  if (!resolvedOut.startsWith(`${resolvedCardsDir}${import_node_path4.default.sep}`)) {
+  const outputPath = import_node_path5.default.join(cardsDir, fileName);
+  const resolvedCardsDir = import_node_path5.default.resolve(cardsDir);
+  const resolvedOut = import_node_path5.default.resolve(outputPath);
+  if (!resolvedOut.startsWith(`${resolvedCardsDir}${import_node_path5.default.sep}`)) {
     throw new RangeError("Refusing to write status card outside $PULSE_STATE_DIR/cards");
   }
   const html = buildStatusCardHtml(input);
-  const tmpPath = `${outputPath}.${process.pid}.${ts}.${(0, import_node_crypto.randomBytes)(4).toString("hex")}.tmp`;
+  const tmpPath = `${outputPath}.${process.pid}.${ts}.${(0, import_node_crypto2.randomBytes)(4).toString("hex")}.tmp`;
   try {
-    (0, import_node_fs4.writeFileSync)(tmpPath, html, { encoding: "utf8", mode: 384 });
+    (0, import_node_fs5.writeFileSync)(tmpPath, html, { encoding: "utf8", mode: 384 });
     tryChmod2(tmpPath, 384);
-    (0, import_node_fs4.renameSync)(tmpPath, outputPath);
+    (0, import_node_fs5.renameSync)(tmpPath, outputPath);
   } catch (err) {
     try {
-      if ((0, import_node_fs4.existsSync)(tmpPath)) {
-        (0, import_node_fs4.unlinkSync)(tmpPath);
+      if ((0, import_node_fs5.existsSync)(tmpPath)) {
+        (0, import_node_fs5.unlinkSync)(tmpPath);
       }
     } catch {
     }
@@ -3981,17 +5528,21 @@ function writeStatusCardFile(input, options = {}) {
 
 // src/mcp/server.ts
 var MCP_SERVER_NAME = "antigravity-pulse";
-var MCP_SERVER_VERSION = "0.3.0";
+var MCP_SERVER_VERSION = "1.0.0";
 var DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 var SIDECAR_PILL_MARKDOWN = `[Model Pulse](${CANONICAL_HUD_URI})`;
 var MAX_CONTENT_LENGTH_BYTES = 16 * 1024 * 1024;
+var BUS_FRESH_MS = 2500;
 var LS_RPC_TIMEOUT_MS = 1500;
 var STALE_THRESHOLD_MS = 3e4;
 var MAX_LIVE_META_CASCADES = 12;
+var INIT_PAYLOAD_SAFE_MAX_BYTES = MCP_APP_INIT_PAYLOAD_MAX_BYTES - 16384;
+var MAX_FUTURE_CLOCK_SKEW_MS = 6e4;
+var sessionUiSupportMap = /* @__PURE__ */ new WeakMap();
 var MCP_TOOL_DEFINITIONS = [
   {
     name: "pulse_status_card",
-    description: "Generate a self-contained Flexoki Light/Dark HTML status card in $PULSE_STATE_DIR/cards/ for the active conversation, multi-agent topology, and quota buckets, returning an <agent-embed> tag and sidecar:// pill.",
+    description: "Render an inline Flexoki status card (ui://model-pulse/card.html on SEP-1865 UI hosts, or <agent-embed> HTML fallback in CLI/non-UI hosts) for the active conversation, multi-agent topology, and quota buckets.",
     inputSchema: {
       type: "object",
       properties: {
@@ -4010,11 +5561,60 @@ var MCP_TOOL_DEFINITIONS = [
         }
       },
       additionalProperties: false
+    },
+    _meta: {
+      ui: {
+        resourceUri: MCP_APP_CARD_URI,
+        visibility: ["model", "app"]
+      }
+    }
+  },
+  {
+    name: "pulse_open_cockpit",
+    description: "Open the interactive Model Pulse SEP-1865 MCP App cockpit (ui://model-pulse/cockpit.html) for live HUD, Timeline, and Fleet observability across aux_pane and global entrypoints.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        view: {
+          type: "string",
+          enum: ["hud", "fleet"],
+          description: "Optional initial cockpit view (defaults to hud)."
+        },
+        conversationId: {
+          type: "string",
+          description: "Optional 36-character conversation UUID to focus."
+        },
+        theme: {
+          type: "string",
+          enum: ["auto", "light", "dark"],
+          description: "Optional color theme polarity (defaults to auto)."
+        }
+      },
+      additionalProperties: false
+    },
+    _meta: {
+      ui: {
+        resourceUri: MCP_APP_COCKPIT_URI,
+        visibility: ["model", "app"]
+      },
+      [MCP_APP_AGY_UI_META_KEY]: {
+        entrypoints: [
+          {
+            type: "aux_pane",
+            title: "Model Pulse",
+            hideFloatingComposer: true
+          },
+          {
+            type: "global",
+            title: "Pulse Fleet"
+          }
+        ]
+      }
     }
   },
   {
     name: "pulse_get_compute_budget",
-    description: "Query live active model routing, context window saturation (%), and 5h/weekly quota headroom before spawning parallel subagents or swarms; recommends inherit, pro, flash, or flash_lite with recommendedDisplayModel, 4-bucket bottleneckBucket, and crossFamilyFallbackSuggested.",
+    description: "Query live active model routing, context window saturation (%), and 5h/weekly quota headroom before spawning parallel subagents or swarms; recommends inherit, pro, flash, or flash_lite with recommendedDisplayModel, 4-bucket bottleneckBucket, billingRegime, and crossFamilyFallbackSuggested.",
     inputSchema: {
       type: "object",
       properties: {
@@ -4034,6 +5634,11 @@ var MCP_TOOL_DEFINITIONS = [
         }
       },
       additionalProperties: false
+    },
+    _meta: {
+      ui: {
+        visibility: ["model", "app"]
+      }
     }
   },
   {
@@ -4071,6 +5676,90 @@ var MCP_TOOL_DEFINITIONS = [
         }
       },
       additionalProperties: false
+    },
+    _meta: {
+      ui: {
+        visibility: ["model", "app"]
+      }
+    }
+  },
+  {
+    name: "pulse_app_poll_snapshot",
+    description: "App-only zero-token telemetry poll for ui://model-pulse iframes supporting hud, timeline, and fleet views with 34B ETag cache hits.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        view: {
+          type: "string",
+          enum: ["hud", "timeline", "fleet"],
+          description: "Snapshot view to poll."
+        },
+        conversationId: {
+          type: "string",
+          description: "Optional 36-character conversation UUID (or null)."
+        },
+        scope: {
+          type: "string",
+          enum: ["conversation", "tree"],
+          description: "Optional timeline scope override."
+        },
+        etag: {
+          type: "string",
+          description: "Optional client ETag for 34-byte unchanged responses (or null)."
+        }
+      },
+      required: ["view"],
+      additionalProperties: false
+    },
+    _meta: {
+      ui: {
+        visibility: ["app"]
+      }
+    }
+  },
+  {
+    name: "pulse_app_set_config",
+    description: "App-only zero-token atomic preference update for ui://model-pulse iframes (persists immediately without teardown events).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        inlineStampMode: {
+          type: "string",
+          enum: ["smart", "every-turn", "off"]
+        },
+        hudSortMode: {
+          type: "string",
+          enum: ["active-first", "topology-tree"]
+        },
+        timelineScope: {
+          type: "string",
+          enum: ["conversation", "tree"]
+        },
+        stampOnOrchestratorHandoff: {
+          type: "boolean"
+        },
+        preview2027CachePricing: {
+          type: "boolean"
+        },
+        smartThresholds: {
+          type: "object",
+          properties: {
+            contextWarnPct: { type: "number", minimum: 1, maximum: 100 },
+            contextCriticalPct: { type: "number", minimum: 1, maximum: 100 },
+            stampContextTriggerPct: { type: "number", minimum: 1, maximum: 100 },
+            quotaLowTriggerPct: { type: "number", minimum: 1, maximum: 100 },
+            heavyConcurrentAlertCount: { type: "integer", minimum: 1, maximum: 100 },
+            heavyQuotaThresholdPct: { type: "number", minimum: 1, maximum: 100 }
+          },
+          additionalProperties: false
+        }
+      },
+      additionalProperties: false
+    },
+    _meta: {
+      ui: {
+        visibility: ["app"]
+      }
     }
   }
 ];
@@ -4337,7 +6026,7 @@ async function loadMcpTelemetry(options = {}) {
   const generatedAt = new Date(nowMs).toISOString();
   const paths = getStatePaths(options.context?.stateDir);
   const config = loadConfig(paths.stateDir);
-  const antigravityDataDir = options.context?.antigravityDataDir?.trim() || env.ANTIGRAVITY_DATA_DIR?.trim() || import_node_path5.default.join(import_node_os3.default.homedir(), ".gemini", "antigravity");
+  const antigravityDataDir = options.context?.antigravityDataDir?.trim() || env.ANTIGRAVITY_APP_DATA_DIR?.trim() || env.ANTIGRAVITY_DATA_DIR?.trim() || import_node_path6.default.join(import_node_os3.default.homedir(), ".gemini", "antigravity");
   const snapshot = readJsonSafe(paths.liveSnapshot, null);
   const quotaCache = readJsonSafe(paths.quotaCache, null);
   const modelMap = readJsonSafe(paths.modelMap, null);
@@ -4346,14 +6035,23 @@ async function loadMcpTelemetry(options = {}) {
   let liveQuotaRaw = null;
   let hostConnected = Boolean(snapshot?.hostConnected);
   let liveRefreshSucceeded = false;
+  let trajectories = {};
+  let generatorMetadataByCascade = {};
+  let stepsByCascade = {};
+  let stepOffsetByCascade = {};
+  let modelCatalog = buildCatalogFromMapFile(modelMap);
   const warnings = [];
   const apiProviders = /* @__PURE__ */ new Set();
   const metaCidRaw = typeof options.metaConversationId === "string" ? options.metaConversationId.trim() : "";
   const envCidRaw = typeof env.ANTIGRAVITY_CONVERSATION_ID === "string" ? env.ANTIGRAVITY_CONVERSATION_ID.trim() : "";
   const preferredCid = (options.explicitConversationId && isValidUuid(options.explicitConversationId) ? options.explicitConversationId : null) ?? (metaCidRaw && isValidUuid(metaCidRaw) ? metaCidRaw : null) ?? (envCidRaw && isValidUuid(envCidRaw) ? envCidRaw : null);
+  const forceLsRefresh = Boolean(options.forceLsRefresh ?? options.context?.forceLsRefresh);
+  const parsedBusUpdatedAt = snapshot?.updatedAt ? Date.parse(snapshot.updatedAt) : Number.NaN;
+  const busAgeMs = Number.isFinite(parsedBusUpdatedAt) ? nowMs - parsedBusUpdatedAt : Number.NaN;
+  const usedBusFastPath = snapshot !== null && snapshot.hostConnected === true && Number.isFinite(busAgeMs) && busAgeMs >= -MAX_FUTURE_CLOCK_SKEW_MS && busAgeMs <= BUS_FRESH_MS && !forceLsRefresh;
   const lsAddress = env.ANTIGRAVITY_LS_ADDRESS?.trim() || "";
   const lsCsrf = env.ANTIGRAVITY_CSRF_TOKEN?.trim() || "";
-  if (lsAddress && lsCsrf) {
+  if (!usedBusFastPath && lsAddress && lsCsrf) {
     const lsClient = new ReadOnlyLsClient({
       address: lsAddress,
       csrfToken: lsCsrf,
@@ -4365,8 +6063,7 @@ async function loadMcpTelemetry(options = {}) {
         lsClient.retrieveUserQuotaSummary(),
         lsClient.getAllCascadeTrajectories()
       ]);
-      const catalog = modelRes.status === "fulfilled" ? buildModelCatalog(modelRes.value) : buildCatalogFromMapFile(modelMap);
-      let trajectories = {};
+      modelCatalog = modelRes.status === "fulfilled" ? buildModelCatalog(modelRes.value) : buildCatalogFromMapFile(modelMap);
       if (trajRes.status === "fulfilled") {
         trajectories = trajRes.value.trajectorySummaries ?? {};
         liveRefreshSucceeded = true;
@@ -4401,9 +6098,9 @@ async function loadMcpTelemetry(options = {}) {
           const bMod = Date.parse(trajectories[b]?.lastModifiedTime ?? "") || 0;
           return bMod - aMod;
         }).slice(0, MAX_LIVE_META_CASCADES);
-        const generatorMetadataByCascade = {};
-        const stepsByCascade = {};
-        const stepOffsetByCascade = {};
+        generatorMetadataByCascade = {};
+        stepsByCascade = {};
+        stepOffsetByCascade = {};
         await Promise.all(
           prioritizedIds.map(async (cid) => {
             const summary = trajectories[cid];
@@ -4432,7 +6129,7 @@ async function loadMcpTelemetry(options = {}) {
           generatorMetadataByCascade,
           stepsByCascade,
           stepOffsetByCascade,
-          modelCatalog: catalog,
+          modelCatalog,
           quotaBaselines: quotaCache?.cascadeBaselines,
           prevNodesByCascadeId: nodesByCascadeId,
           smartThresholds: config.smartThresholds,
@@ -4449,8 +6146,7 @@ async function loadMcpTelemetry(options = {}) {
   let staleAgeMs = null;
   let stale = false;
   if (!liveRefreshSucceeded) {
-    const parsedUpdatedAt = snapshot?.updatedAt ? Date.parse(snapshot.updatedAt) : Number.NaN;
-    staleAgeMs = Number.isFinite(parsedUpdatedAt) ? Math.max(0, nowMs - parsedUpdatedAt) : null;
+    staleAgeMs = Number.isFinite(busAgeMs) ? Math.max(0, busAgeMs) : null;
     stale = snapshot === null || !snapshot.hostConnected || staleAgeMs === null || !Number.isFinite(staleAgeMs) || staleAgeMs > STALE_THRESHOLD_MS;
   } else {
     staleAgeMs = 0;
@@ -4504,10 +6200,20 @@ async function loadMcpTelemetry(options = {}) {
     hostConnected,
     stale,
     staleAgeMs,
+    usedBusFastPath,
+    liveRefreshSucceeded,
     conversationId,
     activeNode,
     treeNodes,
     allNodes,
+    nodesByCascadeId,
+    snapshot,
+    quotaCache,
+    trajectories,
+    generatorMetadataByCascade,
+    stepsByCascade,
+    stepOffsetByCascade,
+    modelCatalog,
     quota,
     billingRegime,
     smartGovernanceBanner,
@@ -4782,6 +6488,309 @@ var ALLOWED_PREF_KEYS = /* @__PURE__ */ new Set([
   "timelineScope",
   "smartThresholds"
 ]);
+var ALLOWED_APP_CONFIG_KEYS = /* @__PURE__ */ new Set([
+  "inlineStampMode",
+  "hudSortMode",
+  "timelineScope",
+  "stampOnOrchestratorHandoff",
+  "preview2027CachePricing",
+  "smartThresholds"
+]);
+var ALLOWED_POLL_KEYS = /* @__PURE__ */ new Set(["view", "conversationId", "scope", "etag"]);
+function resolveClientSupportsUi(context) {
+  if (context.clientSupportsUi !== void 0) {
+    return context.clientSupportsUi;
+  }
+  return sessionUiSupportMap.get(context) ?? false;
+}
+function createEmptyQuotaSummary(fetchedAt, billingRegime) {
+  return {
+    fetchedAt,
+    buckets: [],
+    gemini5h: null,
+    geminiWeekly: null,
+    thirdParty5h: null,
+    thirdPartyWeekly: null,
+    treeNetDelta5hPct: null,
+    burnRate5hPctPerMin: null,
+    ...billingRegime ? { billingRegime } : {}
+  };
+}
+function stripVolatileFleetFields(fleet) {
+  return {
+    hostConnected: fleet.hostConnected,
+    activeHeadline: fleet.activeHeadline,
+    projects: fleet.projects.map((project) => ({
+      ...project,
+      trees: project.trees.map((tree) => {
+        const { elapsedMs: _ignoredElapsed, nodes, ...restTree } = tree;
+        return {
+          ...restTree,
+          nodes: nodes.map((node) => {
+            const { phaseElapsedMs: _ignoredNodeElapsed, ...restNode } = node;
+            return restNode;
+          })
+        };
+      })
+    })),
+    topQuotaBurners: fleet.topQuotaBurners,
+    ...fleet.topCostBurners !== void 0 ? { topCostBurners: fleet.topCostBurners } : {},
+    ...fleet.finOpsSummary !== void 0 ? { finOpsSummary: fleet.finOpsSummary } : {},
+    quota: stripQuotaVolatileFields(fleet.quota)
+  };
+}
+function getNodesMap(telemetry) {
+  if (telemetry.nodesByCascadeId) {
+    return telemetry.nodesByCascadeId;
+  }
+  const map = {};
+  for (const node of telemetry.allNodes) {
+    map[node.cascadeId] = node;
+  }
+  return map;
+}
+function buildHudSnapshotFromTelemetry(telemetry, clientEtag) {
+  const rootCascadeId = telemetry.activeNode?.rootCascadeId ?? telemetry.conversationId ?? null;
+  const breadcrumb = buildBreadcrumb(
+    rootCascadeId,
+    telemetry.conversationId,
+    getNodesMap(telemetry)
+  );
+  const quota = telemetry.quota ?? createEmptyQuotaSummary(telemetry.generatedAt, telemetry.billingRegime);
+  const smartGovernanceBanner = evaluateSmartGovernanceBanner(
+    telemetry.treeNodes,
+    quota.gemini5h?.remainingPct ?? null,
+    quota.burnRate5hPctPerMin,
+    telemetry.config
+  );
+  const semanticInput = {
+    hostConnected: telemetry.hostConnected,
+    activeConversationId: telemetry.conversationId,
+    rootCascadeId,
+    breadcrumb,
+    activeNode: telemetry.activeNode,
+    treeNodes: telemetry.treeNodes,
+    smartGovernanceBanner,
+    quota,
+    config: telemetry.config,
+    warnings: [...telemetry.warnings]
+  };
+  const etag = computeHudSemanticEtag(semanticInput);
+  if (isEtagMatch(clientEtag, etag)) {
+    return makeUnchangedResponse(etag);
+  }
+  return {
+    etag,
+    generatedAt: telemetry.generatedAt,
+    ...semanticInput
+  };
+}
+function buildTimelineSnapshotFromTelemetry(telemetry, scope, clientEtag) {
+  const resolvedScope = scope ?? telemetry.config.timelineScope;
+  const result = buildTimelineTurns({
+    activeConversationId: telemetry.conversationId ?? "",
+    scope: resolvedScope,
+    nodesByCascadeId: getNodesMap(telemetry),
+    generatorMetadataByCascade: telemetry.generatorMetadataByCascade ?? {},
+    modelCatalog: telemetry.modelCatalog ?? buildModelCatalog(null),
+    stepsByCascade: telemetry.stepsByCascade ?? {},
+    stepOffsetByCascade: telemetry.stepOffsetByCascade ?? {},
+    preview2027CachePricing: telemetry.config.preview2027CachePricing,
+    pricingOverrides: telemetry.config.pricingOverrides,
+    cachePolicy: telemetry.config.preview2027CachePricing ? "2027-01-12" : "auto"
+  });
+  const semanticPayload = {
+    rootCascadeId: result.rootCascadeId,
+    scope: result.scope,
+    turns: result.turns,
+    ...result.orchestratorSplit ? { orchestratorSplit: result.orchestratorSplit } : {}
+  };
+  const etag = computeDeterministicEtag(semanticPayload);
+  if (isEtagMatch(clientEtag, etag)) {
+    return makeUnchangedResponse(etag);
+  }
+  return {
+    etag,
+    generatedAt: telemetry.generatedAt,
+    ...semanticPayload
+  };
+}
+function buildFleetSnapshotFromTelemetry(telemetry, clientEtag) {
+  const quota = telemetry.quota ?? createEmptyQuotaSummary(telemetry.generatedAt, telemetry.billingRegime);
+  let fleet;
+  if (!telemetry.liveRefreshSucceeded && telemetry.snapshot?.fleet) {
+    const rawFleet = telemetry.snapshot.fleet;
+    const fleetQuota = telemetry.billingRegime && rawFleet.quota?.billingRegime?.regime !== telemetry.billingRegime.regime ? { ...rawFleet.quota, billingRegime: telemetry.billingRegime } : rawFleet.quota;
+    const semanticFleet = {
+      hostConnected: telemetry.hostConnected,
+      activeHeadline: rawFleet.activeHeadline,
+      projects: rawFleet.projects,
+      topQuotaBurners: rawFleet.topQuotaBurners,
+      ...rawFleet.topCostBurners !== void 0 ? { topCostBurners: rawFleet.topCostBurners } : {},
+      ...rawFleet.finOpsSummary !== void 0 ? { finOpsSummary: rawFleet.finOpsSummary } : {},
+      quota: fleetQuota
+    };
+    const etag = computeDeterministicEtag(stripVolatileFleetFields(semanticFleet));
+    fleet = {
+      etag,
+      generatedAt: telemetry.generatedAt,
+      ...semanticFleet
+    };
+  } else {
+    const built = buildFleetSnapshot({
+      nowMs: telemetry.nowMs,
+      hostConnected: telemetry.hostConnected,
+      trajectories: telemetry.trajectories ?? {},
+      nodesByCascadeId: getNodesMap(telemetry),
+      quota,
+      cascadeBaselines: telemetry.quotaCache?.cascadeBaselines ?? {},
+      generatorMetadataByCascade: telemetry.generatorMetadataByCascade ?? {},
+      modelCatalog: telemetry.modelCatalog ?? buildModelCatalog(null),
+      preview2027CachePricing: telemetry.config.preview2027CachePricing,
+      pricingOverrides: telemetry.config.pricingOverrides,
+      cachePolicy: telemetry.config.preview2027CachePricing ? "2027-01-12" : "auto"
+    });
+    const { generatedAt: _ignoredGen, unchanged: _ignoredUnch, ...semantic } = built;
+    const etag = computeDeterministicEtag(stripVolatileFleetFields(semantic));
+    fleet = {
+      etag,
+      generatedAt: telemetry.generatedAt,
+      ...semantic
+    };
+  }
+  if (isEtagMatch(clientEtag, fleet.etag)) {
+    return makeUnchangedResponse(fleet.etag);
+  }
+  return fleet;
+}
+function getTreeOldestTimestampMs(nodes) {
+  let maxMs = 0;
+  for (const node of nodes) {
+    const ms = Date.parse(node.lastModifiedTime);
+    if (Number.isFinite(ms) && ms > maxMs) {
+      maxMs = ms;
+    }
+  }
+  return maxMs;
+}
+function serializedBytes(payload) {
+  return Buffer.byteLength(JSON.stringify(payload), "utf8");
+}
+function truncateCardPayload(payload, maxBytes) {
+  if (serializedBytes(payload) <= maxBytes) {
+    return payload;
+  }
+  const activeId = payload.activeNode?.cascadeId ?? null;
+  const remaining = [...payload.treeNodes];
+  let candidate = { ...payload, treeNodes: remaining };
+  while (remaining.length > 0 && serializedBytes(candidate) > maxBytes) {
+    let dropIdx = remaining.length - 1;
+    while (dropIdx >= 0 && remaining[dropIdx].cascadeId === activeId) {
+      dropIdx -= 1;
+    }
+    if (dropIdx < 0) {
+      break;
+    }
+    remaining.splice(dropIdx, 1);
+    candidate = { ...payload, treeNodes: remaining };
+  }
+  if (serializedBytes(candidate) > maxBytes && candidate.treeNodes.length > 0) {
+    candidate = { ...candidate, treeNodes: [] };
+  }
+  return candidate;
+}
+function truncateCockpitPayload(payload, maxBytes) {
+  if (serializedBytes(payload) <= maxBytes) {
+    return payload;
+  }
+  let truncated = false;
+  const nextHud = payload.hud ? { ...payload.hud, treeNodes: [...payload.hud.treeNodes] } : null;
+  const nextFleet = payload.fleet ? {
+    ...payload.fleet,
+    projects: payload.fleet.projects.map((p) => ({
+      ...p,
+      trees: [...p.trees]
+    })),
+    topQuotaBurners: [...payload.fleet.topQuotaBurners],
+    ...payload.fleet.topCostBurners ? { topCostBurners: [...payload.fleet.topCostBurners] } : {}
+  } : null;
+  let candidate = {
+    ...payload,
+    hud: nextHud,
+    fleet: nextFleet
+  };
+  const markTruncated = () => {
+    if (!truncated) {
+      truncated = true;
+      candidate = { ...candidate, truncated: true };
+    }
+  };
+  if (nextFleet) {
+    const idleRefs = [];
+    for (const project of nextFleet.projects) {
+      for (const tree of project.trees) {
+        if (tree.rootPhase === "IDLE") {
+          idleRefs.push({
+            projectKey: project.projectKey,
+            rootCascadeId: tree.rootCascadeId,
+            lastModMs: getTreeOldestTimestampMs(tree.nodes),
+            elapsedMs: tree.elapsedMs
+          });
+        }
+      }
+    }
+    idleRefs.sort((a, b) => {
+      if (a.lastModMs !== b.lastModMs) return a.lastModMs - b.lastModMs;
+      if (b.elapsedMs !== a.elapsedMs) return b.elapsedMs - a.elapsedMs;
+      return a.rootCascadeId < b.rootCascadeId ? -1 : a.rootCascadeId > b.rootCascadeId ? 1 : 0;
+    });
+    for (const ref of idleRefs) {
+      if (serializedBytes(candidate) <= maxBytes) break;
+      const projIdx = nextFleet.projects.findIndex((p) => p.projectKey === ref.projectKey);
+      if (projIdx === -1) continue;
+      const proj = nextFleet.projects[projIdx];
+      const treeIdx = proj.trees.findIndex((t) => t.rootCascadeId === ref.rootCascadeId);
+      if (treeIdx === -1) continue;
+      proj.trees.splice(treeIdx, 1);
+      if (proj.trees.length === 0) {
+        nextFleet.projects.splice(projIdx, 1);
+      }
+      markTruncated();
+    }
+  }
+  if (nextHud && serializedBytes(candidate) > maxBytes) {
+    const activeId = nextHud.activeNode?.cascadeId ?? nextHud.activeConversationId;
+    while (nextHud.treeNodes.length > 0 && serializedBytes(candidate) > maxBytes) {
+      let dropIdx = nextHud.treeNodes.length - 1;
+      while (dropIdx >= 0 && nextHud.treeNodes[dropIdx].cascadeId === activeId) {
+        dropIdx -= 1;
+      }
+      if (dropIdx < 0) break;
+      nextHud.treeNodes.splice(dropIdx, 1);
+      markTruncated();
+    }
+  }
+  if (nextFleet && serializedBytes(candidate) > maxBytes) {
+    while (nextFleet.projects.length > 0 && serializedBytes(candidate) > maxBytes) {
+      const lastProj = nextFleet.projects[nextFleet.projects.length - 1];
+      if (lastProj.trees.length > 0) {
+        lastProj.trees.pop();
+        markTruncated();
+      }
+      if (lastProj.trees.length === 0) {
+        nextFleet.projects.pop();
+      }
+    }
+  }
+  if (nextFleet && serializedBytes(candidate) > maxBytes) {
+    nextFleet.topQuotaBurners = [];
+    if (nextFleet.topCostBurners) {
+      nextFleet.topCostBurners = [];
+    }
+    markTruncated();
+  }
+  return candidate;
+}
 async function handlePulseStatusCard(args, meta, context) {
   const { uuid: explicitCid } = parseExplicitUuidArg(args);
   let theme = "auto";
@@ -4808,6 +6817,48 @@ async function handlePulseStatusCard(args, meta, context) {
     cardWarnings.push("Host telemetry disconnected; showing cached/offline state.");
   } else if (telemetry.stale) {
     cardWarnings.push("Telemetry snapshot is stale (> 30s).");
+  }
+  const summary = buildStatusCardSummary(telemetry);
+  if (resolveClientSupportsUi(context)) {
+    const rawCardPayload = {
+      kind: "pulse_status_card",
+      generatedAt: telemetry.generatedAt,
+      hostConnected: telemetry.hostConnected,
+      stale: telemetry.stale,
+      staleAgeMs: telemetry.staleAgeMs,
+      conversationId: telemetry.conversationId,
+      theme,
+      includeTree,
+      activeNode: telemetry.activeNode,
+      treeNodes: includeTree ? telemetry.treeNodes : [],
+      quota: telemetry.quota,
+      smartGovernanceBanner: telemetry.smartGovernanceBanner,
+      summary,
+      sidecarPill: SIDECAR_PILL_MARKDOWN,
+      warnings: cardWarnings
+    };
+    const cardPayload = truncateCardPayload(rawCardPayload, INIT_PAYLOAD_SAFE_MAX_BYTES);
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(
+            {
+              ok: true,
+              conversationId: telemetry.conversationId,
+              sidecarPill: SIDECAR_PILL_MARKDOWN,
+              summary,
+              hostConnected: telemetry.hostConnected,
+              stale: telemetry.stale,
+              nodeCount: cardPayload.treeNodes.length
+            },
+            null,
+            2
+          )
+        }
+      ],
+      structuredContent: cardPayload
+    };
   }
   const persisted = writeStatusCardFile(
     {
@@ -4836,11 +6887,142 @@ async function handlePulseStatusCard(args, meta, context) {
     fileUri: persisted.fileUri,
     embedTag: `<agent-embed src="${persisted.fileUri}"></agent-embed>`,
     sidecarPill: SIDECAR_PILL_MARKDOWN,
-    summary: buildStatusCardSummary(telemetry),
+    summary,
     hostConnected: telemetry.hostConnected,
     stale: telemetry.stale,
     nodeCount: telemetry.treeNodes.length
   });
+}
+async function handlePulseOpenCockpit(args, meta, context) {
+  const { uuid: explicitCid } = parseExplicitUuidArg(args);
+  let initialView = "hud";
+  if (Object.hasOwn(args, "view") && args.view !== void 0) {
+    if (args.view !== "hud" && args.view !== "fleet") {
+      return makeToolError("Invalid view: expected hud | fleet");
+    }
+    initialView = args.view;
+  }
+  let theme = "auto";
+  if (Object.hasOwn(args, "theme") && args.theme !== void 0) {
+    if (args.theme !== "auto" && args.theme !== "light" && args.theme !== "dark") {
+      return makeToolError("Invalid theme: expected auto | light | dark");
+    }
+    theme = args.theme;
+  }
+  const telemetry = await loadMcpTelemetry({
+    explicitConversationId: explicitCid,
+    metaConversationId: meta?.["antigravity.google/conversation_id"],
+    context
+  });
+  const hud = buildHudSnapshotFromTelemetry(telemetry);
+  const fleet = buildFleetSnapshotFromTelemetry(telemetry);
+  const rawPayload = {
+    kind: "pulse_open_cockpit",
+    initialView,
+    theme,
+    hud,
+    fleet,
+    sidecarPill: SIDECAR_PILL_MARKDOWN
+  };
+  const payload = truncateCockpitPayload(rawPayload, INIT_PAYLOAD_SAFE_MAX_BYTES);
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(
+          {
+            ok: true,
+            initialView,
+            sidecarPill: SIDECAR_PILL_MARKDOWN,
+            truncated: Boolean(payload.truncated),
+            summary: buildStatusCardSummary(telemetry)
+          },
+          null,
+          2
+        )
+      }
+    ],
+    structuredContent: payload
+  };
+}
+async function handlePulseAppPollSnapshot(args, meta, context) {
+  for (const key of Object.getOwnPropertyNames(args)) {
+    if (!ALLOWED_POLL_KEYS.has(key)) {
+      return makeToolError(`Unknown poll parameter: ${key}`);
+    }
+  }
+  const view = args.view;
+  if (view !== "hud" && view !== "timeline" && view !== "fleet") {
+    return makeToolError("Invalid view: expected hud | timeline | fleet");
+  }
+  const { uuid: explicitCid } = parseExplicitUuidArg(args);
+  let scope;
+  if (Object.hasOwn(args, "scope") && args.scope !== void 0) {
+    if (args.scope !== "conversation" && args.scope !== "tree") {
+      return makeToolError("Invalid scope: expected conversation | tree");
+    }
+    scope = args.scope;
+  }
+  let clientEtag;
+  if (Object.hasOwn(args, "etag") && args.etag !== void 0) {
+    if (args.etag !== null && typeof args.etag !== "string") {
+      return makeToolError("Invalid etag: expected string or null");
+    }
+    clientEtag = args.etag;
+  }
+  const telemetry = await loadMcpTelemetry({
+    explicitConversationId: explicitCid,
+    metaConversationId: meta?.["antigravity.google/conversation_id"],
+    context
+  });
+  let result;
+  if (view === "hud") {
+    result = buildHudSnapshotFromTelemetry(telemetry, clientEtag);
+  } else if (view === "timeline") {
+    result = buildTimelineSnapshotFromTelemetry(telemetry, scope, clientEtag);
+  } else {
+    result = buildFleetSnapshotFromTelemetry(telemetry, clientEtag);
+  }
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(result)
+      }
+    ],
+    structuredContent: result
+  };
+}
+function handlePulseAppSetConfig(args, context) {
+  const keys = Object.getOwnPropertyNames(args);
+  if (keys.length === 0) {
+    return makeToolError("At least one config setting must be provided");
+  }
+  for (const key of keys) {
+    if (!ALLOWED_APP_CONFIG_KEYS.has(key)) {
+      return makeToolError(`Unknown or disallowed app config field: ${key}`);
+    }
+  }
+  const validated = validateConfigPatch(args);
+  const hasEffectiveSetting = validated.inlineStampMode !== void 0 || validated.hudSortMode !== void 0 || validated.timelineScope !== void 0 || validated.stampOnOrchestratorHandoff !== void 0 || validated.preview2027CachePricing !== void 0 || validated.smartThresholds !== void 0 && Object.keys(validated.smartThresholds).length > 0;
+  if (!hasEffectiveSetting) {
+    return makeToolError("At least one recognized config setting must be provided");
+  }
+  const config = updateConfigPartial(validated, context.stateDir);
+  const payload = {
+    ok: true,
+    config,
+    sidecarPill: SIDECAR_PILL_MARKDOWN
+  };
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(payload, null, 2)
+      }
+    ],
+    structuredContent: payload
+  };
 }
 async function handlePulseGetComputeBudget(args, meta, context) {
   const { uuid: explicitCid } = parseExplicitUuidArg(args);
@@ -4901,10 +7083,16 @@ async function dispatchToolCall(name, rawArgs, meta, context = {}) {
     switch (name) {
       case "pulse_status_card":
         return await handlePulseStatusCard(args, meta, context);
+      case "pulse_open_cockpit":
+        return await handlePulseOpenCockpit(args, meta, context);
       case "pulse_get_compute_budget":
         return await handlePulseGetComputeBudget(args, meta, context);
       case "pulse_set_preference":
         return handlePulseSetPreference(args, context);
+      case "pulse_app_poll_snapshot":
+        return await handlePulseAppPollSnapshot(args, meta, context);
+      case "pulse_app_set_config":
+        return handlePulseAppSetConfig(args, context);
       default:
         return makeToolError(`Unknown tool: ${name}`);
     }
@@ -4951,6 +7139,8 @@ async function handleJsonRpcMessage(parsed, context = {}) {
   switch (method) {
     case "initialize": {
       const reqVersion = typeof params.protocolVersion === "string" && params.protocolVersion.trim() ? params.protocolVersion.trim() : DEFAULT_PROTOCOL_VERSION;
+      const uiExt = isPlainRecord2(params.capabilities) && isPlainRecord2(params.capabilities.extensions) ? params.capabilities.extensions[MCP_APP_EXTENSION_KEY] : void 0;
+      sessionUiSupportMap.set(context, Boolean(uiExt));
       return {
         jsonrpc: "2.0",
         id: rawId,
@@ -4959,6 +7149,14 @@ async function handleJsonRpcMessage(parsed, context = {}) {
           capabilities: {
             tools: {
               listChanged: false
+            },
+            resources: {
+              listChanged: false
+            },
+            extensions: {
+              [MCP_APP_EXTENSION_KEY]: {
+                mimeTypes: [MCP_APP_MIME_TYPE]
+              }
             }
           },
           serverInfo: {
@@ -4974,6 +7172,55 @@ async function handleJsonRpcMessage(parsed, context = {}) {
         id: rawId,
         result: {}
       };
+    }
+    case "resources/list": {
+      return {
+        jsonrpc: "2.0",
+        id: rawId,
+        result: {
+          resources: listMcpAppResources()
+        }
+      };
+    }
+    case "resources/read": {
+      const uri = typeof params.uri === "string" ? params.uri.trim() : "";
+      if (!uri) {
+        return {
+          jsonrpc: "2.0",
+          id: rawId,
+          error: {
+            code: -32602,
+            message: "Invalid params: missing resource uri"
+          }
+        };
+      }
+      try {
+        const readResult = readMcpAppResource(uri, { distDir: context.distDir });
+        return {
+          jsonrpc: "2.0",
+          id: rawId,
+          result: readResult
+        };
+      } catch (err) {
+        if (err instanceof McpResourceNotFoundError) {
+          return {
+            jsonrpc: "2.0",
+            id: rawId,
+            error: {
+              code: err.code,
+              message: err.message
+            }
+          };
+        }
+        return {
+          jsonrpc: "2.0",
+          id: rawId,
+          error: {
+            code: -32603,
+            message: err instanceof Error ? err.message : String(err)
+          }
+        };
+      }
     }
     case "tools/list": {
       return {
@@ -5014,6 +7261,7 @@ async function handleJsonRpcMessage(parsed, context = {}) {
   }
 }
 function startMcpServer(context = {}) {
+  const sessionContext = { ...context };
   const decoder = new McpFrameDecoder();
   let queue = Promise.resolve();
   const processFrames = (frames) => {
@@ -5040,7 +7288,7 @@ function startMcpServer(context = {}) {
           process.stdout.write(serializeJsonRpcMessage(errPayload, frame.framing));
           return;
         }
-        const response = await handleJsonRpcMessage(parsed, context);
+        const response = await handleJsonRpcMessage(parsed, sessionContext);
         if (response !== null) {
           process.stdout.write(serializeJsonRpcMessage(response, frame.framing));
         }

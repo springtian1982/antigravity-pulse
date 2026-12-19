@@ -41,21 +41,25 @@ function readRepoJson<T>(relPath: string): T {
 }
 
 describe('package.json & plugin manifest contracts', () => {
-  it('enforces zero runtime dependencies, 6 scripts, and strict files allowlist', () => {
+  it('enforces zero runtime dependencies, ext-apps@2.2.0 devDep, scripts, .gitignore, and strict files allowlist', () => {
     const pkg = readRepoJson<{
+      version: string;
       dependencies?: Record<string, string>;
       devDependencies?: Record<string, string>;
       scripts?: Record<string, string>;
       files?: string[];
     }>('package.json');
 
+    assert.equal(pkg.version, '1.0.0');
     assert.equal(Object.keys(pkg.dependencies ?? {}).length, 0);
+    assert.equal(pkg.devDependencies?.['@modelcontextprotocol/ext-apps'], '2.2.0');
     assert.ok(pkg.devDependencies?.esbuild);
     assert.ok(pkg.devDependencies?.typescript);
     assert.ok(pkg.devDependencies?.['@types/node']);
 
     for (const scriptName of [
       'build',
+      'pack:marketplace',
       'typecheck',
       'test',
       'install:global',
@@ -66,22 +70,64 @@ describe('package.json & plugin manifest contracts', () => {
     }
 
     const files = new Set(pkg.files ?? []);
-    for (const forbidden of ['.agents', '.agents/', 'rules', 'rules/', 'src', 'src/', 'tests', 'tests/', '.stitch', '.stitch/', 'AGENTS.md']) {
+    for (const forbidden of [
+      '.agents',
+      '.agents/',
+      '.antigravity-plugin',
+      '.antigravity-plugin/',
+      'rules',
+      'rules/',
+      'src',
+      'src/',
+      'tests',
+      'tests/',
+      '.stitch',
+      '.stitch/',
+      'AGENTS.md',
+    ]) {
       assert.equal(files.has(forbidden), false, `Forbidden entry in files: ${forbidden}`);
     }
+
+    const gitignoreLines = readFileSync(path.join(REPO_ROOT, '.gitignore'), 'utf8')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith('#'));
+    assert.ok(
+      gitignoreLines.includes('.marketplace-dist/') || gitignoreLines.includes('.marketplace-dist'),
+      '.gitignore must ignore .marketplace-dist/'
+    );
+    assert.equal(gitignoreLines.includes('dist/'), false, 'D-005: dist/ MUST remain git-tracked');
+    assert.equal(gitignoreLines.includes('dist'), false, 'D-005: dist/ MUST remain git-tracked');
+    assert.equal(
+      gitignoreLines.includes('sidecars/pulse_cockpit/dist/'),
+      false,
+      'D-005: sidecars/pulse_cockpit/dist/ MUST remain git-tracked'
+    );
   });
 
   it('validates plugin.json, hooks.json (L-006), mcp_config.json, sidecar.json (D-002), and SKILL.md (D-007)', () => {
     const plugin = readRepoJson<{
+      $schema?: string;
       name: string;
       displayName: string;
+      version: string;
+      license: string;
+      keywords: string[];
       logo: string;
       suggestedPrompts: string[];
     }>('plugin.json');
+    assert.equal(plugin.$schema, 'https://antigravity.google/schemas/v1/plugin.json');
     assert.equal(plugin.name, 'antigravity-pulse');
     assert.equal(plugin.displayName, 'Model Pulse');
+    assert.equal(plugin.version, '1.0.0');
+    assert.equal(plugin.license, 'MIT');
+    assert.ok(Array.isArray(plugin.keywords) && plugin.keywords.length > 0);
     assert.equal(existsSync(path.join(REPO_ROOT, plugin.logo)), true);
     assert.ok(Array.isArray(plugin.suggestedPrompts) && plugin.suggestedPrompts.length >= 1);
+    assert.ok(
+      plugin.suggestedPrompts.some((prompt) => prompt.includes('pulse_open_cockpit')),
+      'plugin.json suggestedPrompts should cover pulse_open_cockpit'
+    );
 
     const hooks = readRepoJson<
       Record<
@@ -119,10 +165,14 @@ describe('package.json & plugin manifest contracts', () => {
     // Permanent L-023 64-character MCP tool prefix ceiling across Track A (28ch) & Track B (22ch)
     const serverKeys = Object.keys(mcp.mcpServers);
     assert.deepEqual(serverKeys, ['pulse']);
-    const toolNamesToVerify = [
-      ...MCP_TOOL_DEFINITIONS.map((t) => t.name),
-      'pulse_app_poll_snapshot',
-    ];
+    const toolNamesToVerify = Array.from(
+      new Set([
+        ...MCP_TOOL_DEFINITIONS.map((t) => t.name),
+        'pulse_open_cockpit',
+        'pulse_app_poll_snapshot',
+        'pulse_app_set_config',
+      ])
+    );
     for (const serverKey of serverKeys) {
       const trackAPrefix: string = `mcp_${plugin.name}_${serverKey}_`;
       const trackBPrefix: string = `mcp_model-pulse_${serverKey}_`;
@@ -204,7 +254,7 @@ describe('package.json & plugin manifest contracts', () => {
     );
   });
 
-  it('verifies bin/ launchers (permissions, line endings, agy-node fallback) and 5 prebuilt dist bundles', () => {
+  it('verifies bin/ launchers (permissions, line endings, agy-node fallback) and all 7 prebuilt dist bundles', () => {
     const shLauncher = readFileSync(path.join(REPO_ROOT, 'bin/agy-pulse'), 'utf8');
     assert.equal(shLauncher.includes('\r\n'), false, 'bin/agy-pulse must use LF');
     assert.ok(shLauncher.includes('agy-node'));
@@ -224,6 +274,8 @@ describe('package.json & plugin manifest contracts', () => {
       'dist/hook-probe.cjs',
       'dist/mcp.cjs',
       'dist/cli.cjs',
+      'dist/mcp-app-cockpit.html',
+      'dist/mcp-app-card.html',
       'sidecars/pulse_cockpit/dist/server.mjs',
       'sidecars/pulse_cockpit/dist/ui.js',
     ];
@@ -235,6 +287,43 @@ describe('package.json & plugin manifest contracts', () => {
       assert.ok(
         content.includes('Copyright (c) 2026 springtian <springtian@gmail.com>'),
         `Missing SPDX MIT copyright header in ${rel}`
+      );
+    }
+
+    const hookBundle = readFileSync(path.join(REPO_ROOT, 'dist/hook-probe.cjs'), 'utf8');
+    assert.equal(hookBundle.includes('node:crypto'), false, 'D-010/L-020: hook-probe must stay crypto-free');
+
+    const htmlBudgets: Array<[string, number]> = [
+      ['dist/mcp-app-cockpit.html', 250 * 1024],
+      ['dist/mcp-app-card.html', 120 * 1024],
+    ];
+    for (const [rel, maxBytes] of htmlBudgets) {
+      const html = readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+      const byteLen = Buffer.byteLength(html, 'utf8');
+      assert.ok(byteLen < maxBytes, `${rel} exceeds byte budget: ${byteLen} >= ${maxBytes}`);
+      const withoutComments = html.replace(/<!--[\s\S]*?-->/g, '');
+      assert.equal(
+        /\bfetch\s*\(/.test(withoutComments),
+        false,
+        `${rel} must not contain fetch( calls under default-src 'none'`
+      );
+      assert.equal(/\bnew\s+Function\b/.test(withoutComments), false, `${rel} must not use new Function`);
+      assert.equal(
+        /(?<![A-Za-z0-9_$])eval\s*\(/.test(withoutComments),
+        false,
+        `${rel} must not use eval(`
+      );
+      assert.equal(
+        /<script[^>]*\bsrc=/i.test(withoutComments),
+        false,
+        `${rel} must not load external scripts`
+      );
+      assert.equal(
+        /(?:src|href)\s*=\s*["']?\s*https?:\/\//i.test(withoutComments) ||
+          /url\(\s*["']?\s*https?:\/\//i.test(withoutComments) ||
+          /@import\s+(?:url\(\s*)?["']?\s*https?:\/\//i.test(withoutComments),
+        false,
+        `${rel} must not reference external http(s) resources`
       );
     }
 
@@ -295,7 +384,7 @@ describe('runtime smoke tests: hook-probe, cli, mcp & inode-preserving installer
       encoding: 'utf8',
       env,
     }).trim();
-    assert.equal(ver, 'antigravity-pulse v0.3.0');
+    assert.equal(ver, 'antigravity-pulse v1.0.0');
 
     const statusRaw = execFileSync(
       process.execPath,
@@ -328,10 +417,61 @@ describe('runtime smoke tests: hook-probe, cli, mcp & inode-preserving installer
     assert.equal(responses.length, 3);
     assert.equal(responses[0].id, 1);
     assert.deepEqual(responses[1].result, {});
-    const tools = (responses[2].result as { tools?: Array<{ name: string }> })?.tools ?? [];
+    const tools =
+      (
+        responses[2].result as {
+          tools?: Array<{
+            name: string;
+            _meta?: {
+              ui?: { visibility?: string[]; resourceUri?: string };
+              'com.google.antigravity/ui'?: {
+                entrypoints?: Array<{ type: string; title: string; hideFloatingComposer?: boolean }>;
+              };
+            };
+          }>;
+        }
+      )?.tools ?? [];
     assert.deepEqual(
-      tools.map((t) => t.name),
-      ['pulse_status_card', 'pulse_get_compute_budget', 'pulse_set_preference']
+      tools.map((t) => t.name).sort(),
+      [
+        'pulse_app_poll_snapshot',
+        'pulse_app_set_config',
+        'pulse_get_compute_budget',
+        'pulse_open_cockpit',
+        'pulse_set_preference',
+        'pulse_status_card',
+      ]
+    );
+    const modelVisible = tools
+      .filter((t) => {
+        const vis = t._meta?.ui?.visibility;
+        return !vis || vis.includes('model');
+      })
+      .map((t) => t.name)
+      .sort();
+    assert.deepEqual(modelVisible, [
+      'pulse_get_compute_budget',
+      'pulse_open_cockpit',
+      'pulse_set_preference',
+      'pulse_status_card',
+    ]);
+    const appOnly = tools
+      .filter((t) => {
+        const vis = t._meta?.ui?.visibility;
+        return Array.isArray(vis) && vis.length === 1 && vis[0] === 'app';
+      })
+      .map((t) => t.name)
+      .sort();
+    assert.deepEqual(appOnly, ['pulse_app_poll_snapshot', 'pulse_app_set_config']);
+    const cockpitTool = tools.find((t) => t.name === 'pulse_open_cockpit');
+    const entrypoints = cockpitTool?._meta?.['com.google.antigravity/ui']?.entrypoints ?? [];
+    assert.ok(
+      entrypoints.some((ep) => ep.type === 'aux_pane' && ep.hideFloatingComposer === true),
+      'pulse_open_cockpit must define aux_pane entrypoint with hideFloatingComposer: true'
+    );
+    assert.ok(
+      entrypoints.some((ep) => ep.type === 'global'),
+      'pulse_open_cockpit must define global entrypoint'
     );
   });
 
@@ -361,7 +501,10 @@ describe('runtime smoke tests: hook-probe, cli, mcp & inode-preserving installer
 
     assert.equal(existsSync(path.join(targetDir, 'AGENTS.md')), false);
     assert.equal(existsSync(path.join(targetDir, '.agents')), false);
+    assert.equal(existsSync(path.join(targetDir, '.antigravity-plugin')), false);
     assert.equal(existsSync(path.join(targetDir, 'rules')), false);
+    assert.equal(existsSync(path.join(targetDir, 'dist/mcp-app-cockpit.html')), true);
+    assert.equal(existsSync(path.join(targetDir, 'dist/mcp-app-card.html')), true);
 
     if (process.platform !== 'win32') {
       const symlinkPath = path.join(binDir, 'agy-pulse');

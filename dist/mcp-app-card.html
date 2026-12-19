@@ -1,0 +1,446 @@
+<!-- SPDX-License-Identifier: MIT | Copyright (c) 2026 springtian <springtian@gmail.com> -->
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Model Pulse</title>
+    <style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0}</style>
+  </head>
+  <body>
+    <div id="pulse-app" class="pulse-card-app" data-view="card" data-theme-mode="auto">
+      <main id="app" class="pulse-card-main" aria-live="polite"></main>
+    </div>
+    <script>"use strict";(()=>{function N(e){let r=Number.isFinite(e)&&e>=0?e:0;return r<1e3?`${Math.round(r)}`:r<1e5?`${(r/1e3).toFixed(1).replace(/\.0$/,"")}k`:r<1e6?`${Math.round(r/1e3)}k`:`${(r/1e6).toFixed(2)}M`}function P(e,r=1){return e==null||!Number.isFinite(e)?"\u2014":`${e.toFixed(r)}%`}function $(e){if(e==null||!Number.isFinite(e))return"\u2014";if(e<=0)return"0.00%";let r=e.toFixed(2);return r==="0.00"?"0.00%":`-${r}%`}function p(e){return(e==null?"":String(e)).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;")}var G="2026-01-26";var Y=1e4,U=599;function X(e){let r=e.trim(),t=/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(r);if(t){let s=t[1],c=s.length===3?s.split("").map(u=>u+u).join(""):s,d=Number.parseInt(c.slice(0,2),16)/255,i=Number.parseInt(c.slice(2,4),16)/255,m=Number.parseInt(c.slice(4,6),16)/255;return .2126*d+.7152*i+.0722*m}let a=/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(r);if(a){let s=Number(a[1])/255,c=Number(a[2])/255,d=Number(a[3])/255;return .2126*s+.7152*c+.0722*d}return null}function Q(e,r=!1){if(e?.theme==="dark"||e?.theme==="light")return e.theme;if(e?.colorScheme==="dark"||e?.colorScheme==="light")return e.colorScheme;let t=e?.styles?.variables,a=t?.["--color-background-primary"]??t?.["--background"];if(typeof a=="string"&&a.trim()){let s=X(a);if(s!==null)return s<.45?"dark":"light"}return r?"dark":"light"}function E(e){let r={};if(!e||typeof e!="object")return r;for(let[t,a]of Object.entries(e))t.startsWith("--")&&typeof a=="string"&&a.trim()&&(r[t]=a.trim());return r}function I(e,r){let t=r??(typeof document<"u"?document:null),a=typeof window<"u"&&typeof window.matchMedia=="function"?!!window.matchMedia("(prefers-color-scheme: dark)")?.matches:!1,s=Q(e,a);if(!t)return s;let c=t.documentElement;if(c&&(c.setAttribute("data-theme",s),c.setAttribute("data-resolved-theme",s),c.style)){c.style.colorScheme=s;let m=E(e.styles?.variables);for(let[u,g]of Object.entries(m))c.style.setProperty(u,g)}let d=t.getElementById?.("pulse-app");d&&d.setAttribute("data-resolved-theme",s);let i=e.styles?.css?.fonts;if(typeof i=="string"&&i.trim()&&t.head){let m=t.getElementById?.("__mcp-host-fonts");if(m)m.textContent=i;else if(typeof t.createElement=="function"){let u=t.createElement("style");u.id="__mcp-host-fonts",u.textContent=i,t.head.appendChild(u)}}return s}function v(e){return e!==null&&typeof e=="object"&&!Array.isArray(e)}function H(e){if(v(e)){if(e.isError===!0){let r=Array.isArray(e.content)?e.content.find(t=>v(t)&&typeof t.text=="string"):void 0;throw new Error(r?.text||"MCP tool returned an error")}if("structuredContent"in e&&e.structuredContent!==void 0)return e.structuredContent;if(Array.isArray(e.content)){let r=e.content.find(t=>v(t)&&typeof t.text=="string");if(r)return JSON.parse(r.text)}}return e}function K(e,r){let t={...e??{},...r};if(e?.styles||r.styles){let a=E(e?.styles?.variables),s=E(r.styles?.variables);t.styles={...e?.styles??{},...r.styles??{},variables:{...a,...s},...e?.styles?.css||r.styles?.css?{css:{...e?.styles?.css??{},...r.styles?.css??{}}}:{}}}return t}function D(e={}){let r=e.eventWindow??(typeof window<"u"?window:null),t=e.targetOrigin??"*",a=e.requestTimeoutMs??Y,s=Math.max(1,Math.min(2,e.maxConcurrency??2)),c=e.applyHostStyles!==!1,d=1,i=!1,m=null,u=null,g=null,f=new Map,b=new Set,l=new Set,x=0,w=[],T=async()=>{if(x<s){x+=1;return}await new Promise(n=>{w.push(()=>{x+=1,n()})})},A=()=>{x=Math.max(0,x-1);let n=w.shift();n&&n()},M=n=>{if(i)throw new Error("MCP App client disposed");let o=r?.parent;if(!o||typeof o.postMessage!="function")throw new Error("MCP App host parent window unavailable");o.postMessage(n,t)},_=(n,o)=>{M({jsonrpc:"2.0",method:n,params:o})},C=(n,o)=>{let h=d++;return new Promise((k,y)=>{let R=a>0?setTimeout(()=>{f.delete(h),y(new Error(`MCP App request timed out: ${n}`))},a):null;f.set(h,{resolve:k,reject:y,timer:R});try{M({jsonrpc:"2.0",id:h,method:n,params:o})}catch(S){R!==null&&clearTimeout(R),f.delete(h),y(S instanceof Error?S:new Error(String(S)))}})},O=n=>{u=K(u,n),c&&typeof document<"u"&&I(u,document),e.onHostContextChanged?.(u);for(let o of b)o(u)},W=n=>{g=n,e.onInitialToolResult?.(n);for(let o of l)o(n)},j=n=>e.eventSource!==void 0?n.source===e.eventSource:e.enforceParentSource!==!1&&r?.parent&&r.parent!==r?n.source===r.parent:!0,F=n=>{if(i||!j(n))return;let o=n.data;if(!(!v(o)||o.jsonrpc!=="2.0")){if((typeof o.id=="number"||typeof o.id=="string")&&("result"in o||"error"in o)){let h=f.get(o.id);if(!h)return;if(f.delete(o.id),h.timer!==null&&clearTimeout(h.timer),"error"in o&&o.error!==void 0){let k=v(o.error)?o.error:null,y=typeof k?.message=="string"?k.message:"MCP App RPC error";h.reject(new Error(y))}else h.resolve(o.result);return}if(o.method==="ui/notifications/host-context-changed"&&v(o.params)){O(o.params);return}o.method==="ui/notifications/tool-result"&&v(o.params)&&W(o.params)}};return r?.addEventListener("message",F),{connect(){return m||(m=(async()=>{let n=await C("ui/initialize",{protocolVersion:G,appInfo:{name:e.appName??"model-pulse",version:e.appVersion??"1.0.0"},appCapabilities:{}}),o=v(n)?n:{};return v(o.hostContext)&&O(o.hostContext),_("ui/notifications/initialized",{}),o})()),m},async callServerTool(n,o={}){await T();try{let h=await C("tools/call",{name:n,arguments:o});return H(h)}finally{A()}},async updateModelContext(n){let o=n.length>U?n.slice(0,U):n;await C("ui/update-model-context",{content:[{type:"text",text:o}]})},sendSizeChanged(n,o){let h=Math.max(1,Math.round(Number.isFinite(n)?n:1)),k=Math.max(1,Math.round(Number.isFinite(o)?o:1));_("ui/notifications/size-changed",{width:h,height:k})},getHostContext(){return u},getLastToolResult(){return g},onHostContextChanged(n){return b.add(n),()=>{b.delete(n)}},onToolResult(n){return l.add(n),()=>{l.delete(n)}},dispose(){i=!0,r?.removeEventListener("message",F);for(let[,n]of f)n.timer!==null&&clearTimeout(n.timer),n.reject(new Error("MCP App client disposed"));f.clear(),b.clear(),l.clear(),w.length=0}}}function B(e,r){let t=r??(typeof document<"u"?document.documentElement:null);if(!t)return()=>{};let a=0,s=0,c=()=>{let i=typeof t.getBoundingClientRect=="function"?t.getBoundingClientRect():null,m=Math.max(1,Math.round(i?.width||t.scrollWidth||1)),u=Math.max(1,Math.round(t.scrollHeight||i?.height||1));if(!(m===a&&u===s)){a=m,s=u;try{e.sendSizeChanged(m,u)}catch{}}};if(c(),typeof ResizeObserver>"u")return()=>{};let d=new ResizeObserver(()=>{c()});return d.observe(t),()=>{d.disconnect()}}var J=5,z=580,Z=new Set(["apex","workhorse","fast","orchestrator","alert"]),ee={consumer_metered:"Consumer",byok_gemini_api:"BYOK",workspace_shared_team:"Teams",workspace_or_gcp_payg:"PAYG",count_metered_or_trial:"Trial"},te={byok_gemini_api:"API Key \u76F4\u8FDE\u8BA1\u8D39 \xB7 \u4E0D\u6263\u51CF\u8BA1\u5212\u914D\u989D \xB7 \u65E0\u81EA\u52A8\u56DE\u9000 \xB7 \u7B2C\u4E09\u65B9 Claude \u4E0D\u53EF\u7528",workspace_shared_team:"Google Workspace \u5171\u4EAB\u914D\u989D\u6C60\uFF08\u65E0\u6EDA\u52A8\u91CD\u7F6E\u5012\u8BA1\u65F6\uFF09",workspace_or_gcp_payg:"PAYG / Vertex \u6309 Token \u8BA1\u8D39\uFF08Shadow USD \u4F30\u7B97\uFF0C\u975E\u8D26\u5355\uFF09",count_metered_or_trial:"\u8BA1\u6570\u578B / \u8BD5\u7528\u914D\u989D \u2014 \u6309\u5269\u4F59\u6B21\u6570\u72EC\u7ACB\u8FFD\u8E2A"},re=`
+:root {
+  color-scheme: light dark;
+  --pulse-font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --pulse-font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --pulse-paper: #fffcf0;
+  --pulse-surface-base: #f2f0e5;
+  --pulse-surface-raised: #e6e4d9;
+  --pulse-line: #cecdc3;
+  --pulse-ink: #100f0f;
+  --pulse-ink-muted: #6f6e69;
+  --pulse-ink-subtle: #575653;
+  --pulse-tier-apex: #5e409d;
+  --pulse-tier-workhorse: #205ea6;
+  --pulse-tier-fast: #24837b;
+  --pulse-tier-orchestrator: #ad8301;
+  --pulse-tier-alert: #af3029;
+  --pulse-tier-apex-ink: #4b3182;
+  --pulse-tier-workhorse-ink: #184b85;
+  --pulse-tier-fast-ink: #19635d;
+  --pulse-tier-orchestrator-ink: #5c4500;
+  --pulse-tier-alert-ink: #8f241f;
+  --pulse-tier-apex-bg: rgba(94, 64, 157, 0.1);
+  --pulse-tier-workhorse-bg: rgba(32, 94, 166, 0.1);
+  --pulse-tier-fast-bg: rgba(36, 131, 123, 0.1);
+  --pulse-tier-orchestrator-bg: rgba(173, 131, 1, 0.12);
+  --pulse-tier-alert-bg: rgba(175, 48, 41, 0.11);
+  --pulse-bg: var(--color-background-primary, var(--background, var(--pulse-paper)));
+  --pulse-surface: var(--color-background-secondary, var(--card, var(--pulse-surface-base)));
+  --pulse-surface-alt: var(--color-background-tertiary, var(--muted, var(--pulse-surface-raised)));
+  --pulse-fg: var(--color-text-primary, var(--foreground, var(--pulse-ink)));
+  --pulse-muted: var(--color-text-secondary, var(--muted-foreground, var(--pulse-ink-muted)));
+  --pulse-subtle: var(--pulse-ink-subtle);
+  --pulse-border: var(--color-border-primary, var(--border, var(--pulse-line)));
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --pulse-paper: #100f0f;
+    --pulse-surface-base: #1c1b1a;
+    --pulse-surface-raised: #282726;
+    --pulse-line: #403e3c;
+    --pulse-ink: #cecdc3;
+    --pulse-ink-muted: #878580;
+    --pulse-ink-subtle: #a2a09a;
+    --pulse-tier-apex: #8b7ec8;
+    --pulse-tier-workhorse: #4385be;
+    --pulse-tier-fast: #3aa99f;
+    --pulse-tier-orchestrator: #d0a215;
+    --pulse-tier-alert: #d14d41;
+    --pulse-tier-apex-ink: #c2b9ea;
+    --pulse-tier-workhorse-ink: #8cc0ec;
+    --pulse-tier-fast-ink: #76d4cc;
+    --pulse-tier-orchestrator-ink: #f3da8b;
+    --pulse-tier-alert-ink: #f0958d;
+    --pulse-tier-apex-bg: rgba(139, 126, 200, 0.16);
+    --pulse-tier-workhorse-bg: rgba(67, 133, 190, 0.16);
+    --pulse-tier-fast-bg: rgba(58, 169, 159, 0.16);
+    --pulse-tier-orchestrator-bg: rgba(208, 162, 21, 0.16);
+    --pulse-tier-alert-bg: rgba(209, 77, 65, 0.16);
+  }
+}
+:root[data-resolved-theme="light"], [data-resolved-theme="light"] {
+  color-scheme: light;
+  --pulse-paper: #fffcf0;
+  --pulse-surface-base: #f2f0e5;
+  --pulse-surface-raised: #e6e4d9;
+  --pulse-line: #cecdc3;
+  --pulse-ink: #100f0f;
+  --pulse-ink-muted: #6f6e69;
+  --pulse-ink-subtle: #575653;
+  --pulse-tier-apex: #5e409d;
+  --pulse-tier-workhorse: #205ea6;
+  --pulse-tier-fast: #24837b;
+  --pulse-tier-orchestrator: #ad8301;
+  --pulse-tier-alert: #af3029;
+  --pulse-tier-apex-ink: #4b3182;
+  --pulse-tier-workhorse-ink: #184b85;
+  --pulse-tier-fast-ink: #19635d;
+  --pulse-tier-orchestrator-ink: #5c4500;
+  --pulse-tier-alert-ink: #8f241f;
+  --pulse-tier-apex-bg: rgba(94, 64, 157, 0.1);
+  --pulse-tier-workhorse-bg: rgba(32, 94, 166, 0.1);
+  --pulse-tier-fast-bg: rgba(36, 131, 123, 0.1);
+  --pulse-tier-orchestrator-bg: rgba(173, 131, 1, 0.12);
+  --pulse-tier-alert-bg: rgba(175, 48, 41, 0.11);
+  --pulse-bg: var(--color-background-primary, var(--background, var(--pulse-paper)));
+  --pulse-surface: var(--color-background-secondary, var(--card, var(--pulse-surface-base)));
+  --pulse-surface-alt: var(--color-background-tertiary, var(--muted, var(--pulse-surface-raised)));
+  --pulse-fg: var(--color-text-primary, var(--foreground, var(--pulse-ink)));
+  --pulse-muted: var(--color-text-secondary, var(--muted-foreground, var(--pulse-ink-muted)));
+  --pulse-border: var(--color-border-primary, var(--border, var(--pulse-line)));
+}
+:root[data-resolved-theme="dark"], [data-resolved-theme="dark"] {
+  color-scheme: dark;
+  --pulse-paper: #100f0f;
+  --pulse-surface-base: #1c1b1a;
+  --pulse-surface-raised: #282726;
+  --pulse-line: #403e3c;
+  --pulse-ink: #cecdc3;
+  --pulse-ink-muted: #878580;
+  --pulse-ink-subtle: #a2a09a;
+  --pulse-tier-apex: #8b7ec8;
+  --pulse-tier-workhorse: #4385be;
+  --pulse-tier-fast: #3aa99f;
+  --pulse-tier-orchestrator: #d0a215;
+  --pulse-tier-alert: #d14d41;
+  --pulse-tier-apex-ink: #c2b9ea;
+  --pulse-tier-workhorse-ink: #8cc0ec;
+  --pulse-tier-fast-ink: #76d4cc;
+  --pulse-tier-orchestrator-ink: #f3da8b;
+  --pulse-tier-alert-ink: #f0958d;
+  --pulse-tier-apex-bg: rgba(139, 126, 200, 0.16);
+  --pulse-tier-workhorse-bg: rgba(67, 133, 190, 0.16);
+  --pulse-tier-fast-bg: rgba(58, 169, 159, 0.16);
+  --pulse-tier-orchestrator-bg: rgba(208, 162, 21, 0.16);
+  --pulse-tier-alert-bg: rgba(209, 77, 65, 0.16);
+  --pulse-bg: var(--color-background-primary, var(--background, var(--pulse-paper)));
+  --pulse-surface: var(--color-background-secondary, var(--card, var(--pulse-surface-base)));
+  --pulse-surface-alt: var(--color-background-tertiary, var(--muted, var(--pulse-surface-raised)));
+  --pulse-fg: var(--color-text-primary, var(--foreground, var(--pulse-ink)));
+  --pulse-muted: var(--color-text-secondary, var(--muted-foreground, var(--pulse-ink-muted)));
+  --pulse-border: var(--color-border-primary, var(--border, var(--pulse-line)));
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: var(--pulse-bg) !important;
+  color: var(--pulse-fg) !important;
+  font-family: var(--pulse-font-sans);
+  font-size: 12px;
+  line-height: 1.35;
+}
+.tabular-nums { font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; }
+.card-shell {
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--pulse-border);
+  border-radius: 6px;
+  background: var(--pulse-surface);
+}
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 38px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--pulse-border);
+  background: var(--pulse-bg);
+}
+.card-brand-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.card-brand {
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  color: var(--pulse-fg);
+}
+.card-status {
+  font-size: 10.5px;
+  color: var(--pulse-muted);
+  white-space: nowrap;
+}
+.pill {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--pulse-border);
+  background: var(--pulse-surface-alt);
+  color: var(--pulse-fg);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  vertical-align: middle;
+}
+.pill-model { max-width: 165px; }
+.pill[data-tier="apex"] { border-color: var(--pulse-tier-apex); background: var(--pulse-tier-apex-bg); color: var(--pulse-tier-apex-ink); }
+.pill[data-tier="workhorse"] { border-color: var(--pulse-tier-workhorse); background: var(--pulse-tier-workhorse-bg); color: var(--pulse-tier-workhorse-ink); }
+.pill[data-tier="fast"] { border-color: var(--pulse-tier-fast); background: var(--pulse-tier-fast-bg); color: var(--pulse-tier-fast-ink); }
+.pill[data-tier="orchestrator"] { border-color: var(--pulse-tier-orchestrator); background: var(--pulse-tier-orchestrator-bg); color: var(--pulse-tier-orchestrator-ink); }
+.pill[data-tier="alert"] { border-color: var(--pulse-tier-alert); background: var(--pulse-tier-alert-bg); color: var(--pulse-tier-alert-ink); }
+.card-notice {
+  padding: 5px 10px;
+  font-size: 10.5px;
+  border-bottom: 1px solid var(--pulse-border);
+  background: var(--pulse-tier-orchestrator-bg);
+  color: var(--pulse-tier-orchestrator-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.card-tree {
+  list-style: none;
+  margin: 0;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.tree-row {
+  padding: 5px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--pulse-border);
+  border-left: 3px solid var(--pulse-tier-workhorse);
+  background: var(--pulse-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.tree-row[data-tier="apex"] { border-left-color: var(--pulse-tier-apex); }
+.tree-row[data-tier="fast"] { border-left-color: var(--pulse-tier-fast); }
+.tree-row[data-tier="orchestrator"] { border-left-color: var(--pulse-tier-orchestrator); }
+.tree-row[data-tier="alert"] { border-left-color: var(--pulse-tier-alert); }
+.tree-row-a, .tree-row-b {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.node-ident {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.phase-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+  background: var(--pulse-muted);
+}
+.phase-dot[data-active="true"] { background: var(--pulse-tier-fast); }
+.phase-dot[data-error="true"] { background: var(--pulse-tier-alert); }
+.node-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--pulse-fg);
+}
+.node-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+.node-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--pulse-subtle);
+}
+.diag-btn {
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--pulse-tier-alert);
+  background: var(--pulse-tier-alert-bg);
+  color: var(--pulse-tier-alert-ink);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.diag-btn[data-severity="warn"] {
+  border-color: var(--pulse-tier-orchestrator);
+  background: var(--pulse-tier-orchestrator-bg);
+  color: var(--pulse-tier-orchestrator-ink);
+}
+.card-more {
+  padding: 0 10px 6px;
+  font-size: 10.5px;
+  color: var(--pulse-muted);
+}
+.card-fuel-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--pulse-border);
+  background: var(--pulse-bg);
+}
+.card-fuel-grid[data-cols="2"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.fuel-cell {
+  min-width: 0;
+  padding: 4px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--pulse-border);
+  background: var(--pulse-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.fuel-label {
+  font-size: 10.5px;
+  color: var(--pulse-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fuel-value {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--pulse-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fuel-cell[data-level="alert"] .fuel-value { color: var(--pulse-tier-alert-ink); }
+.card-empty {
+  padding: 12px 10px;
+  font-size: 11.5px;
+  color: var(--pulse-muted);
+}
+@media (max-width: 460px) {
+  .card-fuel-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 380px) {
+  .card-notice { white-space: normal; line-height: 1.35; }
+  .card-fuel-hit { display: none; }
+}
+@media (forced-colors: active) {
+  .card-shell, .tree-row, .fuel-cell, .pill, .diag-btn {
+    background: Canvas;
+    color: CanvasText;
+    border-color: CanvasText;
+  }
+}
+`;function V(e){return e&&Z.has(e)?e:"workhorse"}function ne(e){return e.phase==="ERROR_OR_QUOTA"||e.routingStatus==="mismatch_or_fallback"||e.retryCount>0||e.contextWindow.level==="critical_85"}function oe(e,r){let t=e.role||e.title||e.cascadeId.slice(0,8),a=e.requestedModel.displayName||e.requestedModel.raw||"unknown",s=e.servedModel.displayName||e.servedModel.responseModel||"unknown",c=e.contextWindow.maxContextTokens>0?Math.round(e.contextWindow.pct):0,d=Math.round(e.cacheHitPct),i=r.quota?.billingRegime,m=i&&!i.showConsumerCountdowns?`\u8BA1\u8D39=${i.label||i.regime}`:r.quota?.gemini5h&&Number.isFinite(r.quota.gemini5h.remainingPct)?`5h\u4F59\u91CF=${r.quota.gemini5h.remainingPct.toFixed(1)}%`:"5h\u4F59\u91CF=\u2014",u=`Model Pulse \u8BCA\u65AD \xB7 ${t} (${e.cascadeId.slice(0,8)}) \xB7 \u9636\u6BB5=${e.phase} \xB7 \u8BF7\u6C42=${a} -> \u5B9E\u8FD4=${s} (${e.routingStatus}) \xB7 \u91CD\u8BD5=${e.retryCount} \xB7 CTX=${c}% \xB7 Cache=${d}% \xB7 ${m}`;return u.length>z?u.slice(0,z):u}function se(e){let r=[],t=new Set;e.activeNode&&(r.push(e.activeNode),t.add(e.activeNode.cascadeId));for(let s of e.treeNodes??[])t.has(s.cascadeId)||(r.push(s),t.add(s.cascadeId));let a=r.slice(0,J);return{visible:a,hiddenCount:Math.max(0,r.length-a.length)}}function ae(e){let r=0;for(let t of e)r+=(Number.isFinite(t.tokens.inputTokens)?t.tokens.inputTokens:0)+(Number.isFinite(t.tokens.cacheReadTokens)?t.tokens.cacheReadTokens:0)+(Number.isFinite(t.tokens.outputTokens)?t.tokens.outputTokens:0);return r}function ie(e){let r=e.quota,t=r?.billingRegime,a=e.treeNodes?.length?e.treeNodes:e.activeNode?[e.activeNode]:[];if(t&&!t.showConsumerCountdowns){let u=ae(a),g="Billing Regime",f=t.label;if(t.regime==="byok_gemini_api")g="API Key",f="\u65E0\u8BA1\u5212\u56DE\u9000";else if(t.regime==="count_metered_or_trial"){let b=r?.buckets?.find(l=>typeof l.remainingAmount=="number"&&Number.isFinite(l.remainingAmount));g="Trial / Count",f=b?`${b.remainingAmount} remaining`:"Quota info unavailable"}else t.regime==="workspace_shared_team"?(g="Teams Pool",f="\u5171\u4EAB\u914D\u989D"):t.regime==="workspace_or_gcp_payg"&&(g="PAYG / Vertex",f="\u6309\u91CF\u8BA1\u8D39");return`
+      <div class="card-fuel-grid tabular-nums" data-cols="2" data-regime="${p(t.regime)}">
+        <div class="fuel-cell">
+          <span class="fuel-label">${p(g)}</span>
+          <span class="fuel-value">${p(f)}</span>
+        </div>
+        <div class="fuel-cell">
+          <span class="fuel-label">Tree Tokens</span>
+          <span class="fuel-value">${p(N(u))} tok</span>
+        </div>
+      </div>
+    `}let s=r?.gemini5h,c=r?.geminiWeekly,d=r?.thirdParty5h,i=e.activeNode?Math.round(e.activeNode.cacheHitPct):null,m=$(r?.treeNetDelta5hPct??null);return`
+    <div class="card-fuel-grid tabular-nums" data-cols="4">
+      <div class="fuel-cell" data-level="${s?.isLowAlert?"alert":"normal"}">
+        <span class="fuel-label">Gemini 5h</span>
+        <span class="fuel-value">${p(s?`${P(s.remainingPct,1)}`:"\u2014")}</span>
+      </div>
+      <div class="fuel-cell" data-level="${c?.isLowAlert?"alert":"normal"}">
+        <span class="fuel-label">Gemini Wk</span>
+        <span class="fuel-value">${p(c?`${P(c.remainingPct,1)}`:"\u2014")}</span>
+      </div>
+      <div class="fuel-cell" data-level="${d?.isLowAlert?"alert":"normal"}">
+        <span class="fuel-label">Claude 5h</span>
+        <span class="fuel-value">${p(d?`${P(d.remainingPct,1)}`:"\u2014")}</span>
+      </div>
+      <div class="fuel-cell">
+        <span class="fuel-label">\u03945h<span class="card-fuel-hit">${i!==null?` \xB7 Hit ${i}%`:""}</span></span>
+        <span class="fuel-value">${p(m)}</span>
+      </div>
+    </div>
+  `}function le(e,r){if(!e)return`
+      <div class="card-shell">
+        <header class="card-head">
+          <div class="card-brand-wrap"><span class="card-brand">Model Pulse</span></div>
+          <span class="card-status">Waiting\u2026</span>
+        </header>
+        <div class="card-empty">\u7B49\u5F85\u6A21\u578B\u9065\u6D4B\u5FEB\u7167\u2026</div>
+      </div>
+    `;let t=e.quota?.billingRegime,a=t&&t.regime!=="consumer_metered"?`<span class="pill" data-tier="orchestrator" data-regime="${p(t.regime)}">${p(ee[t.regime]??"Plan")}</span>`:"",s=t?t.showConsumerCountdowns:!0,c=V(e.activeNode?.servedModel.tier),d=e.activeNode?.servedModel.displayName||(e.hostConnected?"Idle":"Offline"),i=t&&t.regime!=="consumer_metered"?`<div class="card-notice" data-regime="${p(t.regime)}">${p(te[t.regime])}</div>`:"",{visible:m,hiddenCount:u}=se(e),g=m.length>0?`<ul class="card-tree">${m.map(l=>{let x=V(l.servedModel.tier),w=l.role||l.title||l.cascadeId.slice(0,8),T=l.phase!=="IDLE"&&l.phase!=="ERROR_OR_QUOTA",A=l.phase==="ERROR_OR_QUOTA",M=l.retryCount>0?`<span class="pill" data-tier="alert">Retry \xD7${l.retryCount}</span>`:l.routingStatus==="mismatch_or_fallback"?'<span class="pill" data-tier="alert">Fallback</span>':"",_=l.contextWindow.maxContextTokens>0?`${Math.round(l.contextWindow.pct)}%`:"\u2014",C=ne(l)?`<button type="button" class="diag-btn" data-action="card-attach-diag" data-node-id="${p(l.cascadeId)}" data-severity="${l.phase==="ERROR_OR_QUOTA"||l.routingStatus==="mismatch_or_fallback"?"alert":"warn"}">+ \u9644\u52A0\u8BCA\u65AD</button>`:"";return`
+              <li class="tree-row" data-tier="${x}">
+                <div class="tree-row-a">
+                  <div class="node-ident">
+                    <span class="phase-dot" data-active="${T?"true":"false"}" data-error="${A?"true":"false"}"></span>
+                    <span class="node-title" title="${p(w)}">${p(w)}</span>
+                  </div>
+                  <div class="node-badges">
+                    <span class="pill pill-model" data-tier="${x}" title="${p(l.servedModel.displayName)}">${p(l.servedModel.displayName)}</span>
+                    ${M}
+                  </div>
+                </div>
+                <div class="tree-row-b tabular-nums">
+                  <div class="node-metrics">
+                    <span>CTX ${p(_)}</span>
+                    <span>Cache ${Math.round(l.cacheHitPct)}%</span>
+                    <span>Out ${p(N(l.tokens.outputTokens))}</span>
+                    ${s&&l.deltaQuota5hPct!==null?`<span>${p($(l.deltaQuota5hPct))}</span>`:""}
+                  </div>
+                  ${C}
+                </div>
+              </li>
+            `}).join("")}</ul>`:`<div class="card-empty">${p(e.summary||"\u5F53\u524D\u65E0\u6D3B\u8DC3\u4F1A\u8BDD\u8282\u70B9\u3002")}</div>`,f=[];u>0&&f.push(`+${u} more`),r&&f.push(r);let b=f.length>0?`<div class="card-more">${p(f.join(" \xB7 "))}</div>`:"";return`
+    <div class="card-shell" data-testid="mcp-app-card">
+      <header class="card-head">
+        <div class="card-brand-wrap">
+          <span class="card-brand">Model Pulse</span>
+          ${a}
+          <span class="card-status">${e.hostConnected?"\u25CF Live":"\u25CB Offline"}</span>
+        </div>
+        <span class="pill pill-model" data-tier="${c}" title="${p(d)}">${p(d)}</span>
+      </header>
+      ${i}
+      ${g}
+      ${b}
+      ${ie(e)}
+    </div>
+  `}function ce(){if(document.getElementById("pulse-card-style"))return;let e=document.createElement("style");e.id="pulse-card-style",e.textContent=re,document.head.appendChild(e)}function ue(e){if(!e)return null;try{let r=H(e);if(r&&typeof r=="object"&&r.kind==="pulse_status_card")return r}catch{}return null}function q(){ce();let e=document.getElementById("app")??document.body,r=typeof window<"u"&&typeof window.matchMedia=="function"?window.matchMedia("(prefers-color-scheme: dark)").matches:!1;document.documentElement.setAttribute("data-resolved-theme",r?"dark":"light");let t=null,a=null,s=D({appName:"model-pulse-card",appVersion:"1.0.0"}),c=()=>{e.innerHTML=le(t,a)};e.addEventListener("click",d=>{let i=d.target?.closest('[data-action="card-attach-diag"]');if(!i||!t)return;let m=i.getAttribute("data-node-id"),u=t.activeNode?[t.activeNode,...t.treeNodes??[]]:[...t.treeNodes??[]],g=m?u.find(l=>l.cascadeId===m):void 0;if(!g)return;let b=`[${g.role||g.title||g.cascadeId.slice(0,8)}] ${oe(g,t)}`;s.updateModelContext(b).then(()=>{a="\u5DF2\u9644\u52A0\u8BCA\u65AD",c()}).catch(()=>{a="\u8BCA\u65AD\u9644\u52A0\u5931\u8D25",c()})}),s.onHostContextChanged(d=>{I(d,document)}),s.onToolResult(d=>{let i=ue(d);i&&(t=i,a=null,(i.theme==="light"||i.theme==="dark")&&document.documentElement.setAttribute("data-resolved-theme",i.theme),c())}),c(),B(s,e),s.connect().catch(()=>{})}typeof document<"u"&&typeof window<"u"&&(document.readyState==="loading"?document.addEventListener("DOMContentLoaded",q):q());})();
+</script>
+  </body>
+</html>

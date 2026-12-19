@@ -14,5 +14,8 @@ Thumbs.db
 .env.*
 !.env.example
 
+# Track B Marketplace packaging output (regenerated via npm run pack:marketplace)
+.marketplace-dist/
+
 # IMPORTANT (D-005): Never ignore dist/ or sidecars/pulse_cockpit/dist/.
 # Prebuilt bundles remain tracked in git for zero-install deployment via node / agy-node.

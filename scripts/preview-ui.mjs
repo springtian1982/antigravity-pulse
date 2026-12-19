@@ -2812,7 +2812,7 @@ const server = http.createServer((req, res) => {
     res.end(
       JSON.stringify({
         ok: true,
-        version: '0.3.0',
+        version: '1.0.0',
         preview: true,
         scenario: effectiveScenario,
       })

@@ -43,16 +43,16 @@
   --pulse-tier-orchestrator-bg: rgba(173, 131, 1, 0.12);
   --pulse-tier-alert-bg: rgba(175, 48, 41, 0.11);
 
-  /* Host Sidecar SDK Variables -> Flexoki Fallbacks */
-  --pulse-bg: var(--background, var(--pulse-paper));
-  --pulse-surface: var(--card, var(--secondary, var(--pulse-surface-base)));
-  --pulse-surface-alt: var(--muted, var(--pulse-surface-raised));
-  --pulse-fg: var(--foreground, var(--pulse-ink));
-  --pulse-muted: var(--muted-foreground, var(--muted, var(--pulse-ink-muted)));
+  /* Host SEP-1865 + Sidecar SDK Variables -> Flexoki Fallbacks */
+  --pulse-bg: var(--color-background-primary, var(--background, var(--pulse-paper)));
+  --pulse-surface: var(--color-background-secondary, var(--card, var(--secondary, var(--pulse-surface-base))));
+  --pulse-surface-alt: var(--color-background-tertiary, var(--muted, var(--pulse-surface-raised)));
+  --pulse-fg: var(--color-text-primary, var(--foreground, var(--pulse-ink)));
+  --pulse-muted: var(--color-text-secondary, var(--muted-foreground, var(--muted, var(--pulse-ink-muted))));
   --pulse-subtle-ink: var(--pulse-ink-subtle);
-  --pulse-border: var(--border, var(--pulse-line));
-  --pulse-accent: var(--primary, var(--pulse-tier-workhorse));
-  --pulse-critical: var(--destructive, var(--pulse-tier-alert));
+  --pulse-border: var(--color-border-primary, var(--border, var(--pulse-line)));
+  --pulse-accent: var(--color-text-info, var(--primary, var(--pulse-tier-workhorse)));
+  --pulse-critical: var(--color-text-danger, var(--destructive, var(--pulse-tier-alert)));
 
   --pulse-tier-color: var(--pulse-accent);
   --pulse-radius-sm: 4px;
@@ -154,15 +154,15 @@
   --pulse-tier-orchestrator-bg: rgba(173, 131, 1, 0.12);
   --pulse-tier-alert-bg: rgba(175, 48, 41, 0.11);
 
-  --pulse-bg: var(--background, var(--pulse-paper));
-  --pulse-surface: var(--card, var(--secondary, var(--pulse-surface-base)));
-  --pulse-surface-alt: var(--muted, var(--pulse-surface-raised));
-  --pulse-fg: var(--foreground, var(--pulse-ink));
-  --pulse-muted: var(--muted-foreground, var(--muted, var(--pulse-ink-muted)));
+  --pulse-bg: var(--color-background-primary, var(--background, var(--pulse-paper)));
+  --pulse-surface: var(--color-background-secondary, var(--card, var(--secondary, var(--pulse-surface-base))));
+  --pulse-surface-alt: var(--color-background-tertiary, var(--muted, var(--pulse-surface-raised)));
+  --pulse-fg: var(--color-text-primary, var(--foreground, var(--pulse-ink)));
+  --pulse-muted: var(--color-text-secondary, var(--muted-foreground, var(--muted, var(--pulse-ink-muted))));
   --pulse-subtle-ink: var(--pulse-ink-subtle);
-  --pulse-border: var(--border, var(--pulse-line));
-  --pulse-accent: var(--primary, var(--pulse-tier-workhorse));
-  --pulse-critical: var(--destructive, var(--pulse-tier-alert));
+  --pulse-border: var(--color-border-primary, var(--border, var(--pulse-line)));
+  --pulse-accent: var(--color-text-info, var(--primary, var(--pulse-tier-workhorse)));
+  --pulse-critical: var(--color-text-danger, var(--destructive, var(--pulse-tier-alert)));
 }
 
 :root[data-resolved-theme="dark"],
@@ -195,15 +195,15 @@
   --pulse-tier-orchestrator-bg: rgba(208, 162, 21, 0.16);
   --pulse-tier-alert-bg: rgba(209, 77, 65, 0.16);
 
-  --pulse-bg: var(--background, var(--pulse-paper));
-  --pulse-surface: var(--card, var(--secondary, var(--pulse-surface-base)));
-  --pulse-surface-alt: var(--muted, var(--pulse-surface-raised));
-  --pulse-fg: var(--foreground, var(--pulse-ink));
-  --pulse-muted: var(--muted-foreground, var(--muted, var(--pulse-ink-muted)));
+  --pulse-bg: var(--color-background-primary, var(--background, var(--pulse-paper)));
+  --pulse-surface: var(--color-background-secondary, var(--card, var(--secondary, var(--pulse-surface-base))));
+  --pulse-surface-alt: var(--color-background-tertiary, var(--muted, var(--pulse-surface-raised)));
+  --pulse-fg: var(--color-text-primary, var(--foreground, var(--pulse-ink)));
+  --pulse-muted: var(--color-text-secondary, var(--muted-foreground, var(--muted, var(--pulse-ink-muted))));
   --pulse-subtle-ink: var(--pulse-ink-subtle);
-  --pulse-border: var(--border, var(--pulse-line));
-  --pulse-accent: var(--primary, var(--pulse-tier-workhorse));
-  --pulse-critical: var(--destructive, var(--pulse-tier-alert));
+  --pulse-border: var(--color-border-primary, var(--border, var(--pulse-line)));
+  --pulse-accent: var(--color-text-info, var(--primary, var(--pulse-tier-workhorse)));
+  --pulse-critical: var(--color-text-danger, var(--destructive, var(--pulse-tier-alert)));
 }
 
 /* ==========================================================================
@@ -922,19 +922,22 @@ button:focus-visible,
 .pulse-hero-phase-row,
 .pulse-hero-model-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px 6px;
   min-width: 0;
 }
 
 .pulse-hero-phase-left,
 .pulse-hero-model-left {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
+  gap: 3px 5px;
   flex: 1 1 auto;
   min-width: 0;
+  max-width: 100%;
 }
 
 .pulse-hero-phase-label {
@@ -953,6 +956,7 @@ button:focus-visible,
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+  max-width: 100%;
 }
 
 .pulse-hero-model-id {
@@ -1256,6 +1260,14 @@ button:focus-visible,
     gap: 4px;
   }
 
+  .pulse-node-title {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    line-height: 1.25;
+  }
+
   .pulse-node-actions {
     flex: 0 0 auto;
     max-width: 100%;
@@ -1287,7 +1299,9 @@ button:focus-visible,
   }
 
   .pulse-deprecation-badge {
-    max-width: 140px;
+    flex: 0 0 auto;
+    max-width: none;
+    white-space: nowrap;
   }
 
   .pulse-split-ledger-row {
@@ -1622,17 +1636,19 @@ button:focus-visible,
 
 .pulse-fleet-project-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px 6px;
   min-width: 0;
 }
 
 .pulse-fleet-project-ident {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  flex: 1 1 auto;
+  gap: 3px 6px;
+  flex: 1 1 160px;
   min-width: 0;
 }
 
@@ -1645,6 +1661,7 @@ button:focus-visible,
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+  max-width: 100%;
 }
 
 .pulse-fleet-tree-list,
@@ -1901,7 +1918,7 @@ button:focus-visible,
 
 .pulse-fleet-quota-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 6px;
   min-width: 0;
 }
@@ -2005,13 +2022,19 @@ button:focus-visible,
 }
 
 .pulse-deprecation-badge {
-  flex: 0 1 auto;
-  max-width: 140px;
+  flex: 0 0 auto;
+  max-width: none;
   min-width: 0;
-  overflow: hidden;
+  white-space: nowrap;
   border-color: var(--pulse-tier-orchestrator);
   background: var(--pulse-tier-orchestrator-bg);
   color: var(--pulse-tier-orchestrator-ink);
+}
+
+.pulse-deprecation-badge .pulse-btn-label {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: nowrap;
 }
 
 .pulse-popover-deprecation {
@@ -2134,6 +2157,14 @@ button:focus-visible,
   .pulse-node-identity {
     flex: 1 1 100%;
     gap: 4px;
+  }
+
+  .pulse-node-title {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    line-height: 1.25;
   }
 
   .pulse-node-actions {
@@ -2444,6 +2475,87 @@ button:focus-visible,
 }
 
 /* ==========================================================================
+   Wave 4 MCP Apps: View Switcher Pill & Click-Only Diagnostic Action
+   ========================================================================== */
+
+.pulse-view-switcher {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--pulse-radius-sm);
+  border: 1px solid var(--pulse-border);
+  background: var(--pulse-surface-alt);
+}
+
+.pulse-view-switcher-btn {
+  flex: 0 0 auto;
+  min-height: 20px;
+  padding: 1px 6px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--pulse-subtle-ink, var(--pulse-muted));
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pulse-view-switcher-btn:hover {
+  color: var(--pulse-fg);
+}
+
+.pulse-view-switcher-btn[aria-pressed="true"] {
+  background: var(--pulse-bg);
+  color: var(--pulse-tier-workhorse-ink);
+  box-shadow: 0 1px 2px rgba(16, 15, 15, 0.08);
+}
+
+.pulse-node-diag-row {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  min-width: 0;
+  margin-top: 2px;
+}
+
+.pulse-attach-diag-btn {
+  min-height: 24px;
+  height: 24px;
+  padding: 1px 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border-radius: 999px;
+  border: 1px solid var(--pulse-tier-alert);
+  background: var(--pulse-tier-alert-bg);
+  color: var(--pulse-tier-alert-ink);
+}
+
+.pulse-attach-diag-btn[data-severity="warn"],
+.pulse-attach-diag-btn[data-severity="orchestrator"] {
+  border-color: var(--pulse-tier-orchestrator);
+  background: var(--pulse-tier-orchestrator-bg);
+  color: var(--pulse-tier-orchestrator-ink);
+}
+
+@media (max-width: 420px) {
+  .pulse-topbar .pulse-tab,
+  .pulse-topbar [role="tab"] {
+    padding: 5px 7px;
+    font-size: 11px;
+  }
+
+  .pulse-attach-diag-btn {
+    height: 24px;
+    min-height: 24px;
+    padding: 1px 7px;
+  }
+}
+
+/* ==========================================================================
    Responsive Breakpoints (340px-480px Aux Pane vs >=640px Fleet Radar)
    ========================================================================== */
 
@@ -2552,7 +2664,9 @@ button:focus-visible,
 
   .pulse-relay-slot[data-active="true"],
   .pulse-role-badge,
-  .pulse-fleet-sort-group button[aria-pressed="true"] {
+  .pulse-fleet-sort-group button[aria-pressed="true"],
+  .pulse-view-switcher-btn[aria-pressed="true"],
+  .pulse-attach-diag-btn {
     background: Canvas;
     color: ButtonText;
     border: 1px solid Highlight;

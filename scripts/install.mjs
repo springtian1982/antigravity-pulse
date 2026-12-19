@@ -123,11 +123,20 @@ function writeAtomicBuffer(destPath, buffer, mode) {
   }
 }
 
+const EXCLUDED_TRACK_A_PREFIXES = ['.antigravity-plugin', '.agents', 'rules', 'AGENTS.md'];
+
+function isExcludedFromTrackA(relPath) {
+  const posix = relPath.split(path.sep).join('/').replace(/^\/+/, '');
+  return EXCLUDED_TRACK_A_PREFIXES.some(
+    (prefix) => posix === prefix || posix.startsWith(`${prefix}/`)
+  );
+}
+
 function collectFilesFromAllowlist(repoRoot, allowlist) {
   const files = [];
   for (const entry of allowlist) {
     const cleanRel = entry.replace(/\/+$/, '');
-    if (!cleanRel) continue;
+    if (!cleanRel || isExcludedFromTrackA(cleanRel)) continue;
     const absPath = path.join(repoRoot, cleanRel);
     if (!existsSync(absPath)) continue;
     const st = statSync(absPath);
@@ -139,13 +148,15 @@ function collectFilesFromAllowlist(repoRoot, allowlist) {
         const current = stack.pop();
         for (const item of readdirSync(current, { withFileTypes: true })) {
           const itemAbs = path.join(current, item.name);
+          const itemRel = path.relative(repoRoot, itemAbs);
+          if (isExcludedFromTrackA(itemRel)) continue;
           if (item.isDirectory()) {
             stack.push(itemAbs);
           } else if (item.isFile()) {
             const itemStat = statSync(itemAbs);
             files.push({
               absPath: itemAbs,
-              relPath: path.relative(repoRoot, itemAbs),
+              relPath: itemRel,
               mode: itemStat.mode,
             });
           }
@@ -254,10 +265,11 @@ function main() {
     const buf = readFileSync(file.absPath);
     const posixRel = file.relPath.split(path.sep).join('/');
     const shouldExec =
-      posixRel === 'bin/agy-pulse' ||
-      posixRel === 'dist/cli.cjs' ||
-      posixRel === 'dist/mcp.cjs' ||
-      (file.mode & 0o111) !== 0;
+      !posixRel.endsWith('.html') &&
+      (posixRel === 'bin/agy-pulse' ||
+        posixRel === 'dist/cli.cjs' ||
+        posixRel === 'dist/mcp.cjs' ||
+        (file.mode & 0o111) !== 0);
     writeAtomicBuffer(destPath, buf, shouldExec ? 0o755 : 0o644);
   }
 

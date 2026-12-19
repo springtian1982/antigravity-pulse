@@ -62,6 +62,9 @@
   }
 
   // src/ui/fleet-view.ts
+  function renderFleetViewSwitcherHtml(activeView) {
+    return `<div class="pulse-view-switcher" role="group" aria-label="View switch" data-testid="view-switcher"><button type="button" class="pulse-view-switcher-btn" data-action="switch-view" data-view-target="hud" aria-pressed="${activeView === "hud" ? "true" : "false"}">HUD</button><button type="button" class="pulse-view-switcher-btn" data-action="switch-view" data-view-target="fleet" aria-pressed="${activeView === "fleet" ? "true" : "false"}">Fleet</button></div>`;
+  }
   var UUID_RE = /^[0-9a-f-]{36}$/i;
   var VALID_TIERS = /* @__PURE__ */ new Set(["apex", "workhorse", "fast", "orchestrator", "alert"]);
   var BILLING_BADGE_LABELS = {
@@ -191,7 +194,7 @@
     const delta = Math.max(0, nowMs - snapshotReceivedAtMs);
     return base + delta;
   }
-  function renderHeadlineHtml(snapshot) {
+  function renderHeadlineHtml(snapshot, viewSwitcherHtml) {
     const { runningRoots, runningSubagents, totalRunningNodes, modelHistogram } = snapshot.activeHeadline;
     const isBusy = totalRunningNodes > 0;
     const headlineText = isBusy ? `\u{1F525} \u6D3B\u8DC3\u7B97\u529B: ${runningRoots} \u4E3B\u4F1A\u8BDD + ${runningSubagents} \u5B50\u4EE3\u7406` : "\u{1F4A4} \u5F53\u524D\u65E0\u8FD0\u884C\u4E2D\u4F1A\u8BDD";
@@ -212,6 +215,7 @@
           <strong class="pulse-fleet-headline-text" data-testid="fleet-headline-summary">${escapeHtml(headlineText)}</strong>
         </div>
         <div class="pulse-fleet-headline-right tabular-nums">
+          ${viewSwitcherHtml}
           <span class="pulse-pill ${isBusy ? `pulse-tier-${countPillTier}` : ""}" ${isBusy ? `data-tier="${countPillTier}"` : ""} data-testid="fleet-total-active">${totalRunningNodes} active</span>
           <span class="pulse-topbar-status" data-testid="fleet-connection-status">${snapshot.hostConnected ? "\u25CF LS Live" : "\u25CB Offline"}</span>
         </div>
@@ -472,6 +476,7 @@
     const scrollEl = root.querySelector(".pulse-fleet-scroll");
     const gridEl = root.querySelector(".pulse-fleet-grid");
     const fuelSlot = root.querySelector('[data-slot="fleet-fuel"]');
+    const viewSwitcherHtml = bindings.onSwitchView ? renderFleetViewSwitcherHtml(bindings.activeView ?? "fleet") : "";
     const onRootClick = (ev) => {
       const actionEl = ev.target?.closest("[data-action]");
       if (!actionEl) {
@@ -496,6 +501,13 @@
         const sort = actionEl.getAttribute("data-sort");
         if (sort === "quota" || sort === "usd") {
           bindings.onSetBurnerSortMode?.(sort);
+        }
+        return;
+      }
+      if (action === "switch-view") {
+        const targetView = actionEl.getAttribute("data-view-target");
+        if (targetView === "hud" || targetView === "fleet") {
+          bindings.onSwitchView?.(targetView);
         }
       }
     };
@@ -543,7 +555,7 @@
           </div>
         ` : renderFleetBillingStatusCardHtml(billingRegime, snapshot);
         gridEl.innerHTML = `
-        ${renderHeadlineHtml(snapshot)}
+        ${renderHeadlineHtml(snapshot, viewSwitcherHtml)}
         <section class="pulse-fleet-col-projects" data-testid="fleet-projects">
           <div class="pulse-section-head">
             <h2 class="pulse-section-title">Cross-Project Matrix (${snapshot.projects.length})</h2>
@@ -591,7 +603,10 @@
       showLoading(message = "\u6B63\u5728\u52A0\u8F7D Pulse Fleet \u9065\u6D4B\u4FA7\u8F66\u2026") {
         gridEl.innerHTML = `
         <section class="pulse-hero pulse-fleet-headline" data-testid="fleet-headline">
-          <h1 class="pulse-fleet-h1">Pulse Fleet</h1>
+          <div class="pulse-fleet-headline-top">
+            <h1 class="pulse-fleet-h1">Pulse Fleet</h1>
+            ${viewSwitcherHtml}
+          </div>
           <p class="pulse-empty-note">${escapeHtml(message)}</p>
         </section>
       `;
@@ -599,7 +614,10 @@
       showError(message) {
         gridEl.innerHTML = `
         <section class="pulse-hero pulse-fleet-headline" data-testid="fleet-headline">
-          <h1 class="pulse-fleet-h1">Pulse Fleet</h1>
+          <div class="pulse-fleet-headline-top">
+            <h1 class="pulse-fleet-h1">Pulse Fleet</h1>
+            ${viewSwitcherHtml}
+          </div>
           <aside class="pulse-banner pulse-tier-alert" data-tier="alert" role="alert">${escapeHtml(message)}</aside>
         </section>
       `;
@@ -921,6 +939,52 @@
   }
 
   // src/ui/hud-view.ts
+  var MAX_DIAGNOSTIC_TEXT_CHARS = 580;
+  function isAbnormalNode(node) {
+    return node.phase === "ERROR_OR_QUOTA" || node.routingStatus === "mismatch_or_fallback" || node.retryCount > 0 || node.contextWindow.level === "critical_85";
+  }
+  function formatQuotaDiagnosticClause(snapshot) {
+    const regime = snapshot.quota.billingRegime;
+    if (regime && !regime.showConsumerCountdowns) {
+      return `\u8BA1\u8D39=${regime.label || regime.regime}`;
+    }
+    if (snapshot.quota.gemini5h && Number.isFinite(snapshot.quota.gemini5h.remainingPct)) {
+      return `5h\u4F59\u91CF=${snapshot.quota.gemini5h.remainingPct.toFixed(1)}%`;
+    }
+    return "5h\u4F59\u91CF=\u2014";
+  }
+  function clipDiagnosticText(text) {
+    return text.length > MAX_DIAGNOSTIC_TEXT_CHARS ? text.slice(0, MAX_DIAGNOSTIC_TEXT_CHARS) : text;
+  }
+  function formatNodeDiagnosticText(node, snapshot) {
+    const label = node.role || node.title || node.cascadeId.slice(0, 8);
+    const cidShort = node.cascadeId.slice(0, 8);
+    const req = node.requestedModel.displayName || node.requestedModel.raw || "unknown";
+    const served = node.servedModel.displayName || node.servedModel.responseModel || "unknown";
+    const ctxPct = node.contextWindow.maxContextTokens > 0 ? Math.round(node.contextWindow.pct) : 0;
+    const cachePct = Math.round(node.cacheHitPct);
+    const quotaClause = formatQuotaDiagnosticClause(snapshot);
+    return clipDiagnosticText(
+      `Model Pulse \u8BCA\u65AD \xB7 ${label} (${cidShort}) \xB7 \u9636\u6BB5=${node.phase} \xB7 \u8BF7\u6C42=${req} -> \u5B9E\u8FD4=${served} (${node.routingStatus}) \xB7 \u91CD\u8BD5=${node.retryCount} \xB7 CTX=${ctxPct}% \xB7 Cache=${cachePct}% \xB7 ${quotaClause}`
+    );
+  }
+  function formatTurnDiagnosticText(turn, snapshot) {
+    const label = turn.role || turn.cascadeTitle || `Turn #${turn.turnIndex}`;
+    const cidShort = (turn.cascadeId || "").slice(0, 8) || "turn";
+    const phase = turn.turnFinOps?.isStrictApexOverthinking ? "OVERTHINKING_80" : "OVERTHINKING";
+    const req = turn.requestedLabel || "unknown";
+    const served = turn.servedModelDisplayName || turn.responseModel || "unknown";
+    const routing = turn.transitionKind && turn.transitionKind !== "none" ? turn.transitionKind : turn.routingChangedFromPrevTurn ? "routed" : "matched";
+    const ctxPct = turn.contextMaxTokens > 0 ? Math.round(turn.contextPct) : 0;
+    const cachePct = Math.round(turn.cacheHitPct);
+    const quotaClause = formatQuotaDiagnosticClause(snapshot);
+    return clipDiagnosticText(
+      `Model Pulse \u8BCA\u65AD \xB7 ${label} (${cidShort}) \xB7 \u9636\u6BB5=${phase} \xB7 \u8BF7\u6C42=${req} -> \u5B9E\u8FD4=${served} (${routing}) \xB7 \u91CD\u8BD5=${turn.retryCount} \xB7 CTX=${ctxPct}% \xB7 Cache=${cachePct}% \xB7 ${quotaClause}`
+    );
+  }
+  function renderViewSwitcherHtml(activeView) {
+    return `<div class="pulse-view-switcher" role="group" aria-label="View switch" data-testid="view-switcher"><button type="button" class="pulse-view-switcher-btn" data-action="switch-view" data-view-target="hud" aria-pressed="${activeView === "hud" ? "true" : "false"}">HUD</button><button type="button" class="pulse-view-switcher-btn" data-action="switch-view" data-view-target="fleet" aria-pressed="${activeView === "fleet" ? "true" : "false"}">Fleet</button></div>`;
+  }
   var UUID_RE2 = /^[0-9a-f-]{36}$/i;
   var TAB_ORDER = ["overview", "timeline", "quota"];
   var ACTIVE_PHASES = /* @__PURE__ */ new Set([
@@ -1430,7 +1494,7 @@
     </div>
   `;
   }
-  function renderNodeCardHtml(node, sortMode, openPopoverNodeId, nowMs, snapshotReceivedAtMs, showConsumerCountdowns) {
+  function renderNodeCardHtml(node, sortMode, openPopoverNodeId, nowMs, snapshotReceivedAtMs, showConsumerCountdowns, canAttachDiag) {
     const boundedDepth = sortMode === "topology-tree" ? Math.min(Math.max(0, node.depth), 3) : 0;
     const isSelectedPopover = openPopoverNodeId === node.cascadeId;
     const nodeTier = sanitizeTier2(node.servedModel.tier);
@@ -1438,6 +1502,7 @@
     const kindPill = node.kind === "swarm_member" ? "Swarm" : node.kind === "workflow" ? "Workflow" : node.typeName || (node.kind === "subagent" ? "Subagent" : "");
     const totalIn = node.tokens.inputTokens + node.tokens.cacheReadTokens;
     const canJump = UUID_RE2.test(node.cascadeId);
+    const diagBtnHtml = canAttachDiag && isAbnormalNode(node) ? `<div class="pulse-node-diag-row"><button type="button" class="pulse-btn-compact pulse-attach-diag-btn" data-action="attach-diagnostics" data-diag-kind="node" data-node-id="${escapeHtml(node.cascadeId)}" data-severity="${node.phase === "ERROR_OR_QUOTA" || node.routingStatus === "mismatch_or_fallback" ? "alert" : "warn"}" title="\u9644\u52A0\u8282\u70B9\u8BCA\u65AD\u5230\u4E0B\u4E00\u6761\u6D88\u606F"><span class="pulse-btn-label">+ \u9644\u52A0\u8BCA\u65AD</span></button></div>` : "";
     return `
     <article class="pulse-node-card pulse-tier-${nodeTier}" data-tier="${nodeTier}" data-node-id="${escapeHtml(node.cascadeId)}" style="--pulse-depth: ${boundedDepth}">
       <div class="pulse-node-row-1">
@@ -1469,10 +1534,11 @@
         <span>Out ${escapeHtml(formatTokensCompact(node.tokens.outputTokens))} (Think ${escapeHtml(formatTokensCompact(node.tokens.thinkingOutputTokens))})</span>
         ${showConsumerCountdowns ? `<span>\u0394Quota ${escapeHtml(formatDeltaQuotaPct(node.deltaQuota5hPct))}</span>` : ""}
       </div>
+      ${diagBtnHtml}
     </article>
   `;
   }
-  function renderOverviewPanelHtml(snapshot, uiState, nowMs, snapshotReceivedAtMs) {
+  function renderOverviewPanelHtml(snapshot, uiState, nowMs, snapshotReceivedAtMs, canAttachDiag) {
     const showConsumerCountdowns = shouldShowConsumerCountdowns2(snapshot);
     const billingRegime = snapshot.quota.billingRegime;
     const overviewBillingNoticeHtml = billingRegime && billingRegime.regime === "byok_gemini_api" ? `<aside class="pulse-banner pulse-tier-orchestrator pulse-billing-overview-banner" data-tier="orchestrator" data-testid="overview-billing-notice" role="status">${renderBillingBadgeHtml2("byok_gemini_api")}${renderBillingNoticeHtml(billingRegime)}</aside>` : "";
@@ -1499,7 +1565,8 @@
         uiState.openPopoverNodeId,
         nowMs,
         snapshotReceivedAtMs,
-        showConsumerCountdowns
+        showConsumerCountdowns,
+        canAttachDiag
       )
     ).join("")}</div>` : snapshot.treeNodes.length === 0 ? '<p class="pulse-empty-note">\u5F53\u524D\u65E0\u6811\u8282\u70B9\u5FEB\u7167\u3002</p>' : '<p class="pulse-empty-note">\u5F53\u524D\u65E0\u6D3B\u8DC3\u4E2D\u8282\u70B9\uFF0C\u6811\u5185\u4F1A\u8BDD\u5904\u4E8E\u7A7A\u95F2\u72B6\u6001\u3002</p>';
     const idleDrawerHtml = orderedIdle.length > 0 ? `
@@ -1518,7 +1585,8 @@
         uiState.openPopoverNodeId,
         nowMs,
         snapshotReceivedAtMs,
-        showConsumerCountdowns
+        showConsumerCountdowns,
+        canAttachDiag
       )
     ).join("")}</div>` : ""}
         </div>
@@ -1565,7 +1633,7 @@
     const maxStep = Math.max(...finite);
     return minStep === maxStep ? `Step ${minStep}` : `Steps ${minStep}\u2013${maxStep}`;
   }
-  function renderTimelineTurnCardHtml(turn, maxTurnMs, effectiveScope, activeConversationId, showConsumerCountdowns) {
+  function renderTimelineTurnCardHtml(turn, maxTurnMs, effectiveScope, activeConversationId, showConsumerCountdowns, canAttachDiag) {
     const turnTier = sanitizeTier2(turn.tier);
     const stepLabel = formatStepRangeLabel(turn.stepIndices);
     const ttftMs = Math.max(0, Number.isFinite(turn.ttftMs) ? turn.ttftMs : 0);
@@ -1605,6 +1673,7 @@
     const finOps = turn.turnFinOps;
     const bustPillHtml = finOps?.cacheBustKind === "ttl_cold_rewrite" ? ' <span class="pulse-pill pulse-tier-orchestrator" data-tier="orchestrator" data-testid="turn-cache-bust" data-bust="ttl_cold_rewrite">\u23F1 TTL \u51B7\u91CD\u5199</span>' : finOps?.cacheBustKind === "prefix_mutation_bust" ? ' <span class="pulse-pill pulse-tier-alert" data-tier="alert" data-testid="turn-cache-bust" data-bust="prefix_mutation_bust">\u26A0 \u524D\u7F00\u5931\u6548</span>' : "";
     const finOpsChipHtml = finOps ? `<span class="pulse-turn-finops" data-slot="finops-turn-summary">Shadow ${escapeHtml(formatUsdPlain2(finOps.shadowCostUsd))}${finOps.pricingEstimated ? " est." : ""}${bustPillHtml}</span>` : "";
+    const turnDiagBtnHtml = canAttachDiag && (Boolean(finOps?.isStrictApexOverthinking) || isOverthinkingTurn(turn)) ? `<div class="pulse-node-diag-row"><button type="button" class="pulse-btn-compact pulse-attach-diag-btn" data-action="attach-diagnostics" data-diag-kind="turn" data-turn-index="${turn.turnIndex}" data-cascade-id="${escapeHtml(turn.cascadeId)}" data-severity="orchestrator" title="\u9644\u52A0\u8F6E\u6B21\u8BCA\u65AD\u5230\u4E0B\u4E00\u6761\u6D88\u606F"><span class="pulse-btn-label">+ \u9644\u52A0\u8BCA\u65AD</span></button></div>` : "";
     return `
     <li class="pulse-timeline-item">
       <article class="pulse-timeline-card pulse-tier-${turnTier}" data-tier="${turnTier}" data-testid="timeline-turn-card" data-turn-index="${turn.turnIndex}">
@@ -1650,11 +1719,12 @@
           ${showConsumerCountdowns ? `<span>\u03945h ${escapeHtml(deltaText)}</span>` : ""}
           ${finOpsChipHtml}
         </div>
+        ${turnDiagBtnHtml}
       </article>
     </li>
   `;
   }
-  function renderTimelinePanelHtml(snapshot, uiState) {
+  function renderTimelinePanelHtml(snapshot, uiState, canAttachDiag) {
     const showConsumerCountdowns = shouldShowConsumerCountdowns2(snapshot);
     const effectiveScope = uiState.timelineScope ?? uiState.timelineSnapshot?.scope ?? snapshot.config.timelineScope ?? "tree";
     const timelineSnap = uiState.timelineSnapshot;
@@ -1698,7 +1768,8 @@
         maxTurnMs,
         effectiveScope,
         snapshot.activeConversationId,
-        showConsumerCountdowns
+        showConsumerCountdowns,
+        canAttachDiag
       )
     ).join("")}</ol>`;
     return `
@@ -1987,15 +2058,22 @@
   `;
   }
   function createHudView(root, bindings) {
+    const hasViewSwitcher = Boolean(bindings.onSwitchView);
+    const canAttachDiag = Boolean(bindings.onAttachDiagnostics);
+    const overviewTabText = hasViewSwitcher ? "Overview" : "Overview \u5B9E\u65F6\u6001";
+    const timelineTabText = hasViewSwitcher ? "Timeline" : "Timeline \u8C03\u7528\u8F74";
+    const quotaTabText = hasViewSwitcher ? "Quota" : "Quota \u914D\u989D\u7CBE\u7B97";
+    const viewSwitcherHtml = hasViewSwitcher ? renderViewSwitcherHtml(bindings.activeView ?? "hud") : "";
     root.innerHTML = `
     <div class="pulse-hud-shell">
       <header class="pulse-hud-header">
         <div class="pulse-topbar">
           <div role="tablist" aria-label="Model Pulse HUD views" class="pulse-tabs">
-            <button role="tab" type="button" id="pulse-tab-overview" class="pulse-tab" data-tab="overview" aria-selected="true" tabindex="0">Overview \u5B9E\u65F6\u6001</button>
-            <button role="tab" type="button" id="pulse-tab-timeline" class="pulse-tab" data-tab="timeline" aria-selected="false" tabindex="-1">Timeline \u8C03\u7528\u8F74</button>
-            <button role="tab" type="button" id="pulse-tab-quota" class="pulse-tab" data-tab="quota" aria-selected="false" tabindex="-1">Quota \u914D\u989D\u7CBE\u7B97</button>
+            <button role="tab" type="button" id="pulse-tab-overview" class="pulse-tab" data-tab="overview" aria-selected="true" tabindex="0">${overviewTabText}</button>
+            <button role="tab" type="button" id="pulse-tab-timeline" class="pulse-tab" data-tab="timeline" aria-selected="false" tabindex="-1">${timelineTabText}</button>
+            <button role="tab" type="button" id="pulse-tab-quota" class="pulse-tab" data-tab="quota" aria-selected="false" tabindex="-1">${quotaTabText}</button>
           </div>
+          ${viewSwitcherHtml}
           <div class="pulse-topbar-status tabular-nums" data-testid="connection-status">\u2026</div>
         </div>
         <div data-slot="hero"></div>
@@ -2024,6 +2102,7 @@
     const popoverEl = root.querySelector("#pulse-node-popover");
     const scrollEl = root.querySelector(".pulse-hud-scroll");
     let lastSnapshot = null;
+    let lastTimelineSnapshot = null;
     let lastActiveNodeId = null;
     let lastRenderedTab = "overview";
     let closeTimer = null;
@@ -2214,6 +2293,42 @@
         case "toggle-2027-pricing":
           bindings.onToggle2027Pricing();
           break;
+        case "switch-view": {
+          const targetView = actionEl.getAttribute("data-view-target");
+          if (targetView === "hud" || targetView === "fleet") {
+            bindings.onSwitchView?.(targetView);
+          }
+          break;
+        }
+        case "attach-diagnostics": {
+          if (!bindings.onAttachDiagnostics || !lastSnapshot) {
+            break;
+          }
+          const diagKind = actionEl.getAttribute("data-diag-kind");
+          if (diagKind === "node") {
+            const nodeId = actionEl.getAttribute("data-node-id");
+            const node = nodeId ? lastSnapshot.treeNodes.find((n) => n.cascadeId === nodeId) : void 0;
+            if (node) {
+              bindings.onAttachDiagnostics({
+                label: node.role || node.title || node.cascadeId.slice(0, 8),
+                summaryText: formatNodeDiagnosticText(node, lastSnapshot)
+              });
+            }
+          } else if (diagKind === "turn") {
+            const turnIndex = Number(actionEl.getAttribute("data-turn-index"));
+            const cid = actionEl.getAttribute("data-cascade-id") ?? "";
+            const turn = lastTimelineSnapshot?.turns.find(
+              (t) => t.turnIndex === turnIndex && (!cid || t.cascadeId === cid)
+            );
+            if (turn) {
+              bindings.onAttachDiagnostics({
+                label: `Turn #${turn.turnIndex}`,
+                summaryText: formatTurnDiagnosticText(turn, lastSnapshot)
+              });
+            }
+          }
+          break;
+        }
         default:
           break;
       }
@@ -2297,6 +2412,7 @@
     return {
       render(snapshot, uiState, snapshotReceivedAtMs) {
         lastSnapshot = snapshot;
+        lastTimelineSnapshot = uiState.timelineSnapshot;
         lastActiveNodeId = uiState.openPopoverNodeId;
         const tabChanged = lastRenderedTab !== uiState.activeTab;
         lastRenderedTab = uiState.activeTab;
@@ -2305,8 +2421,8 @@
         if (!snapshot) {
           statusEl.textContent = "Connecting";
           heroSlot.innerHTML = "";
-          overviewPanel.innerHTML = '<p class="pulse-empty-note">\u6B63\u5728\u8FDE\u63A5 Model Pulse Sidecar\u2026</p>';
-          timelinePanel.innerHTML = '<p class="pulse-empty-note">\u6B63\u5728\u8FDE\u63A5 Model Pulse Sidecar\u2026</p>';
+          overviewPanel.innerHTML = '<p class="pulse-empty-note">\u6B63\u5728\u8FDE\u63A5 Model Pulse\u2026</p>';
+          timelinePanel.innerHTML = '<p class="pulse-empty-note">\u6B63\u5728\u8FDE\u63A5 Model Pulse\u2026</p>';
           fuelSlot.innerHTML = "";
           return;
         }
@@ -2317,9 +2433,10 @@
           snapshot,
           uiState,
           nowMs,
-          snapshotReceivedAtMs
+          snapshotReceivedAtMs,
+          canAttachDiag
         );
-        timelinePanel.innerHTML = renderTimelinePanelHtml(snapshot, uiState);
+        timelinePanel.innerHTML = renderTimelinePanelHtml(snapshot, uiState, canAttachDiag);
         quotaPanel.innerHTML = renderQuotaPanelHtml(snapshot, uiState);
         fuelSlot.innerHTML = renderFuelBarHtml(snapshot, uiState);
         if (scrollEl) {
@@ -2426,27 +2543,6 @@
     }
     return false;
   }
-  async function sidecarFetch(url, init) {
-    if (window.sidecar && typeof window.sidecar.fetch === "function") {
-      return window.sidecar.fetch(url, init);
-    }
-    return window.fetch(url, init);
-  }
-  function jumpToConversation(cid, onFallback) {
-    if (!UUID_RE3.test(cid)) {
-      return;
-    }
-    const bridge = window.sidecar;
-    if (typeof bridge?.focusConversation === "function") {
-      bridge.focusConversation(cid);
-      return;
-    }
-    if (typeof bridge?.ui?.toggleConversation === "function") {
-      bridge.ui.toggleConversation(cid);
-      return;
-    }
-    onFallback(`\u5BBF\u4E3B\u9762\u677F\u672A\u6302\u8F7D\uFF0C\u65E0\u6CD5\u5207\u6362\u81F3\u4F1A\u8BDD ${cid.slice(0, 8)}`);
-  }
   function computeAdaptivePollMs(snapshot) {
     if (!snapshot) {
       return 1500;
@@ -2460,21 +2556,39 @@
     }
     return snapshot.activeHeadline.totalRunningNodes > 0 ? 1e3 : 2500;
   }
-  function mountFleetUi(root) {
+  function handleOpenConversation(transport, cid, isDisposed, onFallback) {
+    if (!UUID_RE3.test(cid)) {
+      return;
+    }
+    void transport.openConversation(cid).then((handled) => {
+      if (handled || isDisposed()) {
+        return;
+      }
+      if (transport.mode === "mcp-app-bridge") {
+        onFallback("\u5DF2\u590D\u5236\u4F1A\u8BDD ID \u2014 \u8BF7\u5728\u4FA7\u8FB9\u680F\u5207\u6362");
+      } else {
+        onFallback(`\u5BBF\u4E3B\u9762\u677F\u672A\u6302\u8F7D\uFF0C\u65E0\u6CD5\u5207\u6362\u81F3\u4F1A\u8BDD ${cid.slice(0, 8)}`);
+      }
+    }).catch(() => {
+      if (!isDisposed()) {
+        onFallback(`\u65E0\u6CD5\u5207\u6362\u81F3\u4F1A\u8BDD ${cid.slice(0, 8)}`);
+      }
+    });
+  }
+  function mountFleetUi(root, transport, initialSnapshot, onSnapshot, onSwitchView) {
     let disposed = false;
     let paused = isDocumentInitiallyHidden();
-    let lastSnapshot = null;
+    let lastSnapshot = initialSnapshot;
     let snapshotReceivedAtMs = Date.now();
-    let currentEtag = null;
+    let currentEtag = initialSnapshot?.etag ?? null;
     let pollTimer = null;
     let stopwatchTimer = null;
-    let inFlightAbort = null;
     let requestSeq = 0;
     const uiState = {
       expandedTreeIds: /* @__PURE__ */ new Set(),
       activeWorkspaceUris: [],
       statusMessage: null,
-      isLoading: true,
+      isLoading: !initialSnapshot,
       burnerSortMode: void 0
     };
     let view;
@@ -2519,29 +2633,9 @@
       if (disposed || paused) {
         return;
       }
-      if (inFlightAbort) {
-        inFlightAbort.abort();
-      }
-      const abortController = new AbortController();
-      inFlightAbort = abortController;
       const seq = ++requestSeq;
       try {
-        const params = new URLSearchParams();
-        if (currentEtag) {
-          params.set("etag", currentEtag);
-        }
-        const query = params.toString();
-        const response = await sidecarFetch(`/api/fleet${query ? `?${query}` : ""}`, {
-          method: "GET",
-          signal: abortController.signal
-        });
-        if (disposed || seq !== requestSeq) {
-          return;
-        }
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-        const payload = await response.json();
+        const payload = await transport.fetchFleet({ etag: currentEtag });
         if (disposed || seq !== requestSeq) {
           return;
         }
@@ -2551,13 +2645,14 @@
           return;
         }
         lastSnapshot = payload;
+        onSnapshot(payload);
         currentEtag = payload.etag;
         snapshotReceivedAtMs = Date.now();
         uiState.isLoading = false;
         uiState.statusMessage = null;
         renderCurrent();
       } catch (err) {
-        if (abortController.signal.aborted || disposed || seq !== requestSeq) {
+        if (disposed || seq !== requestSeq) {
           return;
         }
         const msg = err instanceof Error ? err.message : String(err);
@@ -2569,9 +2664,6 @@
           renderCurrent();
         }
       } finally {
-        if (inFlightAbort === abortController) {
-          inFlightAbort = null;
-        }
         scheduleNextPoll();
       }
     };
@@ -2585,10 +2677,15 @@
         renderCurrent();
       },
       onJumpConversation(cid) {
-        jumpToConversation(cid, (fallbackMsg) => {
-          uiState.statusMessage = fallbackMsg;
-          renderCurrent();
-        });
+        handleOpenConversation(
+          transport,
+          cid,
+          () => disposed,
+          (fallbackMsg) => {
+            uiState.statusMessage = fallbackMsg;
+            renderCurrent();
+          }
+        );
       },
       onSetBurnerSortMode(mode) {
         if (uiState.burnerSortMode === mode) {
@@ -2596,9 +2693,11 @@
         }
         uiState.burnerSortMode = mode;
         renderCurrent();
-      }
+      },
+      onSwitchView,
+      activeView: "fleet"
     });
-    if (typeof window.sidecar?.getWorkspaceUris === "function") {
+    if (transport.mode === "sidecar-http" && typeof window.sidecar?.getWorkspaceUris === "function") {
       void window.sidecar.getWorkspaceUris().then((uris) => {
         if (!disposed && Array.isArray(uris)) {
           uiState.activeWorkspaceUris = uris;
@@ -2609,7 +2708,7 @@
       }).catch(() => {
       });
     }
-    const unsubscribeWorkspace = typeof window.sidecar?.onWorkspaceChange === "function" ? window.sidecar.onWorkspaceChange((uris) => {
+    const unsubscribeWorkspace = transport.mode === "sidecar-http" && typeof window.sidecar?.onWorkspaceChange === "function" ? window.sidecar.onWorkspaceChange((uris) => {
       if (!disposed && Array.isArray(uris)) {
         uiState.activeWorkspaceUris = uris;
         if (lastSnapshot) {
@@ -2622,7 +2721,6 @@
       if (nowHidden) {
         paused = true;
         clearTimers();
-        inFlightAbort?.abort();
         return;
       }
       if (paused) {
@@ -2632,37 +2730,40 @@
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
-    view.showLoading();
+    if (lastSnapshot) {
+      renderCurrent();
+    } else {
+      view.showLoading(
+        transport.mode === "mcp-app-bridge" ? "\u6B63\u5728\u52A0\u8F7D Pulse Fleet \u9065\u6D4B\u2026" : "\u6B63\u5728\u52A0\u8F7D Pulse Fleet \u9065\u6D4B\u4FA7\u8F66\u2026"
+      );
+    }
     if (!paused) {
       startStopwatch();
-      void pollOnce();
+      if (lastSnapshot) {
+        scheduleNextPoll();
+      } else {
+        void pollOnce();
+      }
     }
     return () => {
       disposed = true;
       clearTimers();
-      inFlightAbort?.abort();
       unsubscribeWorkspace?.();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       view.destroy();
     };
   }
-  function mountPulseUi(root) {
-    const viewMode = resolvePulseViewMode();
-    if (viewMode === "fleet") {
-      return mountFleetUi(root);
-    }
+  function mountHudUi(root, transport, initialSnapshot, onSnapshot, onSwitchView, onDiagnosticAttached) {
     let disposed = false;
     let paused = isDocumentInitiallyHidden();
-    let lastSnapshot = null;
+    let lastSnapshot = initialSnapshot;
     let snapshotReceivedAtMs = Date.now();
-    let currentEtag = null;
+    let currentEtag = initialSnapshot?.etag ?? null;
     let pollTimer = null;
     let stopwatchTimer = null;
-    let inFlightAbort = null;
     let requestSeq = 0;
     let timelineEtag = null;
     let timelinePollTimer = null;
-    let timelineAbort = null;
     let timelineEpoch = 0;
     let lastTimelineCid = null;
     const uiState = {
@@ -2682,14 +2783,10 @@
         view.render(lastSnapshot, uiState, snapshotReceivedAtMs);
       }
     };
-    const clearTimelineTimerAndAbort = () => {
+    const clearTimelineTimerAndBump = () => {
       if (timelinePollTimer !== null) {
         window.clearTimeout(timelinePollTimer);
         timelinePollTimer = null;
-      }
-      if (timelineAbort) {
-        timelineAbort.abort();
-        timelineAbort = null;
       }
       uiState.timelineLoading = false;
       timelineEpoch += 1;
@@ -2746,49 +2843,27 @@
       return resolveRequestedConversationId() ?? lastSnapshot?.activeConversationId ?? null;
     };
     const resolveEffectiveTimelineScope = () => {
-      return uiState.timelineScope ?? lastSnapshot?.config.timelineScope ?? null;
+      return uiState.timelineScope ?? lastSnapshot?.config.timelineScope ?? "tree";
     };
     const pollTimelineOnce = async (opts) => {
       const forceOneShot = Boolean(opts?.forceOneShot);
       if (disposed || paused || !forceOneShot && uiState.activeTab !== "timeline") {
         return;
       }
-      if (timelineAbort) {
-        timelineAbort.abort();
-      }
       if (timelinePollTimer !== null) {
         window.clearTimeout(timelinePollTimer);
         timelinePollTimer = null;
       }
-      const abortController = new AbortController();
-      timelineAbort = abortController;
       const epoch = ++timelineEpoch;
       const effectiveCid = resolveEffectiveTimelineCid();
       const effectiveScope = resolveEffectiveTimelineScope();
       lastTimelineCid = effectiveCid;
       try {
-        const params = new URLSearchParams();
-        if (effectiveCid) {
-          params.set("conversationId", effectiveCid);
-        }
-        if (effectiveScope) {
-          params.set("scope", effectiveScope);
-        }
-        if (timelineEtag) {
-          params.set("etag", timelineEtag);
-        }
-        const query = params.toString();
-        const response = await sidecarFetch(`/api/timeline${query ? `?${query}` : ""}`, {
-          method: "GET",
-          signal: abortController.signal
+        const payload = await transport.fetchTimeline({
+          conversationId: effectiveCid,
+          scope: effectiveScope,
+          etag: timelineEtag
         });
-        if (disposed || epoch !== timelineEpoch || !forceOneShot && uiState.activeTab !== "timeline") {
-          return;
-        }
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-        const payload = await response.json();
         if (disposed || epoch !== timelineEpoch || !forceOneShot && uiState.activeTab !== "timeline") {
           return;
         }
@@ -2809,7 +2884,7 @@
         }
         renderCurrent();
       } catch (err) {
-        if (abortController.signal.aborted || disposed || epoch !== timelineEpoch || !forceOneShot && uiState.activeTab !== "timeline") {
+        if (disposed || epoch !== timelineEpoch || !forceOneShot && uiState.activeTab !== "timeline") {
           return;
         }
         const msg = err instanceof Error ? err.message : String(err);
@@ -2817,9 +2892,6 @@
         uiState.timelineError = `\u65E0\u6CD5\u8BFB\u53D6\u8C03\u7528\u65F6\u95F4\u8F74 (${msg})`;
         renderCurrent();
       } finally {
-        if (timelineAbort === abortController) {
-          timelineAbort = null;
-        }
         if (!forceOneShot) {
           scheduleNextTimelinePoll();
         }
@@ -2829,33 +2901,13 @@
       if (disposed || paused) {
         return;
       }
-      if (inFlightAbort) {
-        inFlightAbort.abort();
-      }
-      const abortController = new AbortController();
-      inFlightAbort = abortController;
       const seq = ++requestSeq;
       try {
-        const params = new URLSearchParams();
         const requestedCid = resolveRequestedConversationId();
-        if (requestedCid) {
-          params.set("conversationId", requestedCid);
-        }
-        if (currentEtag) {
-          params.set("etag", currentEtag);
-        }
-        const query = params.toString();
-        const response = await sidecarFetch(`/api/hud${query ? `?${query}` : ""}`, {
-          method: "GET",
-          signal: abortController.signal
+        const payload = await transport.fetchHud({
+          conversationId: requestedCid,
+          etag: currentEtag
         });
-        if (disposed || seq !== requestSeq) {
-          return;
-        }
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-        const payload = await response.json();
         if (disposed || seq !== requestSeq) {
           return;
         }
@@ -2864,6 +2916,7 @@
           return;
         }
         lastSnapshot = payload;
+        onSnapshot(payload);
         currentEtag = payload.etag;
         snapshotReceivedAtMs = Date.now();
         uiState.statusMessage = null;
@@ -2880,7 +2933,7 @@
           void pollTimelineOnce({ forceOneShot: true });
         }
       } catch (err) {
-        if (abortController.signal.aborted || disposed) {
+        if (disposed || seq !== requestSeq) {
           return;
         }
         const msg = err instanceof Error ? err.message : String(err);
@@ -2891,9 +2944,6 @@
           renderCurrent();
         }
       } finally {
-        if (inFlightAbort === abortController) {
-          inFlightAbort = null;
-        }
         scheduleNextPoll();
       }
     };
@@ -2919,17 +2969,7 @@
       uiState.statusMessage = null;
       renderCurrent();
       try {
-        const response = await sidecarFetch("/api/config", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify(patch)
-        });
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-        const updatedConfig = await response.json();
+        const updatedConfig = await transport.updateConfig(patch);
         if (disposed) {
           return;
         }
@@ -2938,6 +2978,7 @@
             ...lastSnapshot,
             config: updatedConfig
           };
+          onSnapshot(lastSnapshot);
         }
         uiState.isUpdatingConfig = false;
         renderCurrent();
@@ -2987,26 +3028,19 @@
         void pollTimelineOnce();
       }
       try {
-        const response = await sidecarFetch("/api/config", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({ timelineScope: nextScope })
-        });
-        if (!disposed && response.ok) {
-          const updatedConfig = await response.json();
-          if (!disposed && lastSnapshot) {
-            lastSnapshot = {
-              ...lastSnapshot,
-              config: updatedConfig
-            };
-            renderCurrent();
-          }
+        const updatedConfig = await transport.updateConfig({ timelineScope: nextScope });
+        if (!disposed && lastSnapshot) {
+          lastSnapshot = {
+            ...lastSnapshot,
+            config: updatedConfig
+          };
+          onSnapshot(lastSnapshot);
+          renderCurrent();
         }
       } catch {
       }
     };
+    const attachDiagnosticsFn = transport.attachNodeDiagnostics;
     view = createHudView(root, {
       onTabChange(tab) {
         if (uiState.activeTab !== tab) {
@@ -3020,7 +3054,7 @@
               void pollTimelineOnce();
             }
           } else if (tab === "quota") {
-            clearTimelineTimerAndAbort();
+            clearTimelineTimerAndBump();
             if (!uiState.timelineSnapshot && !uiState.timelineLoading && !paused) {
               uiState.timelineLoading = true;
               renderCurrent();
@@ -3029,7 +3063,7 @@
               renderCurrent();
             }
           } else {
-            clearTimelineTimerAndAbort();
+            clearTimelineTimerAndBump();
             renderCurrent();
           }
         }
@@ -3045,10 +3079,15 @@
         renderCurrent();
       },
       onJumpConversation(cid) {
-        jumpToConversation(cid, (fallbackMsg) => {
-          uiState.statusMessage = fallbackMsg;
-          renderCurrent();
-        });
+        handleOpenConversation(
+          transport,
+          cid,
+          () => disposed,
+          (fallbackMsg) => {
+            uiState.statusMessage = fallbackMsg;
+            renderCurrent();
+          }
+        );
       },
       onInspectNode(nodeId) {
         uiState.openPopoverNodeId = nodeId;
@@ -3075,15 +3114,29 @@
       onToggle2027Pricing() {
         const current = Boolean(lastSnapshot?.config.preview2027CachePricing);
         void applyConfigPatch({ preview2027CachePricing: !current });
-      }
+      },
+      onAttachDiagnostics: attachDiagnosticsFn ? ({ label, summaryText }) => {
+        void attachDiagnosticsFn(summaryText, label).then(() => {
+          if (!disposed) {
+            uiState.statusMessage = "\u5DF2\u9644\u52A0\u8BCA\u65AD\u5230\u4E0B\u4E00\u6761\u6D88\u606F";
+            onDiagnosticAttached?.(label);
+            renderCurrent();
+          }
+        }).catch((err) => {
+          if (!disposed) {
+            uiState.statusMessage = `\u8BCA\u65AD\u9644\u52A0\u5931\u8D25: ${err instanceof Error ? err.message : String(err)}`;
+            renderCurrent();
+          }
+        });
+      } : void 0,
+      onSwitchView,
+      activeView: "hud"
     });
     const onVisibilityChange = () => {
       const nowHidden = document.visibilityState === "hidden";
       if (nowHidden) {
         paused = true;
         clearTimers();
-        inFlightAbort?.abort();
-        timelineAbort?.abort();
         return;
       }
       if (paused) {
@@ -3096,23 +3149,86 @@
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
-    view.showLoading();
+    if (lastSnapshot) {
+      renderCurrent();
+    } else {
+      view.showLoading(
+        transport.mode === "mcp-app-bridge" ? "\u6B63\u5728\u8FDE\u63A5 Model Pulse\u2026" : "\u6B63\u5728\u8FDE\u63A5 Model Pulse Sidecar\u2026"
+      );
+    }
     if (!paused) {
       startStopwatch();
-      void pollOnce();
+      if (lastSnapshot) {
+        scheduleNextPoll();
+      } else {
+        void pollOnce();
+      }
     }
     return () => {
       disposed = true;
       clearTimers();
-      inFlightAbort?.abort();
-      clearTimelineTimerAndAbort();
+      clearTimelineTimerAndBump();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       view.destroy();
     };
   }
+  function mountPulseUi(root, options) {
+    const { transport, allowViewSwitch = false, onDiagnosticAttached } = options;
+    let disposed = false;
+    let currentView = options.initialView ?? resolvePulseViewMode();
+    let cachedHudSnapshot = options.initialHudSnapshot ?? null;
+    let cachedFleetSnapshot = options.initialFleetSnapshot ?? null;
+    let activeUnmount = null;
+    const setRootViewAttr = (viewMode) => {
+      const rootWrapper = typeof document !== "undefined" ? document.getElementById("pulse-app") : null;
+      if (rootWrapper) {
+        rootWrapper.setAttribute("data-view", viewMode);
+      }
+    };
+    const mountActive = (viewMode) => {
+      activeUnmount?.();
+      activeUnmount = null;
+      currentView = viewMode;
+      setRootViewAttr(viewMode);
+      const onSwitchView = allowViewSwitch ? (nextView) => {
+        if (!disposed && nextView !== currentView) {
+          mountActive(nextView);
+        }
+      } : void 0;
+      if (viewMode === "fleet") {
+        activeUnmount = mountFleetUi(
+          root,
+          transport,
+          cachedFleetSnapshot,
+          (snap) => {
+            cachedFleetSnapshot = snap;
+          },
+          onSwitchView
+        );
+      } else {
+        activeUnmount = mountHudUi(
+          root,
+          transport,
+          cachedHudSnapshot,
+          (snap) => {
+            cachedHudSnapshot = snap;
+          },
+          onSwitchView,
+          onDiagnosticAttached
+        );
+      }
+    };
+    mountActive(currentView);
+    return () => {
+      disposed = true;
+      activeUnmount?.();
+      activeUnmount = null;
+    };
+  }
 
-  // src/ui/main.ts
-  function parseHexColorLuminance(colorValue) {
+  // src/ui/transport-sidecar.ts
+  var UUID_RE4 = /^[0-9a-f-]{36}$/i;
+  function parseColorLuminance(colorValue) {
     const trimmed = colorValue.trim();
     const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(trimmed);
     if (hexMatch) {
@@ -3147,13 +3263,137 @@
       return queryOverride;
     }
     if (hostBg) {
-      const lum = parseHexColorLuminance(hostBg);
+      const lum = parseColorLuminance(hostBg);
       if (lum !== null) {
         return lum < 0.45 ? "dark" : "light";
       }
     }
     return mediaDark ? "dark" : "light";
   }
+  async function sidecarFetch(url, init) {
+    if (window.sidecar && typeof window.sidecar.fetch === "function") {
+      return window.sidecar.fetch(url, init);
+    }
+    return window.fetch(url, init);
+  }
+  function createSidecarHttpTransport(options) {
+    const baseUrl = options?.baseUrl ? options.baseUrl.replace(/\/+$/, "") : "";
+    const buildUrl = (route, query) => `${baseUrl}${route}${query ? `?${query}` : ""}`;
+    return {
+      mode: "sidecar-http",
+      async fetchHud(params) {
+        const sp = new URLSearchParams();
+        if (params.conversationId) {
+          sp.set("conversationId", params.conversationId);
+        }
+        if (params.etag) {
+          sp.set("etag", params.etag);
+        }
+        const response = await sidecarFetch(buildUrl("/api/hud", sp.toString()), {
+          method: "GET"
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        return await response.json();
+      },
+      async fetchTimeline(params) {
+        const sp = new URLSearchParams();
+        if (params.conversationId) {
+          sp.set("conversationId", params.conversationId);
+        }
+        if (params.scope) {
+          sp.set("scope", params.scope);
+        }
+        if (params.etag) {
+          sp.set("etag", params.etag);
+        }
+        const response = await sidecarFetch(buildUrl("/api/timeline", sp.toString()), {
+          method: "GET"
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        return await response.json();
+      },
+      async fetchFleet(params) {
+        const sp = new URLSearchParams();
+        if (params.etag) {
+          sp.set("etag", params.etag);
+        }
+        const response = await sidecarFetch(buildUrl("/api/fleet", sp.toString()), {
+          method: "GET"
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        return await response.json();
+      },
+      async updateConfig(patch) {
+        const response = await sidecarFetch(buildUrl("/api/config", ""), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify(patch)
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        return await response.json();
+      },
+      async openConversation(cascadeId) {
+        if (!UUID_RE4.test(cascadeId)) {
+          return false;
+        }
+        const bridge = window.sidecar;
+        if (typeof bridge?.focusConversation === "function") {
+          bridge.focusConversation(cascadeId);
+          return true;
+        }
+        if (typeof bridge?.ui?.toggleConversation === "function") {
+          bridge.ui.toggleConversation(cascadeId);
+          return true;
+        }
+        return false;
+      },
+      onThemeChange(cb) {
+        const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
+        let lastHostBg;
+        let lastVars;
+        const emit = () => {
+          const resolved = detectResolvedTheme(
+            darkMedia.matches,
+            lastHostBg,
+            getThemeQueryOverride()
+          );
+          cb(resolved, lastVars);
+        };
+        const onMessage = (event) => {
+          const payload = event.data;
+          if (payload?.type === "theme-change") {
+            const cssVariables = payload.payload?.cssVariables;
+            if (cssVariables && typeof cssVariables === "object") {
+              lastVars = cssVariables;
+              const bg = cssVariables["--background"];
+              if (typeof bg === "string" && bg.trim()) {
+                lastHostBg = bg;
+              }
+            }
+            emit();
+          }
+        };
+        darkMedia.addEventListener("change", emit);
+        window.addEventListener("message", onMessage);
+        return () => {
+          darkMedia.removeEventListener("change", emit);
+          window.removeEventListener("message", onMessage);
+        };
+      }
+    };
+  }
+
+  // src/ui/main.ts
   function applyResolvedTheme(theme, view) {
     document.documentElement.setAttribute("data-resolved-theme", theme);
     const rootWrapper = document.getElementById("pulse-app");
@@ -3164,27 +3404,19 @@
   }
   function bootstrap() {
     const view = resolvePulseViewMode();
+    const transport = createSidecarHttpTransport();
     const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
-    let lastHostBg;
-    const syncTheme = () => {
-      const queryOverride = getThemeQueryOverride();
-      const resolved = detectResolvedTheme(darkMedia.matches, lastHostBg, queryOverride);
-      applyResolvedTheme(resolved, view);
-    };
-    darkMedia.addEventListener("change", syncTheme);
-    window.addEventListener("message", (event) => {
-      const payload = event.data;
-      if (payload?.type === "theme-change") {
-        const bg = payload.payload?.cssVariables?.["--background"];
-        if (typeof bg === "string" && bg.trim()) {
-          lastHostBg = bg;
-        }
-        syncTheme();
-      }
+    const initialTheme = detectResolvedTheme(
+      darkMedia.matches,
+      void 0,
+      getThemeQueryOverride()
+    );
+    applyResolvedTheme(initialTheme, view);
+    transport.onThemeChange((resolvedTheme) => {
+      applyResolvedTheme(resolvedTheme, view);
     });
-    syncTheme();
     const mountRoot = document.getElementById("app") ?? document.body;
-    mountPulseUi(mountRoot);
+    mountPulseUi(mountRoot, { transport, initialView: view });
   }
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", bootstrap);

@@ -768,11 +768,11 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
     const okHandoffCfg = (await okHandoffRes.json()) as PulseUserConfig;
     assert.equal(okHandoffCfg.stampOnOrchestratorHandoff, true);
 
-    // Wave 3 (D-014): /api/health v0.3.0 + POST /api/config preview2027CachePricing allowlist
+    // Wave 4 (D-015): /api/health v1.0.0 + POST /api/config preview2027CachePricing allowlist
     const sidecarHealthRes = await fetch(`${baseUrl}/api/health`);
     assert.equal(sidecarHealthRes.status, 200);
     const sidecarHealth = (await sidecarHealthRes.json()) as { ok: boolean; version: string };
-    assert.equal(sidecarHealth.version, '0.3.0');
+    assert.equal(sidecarHealth.version, '1.0.0');
 
     const badPricingRes = await fetch(`${baseUrl}/api/config`, {
       method: 'POST',
@@ -951,11 +951,11 @@ describe('e2e/fleet-timeline — Stage 2 Real Sidecar, Preview Server & DOM Cont
     assert.equal(idleFleet.activeHeadline.modelHistogram.length, 0);
     assert.equal(idleFleet.topQuotaBurners.length, 0);
 
-    // Orchestrator scenario (v0.3.0 health, Plan 3 / Exec 7 split, POST /api/config stampOnOrchestratorHandoff)
+    // Orchestrator scenario (v1.0.0 health, Plan 3 / Exec 7 split, POST /api/config stampOnOrchestratorHandoff)
     const healthRes = await fetch(`${previewUrl}/api/health?scenario=orchestrator`);
     assert.equal(healthRes.status, 200);
     const healthBody = (await healthRes.json()) as { ok: boolean; version: string; scenario: string };
-    assert.equal(healthBody.version, '0.3.0');
+    assert.equal(healthBody.version, '1.0.0');
     assert.equal(healthBody.scenario, 'orchestrator');
 
     const orchTlRes = await fetch(`${previewUrl}/api/timeline?scenario=orchestrator&scope=tree`);

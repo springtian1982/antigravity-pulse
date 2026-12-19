@@ -553,7 +553,7 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
       assert.equal(healthRes.status, 200);
       const health = (await healthRes.json()) as { ok: boolean; version: string; lsConnected: boolean };
       assert.equal(health.ok, true);
-      assert.equal(health.version, '0.3.0');
+      assert.equal(health.version, '1.0.0');
 
       const hudRes = await fetch(`${baseUrl}/api/hud?conversationId=${ROOT_CID}`);
       assert.equal(hudRes.status, 200);
@@ -604,7 +604,7 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
       const cliVer = (
         await runChildAsync(process.execPath, [cliPath, '--version'], { env: cliEnv })
       ).trim();
-      assert.equal(cliVer, 'antigravity-pulse v0.3.0');
+      assert.equal(cliVer, 'antigravity-pulse v1.0.0');
 
       const waybarRaw = (
         await runChildAsync(process.execPath, [cliPath, 'status', '--format', 'waybar'], {
@@ -734,7 +734,7 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
       if (process.platform !== 'win32') {
         const binLauncher = path.join(REPO_ROOT, 'bin', 'agy-pulse');
         const directBinVer = (await runChildAsync(binLauncher, ['--version'])).trim();
-        assert.equal(directBinVer, 'antigravity-pulse v0.3.0');
+        assert.equal(directBinVer, 'antigravity-pulse v1.0.0');
 
         const isoBinDir = path.join(tmpRoot, 'iso-bin');
         mkdirSync(isoBinDir, { recursive: true });
@@ -760,7 +760,7 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
             },
           })
         ).trim();
-        assert.equal(fallbackVer, 'antigravity-pulse v0.3.0');
+        assert.equal(fallbackVer, 'antigravity-pulse v1.0.0');
         assert.equal(existsSync(markerFile), true, 'Expected isolated agy-node shim fallback to execute');
       }
 
@@ -798,11 +798,41 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
       assert.equal(ndjsonSession.stderr, '');
       assert.equal(ndjsonSession.responses.length, 5);
 
-      const listTools = (ndjsonSession.responses[1].result as { tools: Array<{ name: string }> }).tools;
+      const listTools = (
+        ndjsonSession.responses[1].result as {
+          tools: Array<{ name: string; _meta?: { ui?: { visibility?: string[] } } }>;
+        }
+      ).tools;
       assert.deepEqual(
         listTools.map((t) => t.name),
-        ['pulse_status_card', 'pulse_get_compute_budget', 'pulse_set_preference']
+        [
+          'pulse_status_card',
+          'pulse_open_cockpit',
+          'pulse_get_compute_budget',
+          'pulse_set_preference',
+          'pulse_app_poll_snapshot',
+          'pulse_app_set_config',
+        ]
       );
+      const modelVisibleTools = listTools
+        .filter((t) => {
+          const vis = t._meta?.ui?.visibility;
+          return !vis || vis.includes('model');
+        })
+        .map((t) => t.name);
+      assert.deepEqual(modelVisibleTools, [
+        'pulse_status_card',
+        'pulse_open_cockpit',
+        'pulse_get_compute_budget',
+        'pulse_set_preference',
+      ]);
+      const appOnlyTools = listTools
+        .filter((t) => {
+          const vis = t._meta?.ui?.visibility;
+          return Array.isArray(vis) && vis.length === 1 && vis[0] === 'app';
+        })
+        .map((t) => t.name);
+      assert.deepEqual(appOnlyTools, ['pulse_app_poll_snapshot', 'pulse_app_set_config']);
 
       const budget35 = JSON.parse(
         (ndjsonSession.responses[2].result as { content: Array<{ text: string }> }).content[0].text
@@ -860,7 +890,14 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
       assert.equal(/<script\b/i.test(cardHtml), false);
       assert.equal(/https?:\/\//i.test(cardHtml), false);
 
-      // 4B. MCP over Content-Length stdio with chunked UTF-8 + live LS quota < 25% -> flash
+      // 4B. MCP over Content-Length stdio with chunked UTF-8 + stale bus (> 2500ms) -> live LS quota < 25% -> flash
+      const staleForFallback = readJsonSafe<LiveSnapshotFile | null>(snapshotPath, null);
+      if (staleForFallback) {
+        writeJsonAtomic(snapshotPath, {
+          ...staleForFallback,
+          updatedAt: new Date(Date.now() - 5_000).toISOString(),
+        });
+      }
       mockLs.setQuotaFraction(0.2);
       const clSession = await runMcpStdioSession({
         framing: 'content-length',

@@ -1,10 +1,19 @@
 import os from 'node:os';
 import path from 'node:path';
 import { detectBillingRegime } from '../core/billing-regime';
+import {
+  computeDeterministicEtag,
+  computeHudSemanticEtag,
+  isEtagMatch,
+  makeUnchangedResponse,
+  stripQuotaVolatileFields,
+} from '../core/etag';
+import { buildFleetSnapshot } from '../core/fleet-builder';
 import { CANONICAL_HUD_URI, formatDurationCompact, formatPct } from '../core/formatters';
 import { buildModelCatalog, type ModelCatalog, resolveModelDeprecationInfo } from '../core/model-catalog';
-import { normalizeQuotaSummary } from '../core/quota-calculator';
-import { buildTopologyGraph } from '../core/topology-builder';
+import { evaluateSmartGovernanceBanner, normalizeQuotaSummary } from '../core/quota-calculator';
+import { buildTimelineTurns } from '../core/timeline-builder';
+import { buildBreadcrumb, buildTopologyGraph } from '../core/topology-builder';
 import { ReadOnlyLsClient } from '../rpc/ls-client';
 import {
   ConfigValidationError,
@@ -20,6 +29,16 @@ import {
   type QuotaCacheFile,
   readJsonSafe,
 } from '../state/state-dir';
+import {
+  MCP_APP_AGY_UI_META_KEY,
+  MCP_APP_CARD_URI,
+  MCP_APP_COCKPIT_URI,
+  MCP_APP_EXTENSION_KEY,
+  MCP_APP_INIT_PAYLOAD_MAX_BYTES,
+  MCP_APP_MIME_TYPE,
+  type McpAppCardPayload,
+  type McpAppCockpitPayload,
+} from '../types/mcp-app';
 import type {
   GeneratorMetadataEntryRaw,
   RetrieveUserQuotaSummaryResponse,
@@ -30,22 +49,36 @@ import type {
   BillingRegimeView,
   CascadeNodeView,
   ComputeBudgetAdvice,
+  FleetSnapshotResponse,
+  HudSnapshotResponse,
   PulseUserConfig,
   QuotaBottleneckRef,
   QuotaSummaryView,
   SmartGovernanceBanner,
+  TimelineSnapshotResponse,
+  UnchangedEtagResponse,
 } from '../types/telemetry';
+import {
+  listMcpAppResources,
+  McpResourceNotFoundError,
+  readMcpAppResource,
+} from './app-resources';
 import { type CardThemeMode, writeStatusCardFile } from './embed-card';
 
 export const MCP_SERVER_NAME = 'antigravity-pulse';
-export const MCP_SERVER_VERSION = '0.3.0';
+export const MCP_SERVER_VERSION = '1.0.0';
 export const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 export const SIDECAR_PILL_MARKDOWN = `[Model Pulse](${CANONICAL_HUD_URI})`;
 
 const MAX_CONTENT_LENGTH_BYTES = 16 * 1024 * 1024;
+const BUS_FRESH_MS = 2500;
 const LS_RPC_TIMEOUT_MS = 1500;
 const STALE_THRESHOLD_MS = 30_000;
 const MAX_LIVE_META_CASCADES = 12;
+const INIT_PAYLOAD_SAFE_MAX_BYTES = MCP_APP_INIT_PAYLOAD_MAX_BYTES - 16384;
+const MAX_FUTURE_CLOCK_SKEW_MS = 60_000;
+
+const sessionUiSupportMap = new WeakMap<McpServerContext, boolean>();
 
 export type RpcFramingMode = 'ndjson' | 'content-length';
 
@@ -75,6 +108,7 @@ export interface JsonRpcResponse {
 
 export interface McpToolCallResult {
   content: Array<{ type: 'text'; text: string }>;
+  structuredContent?: unknown;
   isError?: boolean;
 }
 
@@ -83,6 +117,9 @@ export interface McpServerContext {
   antigravityDataDir?: string;
   env?: NodeJS.ProcessEnv;
   nowMs?: () => number;
+  clientSupportsUi?: boolean;
+  distDir?: string;
+  forceLsRefresh?: boolean;
 }
 
 export interface LoadedMcpTelemetry {
@@ -91,10 +128,20 @@ export interface LoadedMcpTelemetry {
   hostConnected: boolean;
   stale: boolean;
   staleAgeMs: number | null;
+  usedBusFastPath?: boolean;
+  liveRefreshSucceeded?: boolean;
   conversationId: string | null;
   activeNode: CascadeNodeView | null;
   treeNodes: CascadeNodeView[];
   allNodes: CascadeNodeView[];
+  nodesByCascadeId?: Record<string, CascadeNodeView>;
+  snapshot?: LiveSnapshotFile | null;
+  quotaCache?: QuotaCacheFile | null;
+  trajectories?: Record<string, TrajectorySummaryRaw>;
+  generatorMetadataByCascade?: Record<string, GeneratorMetadataEntryRaw[]>;
+  stepsByCascade?: Record<string, TrajectoryStepRaw[]>;
+  stepOffsetByCascade?: Record<string, number>;
+  modelCatalog?: ModelCatalog;
   quota: QuotaSummaryView | null;
   billingRegime?: BillingRegimeView;
   smartGovernanceBanner: SmartGovernanceBanner | null;
@@ -106,7 +153,7 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: 'pulse_status_card',
     description:
-      'Generate a self-contained Flexoki Light/Dark HTML status card in $PULSE_STATE_DIR/cards/ for the active conversation, multi-agent topology, and quota buckets, returning an <agent-embed> tag and sidecar:// pill.',
+      'Render an inline Flexoki status card (ui://model-pulse/card.html on SEP-1865 UI hosts, or <agent-embed> HTML fallback in CLI/non-UI hosts) for the active conversation, multi-agent topology, and quota buckets.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -126,11 +173,61 @@ export const MCP_TOOL_DEFINITIONS = [
       },
       additionalProperties: false,
     },
+    _meta: {
+      ui: {
+        resourceUri: MCP_APP_CARD_URI,
+        visibility: ['model', 'app'],
+      },
+    },
+  },
+  {
+    name: 'pulse_open_cockpit',
+    description:
+      'Open the interactive Model Pulse SEP-1865 MCP App cockpit (ui://model-pulse/cockpit.html) for live HUD, Timeline, and Fleet observability across aux_pane and global entrypoints.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        view: {
+          type: 'string',
+          enum: ['hud', 'fleet'],
+          description: 'Optional initial cockpit view (defaults to hud).',
+        },
+        conversationId: {
+          type: 'string',
+          description: 'Optional 36-character conversation UUID to focus.',
+        },
+        theme: {
+          type: 'string',
+          enum: ['auto', 'light', 'dark'],
+          description: 'Optional color theme polarity (defaults to auto).',
+        },
+      },
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: {
+        resourceUri: MCP_APP_COCKPIT_URI,
+        visibility: ['model', 'app'],
+      },
+      [MCP_APP_AGY_UI_META_KEY]: {
+        entrypoints: [
+          {
+            type: 'aux_pane',
+            title: 'Model Pulse',
+            hideFloatingComposer: true,
+          },
+          {
+            type: 'global',
+            title: 'Pulse Fleet',
+          },
+        ],
+      },
+    },
   },
   {
     name: 'pulse_get_compute_budget',
     description:
-      'Query live active model routing, context window saturation (%), and 5h/weekly quota headroom before spawning parallel subagents or swarms; recommends inherit, pro, flash, or flash_lite with recommendedDisplayModel, 4-bucket bottleneckBucket, and crossFamilyFallbackSuggested.',
+      'Query live active model routing, context window saturation (%), and 5h/weekly quota headroom before spawning parallel subagents or swarms; recommends inherit, pro, flash, or flash_lite with recommendedDisplayModel, 4-bucket bottleneckBucket, billingRegime, and crossFamilyFallbackSuggested.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -150,6 +247,11 @@ export const MCP_TOOL_DEFINITIONS = [
         },
       },
       additionalProperties: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ['model', 'app'],
+      },
     },
   },
   {
@@ -188,6 +290,92 @@ export const MCP_TOOL_DEFINITIONS = [
         },
       },
       additionalProperties: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ['model', 'app'],
+      },
+    },
+  },
+  {
+    name: 'pulse_app_poll_snapshot',
+    description:
+      'App-only zero-token telemetry poll for ui://model-pulse iframes supporting hud, timeline, and fleet views with 34B ETag cache hits.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        view: {
+          type: 'string',
+          enum: ['hud', 'timeline', 'fleet'],
+          description: 'Snapshot view to poll.',
+        },
+        conversationId: {
+          type: 'string',
+          description: 'Optional 36-character conversation UUID (or null).',
+        },
+        scope: {
+          type: 'string',
+          enum: ['conversation', 'tree'],
+          description: 'Optional timeline scope override.',
+        },
+        etag: {
+          type: 'string',
+          description: 'Optional client ETag for 34-byte unchanged responses (or null).',
+        },
+      },
+      required: ['view'],
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ['app'],
+      },
+    },
+  },
+  {
+    name: 'pulse_app_set_config',
+    description:
+      'App-only zero-token atomic preference update for ui://model-pulse iframes (persists immediately without teardown events).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        inlineStampMode: {
+          type: 'string',
+          enum: ['smart', 'every-turn', 'off'],
+        },
+        hudSortMode: {
+          type: 'string',
+          enum: ['active-first', 'topology-tree'],
+        },
+        timelineScope: {
+          type: 'string',
+          enum: ['conversation', 'tree'],
+        },
+        stampOnOrchestratorHandoff: {
+          type: 'boolean',
+        },
+        preview2027CachePricing: {
+          type: 'boolean',
+        },
+        smartThresholds: {
+          type: 'object',
+          properties: {
+            contextWarnPct: { type: 'number', minimum: 1, maximum: 100 },
+            contextCriticalPct: { type: 'number', minimum: 1, maximum: 100 },
+            stampContextTriggerPct: { type: 'number', minimum: 1, maximum: 100 },
+            quotaLowTriggerPct: { type: 'number', minimum: 1, maximum: 100 },
+            heavyConcurrentAlertCount: { type: 'integer', minimum: 1, maximum: 100 },
+            heavyQuotaThresholdPct: { type: 'number', minimum: 1, maximum: 100 },
+          },
+          additionalProperties: false,
+        },
+      },
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ['app'],
+      },
     },
   },
 ] as const;
@@ -518,6 +706,7 @@ export async function loadMcpTelemetry(
   options: {
     explicitConversationId?: string | null;
     metaConversationId?: unknown;
+    forceLsRefresh?: boolean;
     context?: McpServerContext;
   } = {}
 ): Promise<LoadedMcpTelemetry> {
@@ -528,6 +717,7 @@ export async function loadMcpTelemetry(
   const config = loadConfig(paths.stateDir);
   const antigravityDataDir =
     options.context?.antigravityDataDir?.trim() ||
+    env.ANTIGRAVITY_APP_DATA_DIR?.trim() ||
     env.ANTIGRAVITY_DATA_DIR?.trim() ||
     path.join(os.homedir(), '.gemini', 'antigravity');
 
@@ -541,6 +731,11 @@ export async function loadMcpTelemetry(
   let liveQuotaRaw: RetrieveUserQuotaSummaryResponse | null = null;
   let hostConnected = Boolean(snapshot?.hostConnected);
   let liveRefreshSucceeded = false;
+  let trajectories: Record<string, TrajectorySummaryRaw> = {};
+  let generatorMetadataByCascade: Record<string, GeneratorMetadataEntryRaw[]> = {};
+  let stepsByCascade: Record<string, TrajectoryStepRaw[]> = {};
+  let stepOffsetByCascade: Record<string, number> = {};
+  let modelCatalog: ModelCatalog = buildCatalogFromMapFile(modelMap);
   const warnings: string[] = [];
   const apiProviders = new Set<string>();
 
@@ -558,10 +753,22 @@ export async function loadMcpTelemetry(
     (metaCidRaw && isValidUuid(metaCidRaw) ? metaCidRaw : null) ??
     (envCidRaw && isValidUuid(envCidRaw) ? envCidRaw : null);
 
+  // Hybrid Bus-First (<= 2500ms) + On-Demand Read-Only LS (1500ms) fallback (D-015)
+  const forceLsRefresh = Boolean(options.forceLsRefresh ?? options.context?.forceLsRefresh);
+  const parsedBusUpdatedAt = snapshot?.updatedAt ? Date.parse(snapshot.updatedAt) : Number.NaN;
+  const busAgeMs = Number.isFinite(parsedBusUpdatedAt) ? nowMs - parsedBusUpdatedAt : Number.NaN;
+  const usedBusFastPath =
+    snapshot !== null &&
+    snapshot.hostConnected === true &&
+    Number.isFinite(busAgeMs) &&
+    busAgeMs >= -MAX_FUTURE_CLOCK_SKEW_MS &&
+    busAgeMs <= BUS_FRESH_MS &&
+    !forceLsRefresh;
+
   const lsAddress = env.ANTIGRAVITY_LS_ADDRESS?.trim() || '';
   const lsCsrf = env.ANTIGRAVITY_CSRF_TOKEN?.trim() || '';
 
-  if (lsAddress && lsCsrf) {
+  if (!usedBusFastPath && lsAddress && lsCsrf) {
     const lsClient = new ReadOnlyLsClient({
       address: lsAddress,
       csrfToken: lsCsrf,
@@ -574,12 +781,11 @@ export async function loadMcpTelemetry(
         lsClient.getAllCascadeTrajectories(),
       ]);
 
-      const catalog =
+      modelCatalog =
         modelRes.status === 'fulfilled'
           ? buildModelCatalog(modelRes.value)
           : buildCatalogFromMapFile(modelMap);
 
-      let trajectories: Record<string, TrajectorySummaryRaw> = {};
       if (trajRes.status === 'fulfilled') {
         trajectories = trajRes.value.trajectorySummaries ?? {};
         liveRefreshSucceeded = true;
@@ -619,9 +825,9 @@ export async function loadMcpTelemetry(
           })
           .slice(0, MAX_LIVE_META_CASCADES);
 
-        const generatorMetadataByCascade: Record<string, GeneratorMetadataEntryRaw[]> = {};
-        const stepsByCascade: Record<string, TrajectoryStepRaw[]> = {};
-        const stepOffsetByCascade: Record<string, number> = {};
+        generatorMetadataByCascade = {};
+        stepsByCascade = {};
+        stepOffsetByCascade = {};
 
         await Promise.all(
           prioritizedIds.map(async (cid) => {
@@ -661,7 +867,7 @@ export async function loadMcpTelemetry(
           generatorMetadataByCascade,
           stepsByCascade,
           stepOffsetByCascade,
-          modelCatalog: catalog,
+          modelCatalog,
           quotaBaselines: quotaCache?.cascadeBaselines,
           prevNodesByCascadeId: nodesByCascadeId,
           smartThresholds: config.smartThresholds,
@@ -679,8 +885,7 @@ export async function loadMcpTelemetry(
   let staleAgeMs: number | null = null;
   let stale = false;
   if (!liveRefreshSucceeded) {
-    const parsedUpdatedAt = snapshot?.updatedAt ? Date.parse(snapshot.updatedAt) : Number.NaN;
-    staleAgeMs = Number.isFinite(parsedUpdatedAt) ? Math.max(0, nowMs - parsedUpdatedAt) : null;
+    staleAgeMs = Number.isFinite(busAgeMs) ? Math.max(0, busAgeMs) : null;
     stale =
       snapshot === null ||
       !snapshot.hostConnected ||
@@ -736,6 +941,7 @@ export async function loadMcpTelemetry(
       }
     : null;
 
+  // L-035: Re-evaluate billing regime after generatorMetadata resolves so apiProvider hints apply
   const billingRegime =
     apiProviders.size > 0 || !quota?.billingRegime
       ? detectBillingRegime({
@@ -756,10 +962,20 @@ export async function loadMcpTelemetry(
     hostConnected,
     stale,
     staleAgeMs,
+    usedBusFastPath,
+    liveRefreshSucceeded,
     conversationId,
     activeNode,
     treeNodes,
     allNodes,
+    nodesByCascadeId,
+    snapshot,
+    quotaCache,
+    trajectories,
+    generatorMetadataByCascade,
+    stepsByCascade,
+    stepOffsetByCascade,
+    modelCatalog,
     quota,
     billingRegime,
     smartGovernanceBanner,
@@ -1128,6 +1344,370 @@ const ALLOWED_PREF_KEYS = new Set([
   'smartThresholds',
 ]);
 
+const ALLOWED_APP_CONFIG_KEYS = new Set([
+  'inlineStampMode',
+  'hudSortMode',
+  'timelineScope',
+  'stampOnOrchestratorHandoff',
+  'preview2027CachePricing',
+  'smartThresholds',
+]);
+
+const ALLOWED_POLL_KEYS = new Set(['view', 'conversationId', 'scope', 'etag']);
+
+function resolveClientSupportsUi(context: McpServerContext): boolean {
+  if (context.clientSupportsUi !== undefined) {
+    return context.clientSupportsUi;
+  }
+  return sessionUiSupportMap.get(context) ?? false;
+}
+
+function createEmptyQuotaSummary(
+  fetchedAt: string,
+  billingRegime?: BillingRegimeView
+): QuotaSummaryView {
+  return {
+    fetchedAt,
+    buckets: [],
+    gemini5h: null,
+    geminiWeekly: null,
+    thirdParty5h: null,
+    thirdPartyWeekly: null,
+    treeNetDelta5hPct: null,
+    burnRate5hPctPerMin: null,
+    ...(billingRegime ? { billingRegime } : {}),
+  };
+}
+
+function stripVolatileFleetFields(
+  fleet: Omit<FleetSnapshotResponse, 'etag' | 'generatedAt' | 'unchanged'>
+) {
+  return {
+    hostConnected: fleet.hostConnected,
+    activeHeadline: fleet.activeHeadline,
+    projects: fleet.projects.map((project) => ({
+      ...project,
+      trees: project.trees.map((tree) => {
+        const { elapsedMs: _ignoredElapsed, nodes, ...restTree } = tree;
+        return {
+          ...restTree,
+          nodes: nodes.map((node) => {
+            const { phaseElapsedMs: _ignoredNodeElapsed, ...restNode } = node;
+            return restNode;
+          }),
+        };
+      }),
+    })),
+    topQuotaBurners: fleet.topQuotaBurners,
+    ...(fleet.topCostBurners !== undefined ? { topCostBurners: fleet.topCostBurners } : {}),
+    ...(fleet.finOpsSummary !== undefined ? { finOpsSummary: fleet.finOpsSummary } : {}),
+    quota: stripQuotaVolatileFields(fleet.quota),
+  };
+}
+
+function getNodesMap(telemetry: LoadedMcpTelemetry): Record<string, CascadeNodeView> {
+  if (telemetry.nodesByCascadeId) {
+    return telemetry.nodesByCascadeId;
+  }
+  const map: Record<string, CascadeNodeView> = {};
+  for (const node of telemetry.allNodes) {
+    map[node.cascadeId] = node;
+  }
+  return map;
+}
+
+function buildHudSnapshotFromTelemetry(
+  telemetry: LoadedMcpTelemetry,
+  clientEtag?: string | null
+): HudSnapshotResponse | UnchangedEtagResponse {
+  const rootCascadeId =
+    telemetry.activeNode?.rootCascadeId ?? telemetry.conversationId ?? null;
+  const breadcrumb = buildBreadcrumb(
+    rootCascadeId,
+    telemetry.conversationId,
+    getNodesMap(telemetry)
+  );
+  const quota =
+    telemetry.quota ??
+    createEmptyQuotaSummary(telemetry.generatedAt, telemetry.billingRegime);
+  const smartGovernanceBanner = evaluateSmartGovernanceBanner(
+    telemetry.treeNodes,
+    quota.gemini5h?.remainingPct ?? null,
+    quota.burnRate5hPctPerMin,
+    telemetry.config
+  );
+  const semanticInput = {
+    hostConnected: telemetry.hostConnected,
+    activeConversationId: telemetry.conversationId,
+    rootCascadeId,
+    breadcrumb,
+    activeNode: telemetry.activeNode,
+    treeNodes: telemetry.treeNodes,
+    smartGovernanceBanner,
+    quota,
+    config: telemetry.config,
+    warnings: [...telemetry.warnings],
+  };
+  const etag = computeHudSemanticEtag(semanticInput);
+  if (isEtagMatch(clientEtag, etag)) {
+    return makeUnchangedResponse(etag);
+  }
+  return {
+    etag,
+    generatedAt: telemetry.generatedAt,
+    ...semanticInput,
+  };
+}
+
+function buildTimelineSnapshotFromTelemetry(
+  telemetry: LoadedMcpTelemetry,
+  scope?: 'conversation' | 'tree',
+  clientEtag?: string | null
+): TimelineSnapshotResponse | UnchangedEtagResponse {
+  const resolvedScope: 'conversation' | 'tree' = scope ?? telemetry.config.timelineScope;
+  const result = buildTimelineTurns({
+    activeConversationId: telemetry.conversationId ?? '',
+    scope: resolvedScope,
+    nodesByCascadeId: getNodesMap(telemetry),
+    generatorMetadataByCascade: telemetry.generatorMetadataByCascade ?? {},
+    modelCatalog: telemetry.modelCatalog ?? buildModelCatalog(null),
+    stepsByCascade: telemetry.stepsByCascade ?? {},
+    stepOffsetByCascade: telemetry.stepOffsetByCascade ?? {},
+    preview2027CachePricing: telemetry.config.preview2027CachePricing,
+    pricingOverrides: telemetry.config.pricingOverrides,
+    cachePolicy: telemetry.config.preview2027CachePricing ? '2027-01-12' : 'auto',
+  });
+  const semanticPayload: Omit<TimelineSnapshotResponse, 'etag' | 'generatedAt' | 'unchanged'> = {
+    rootCascadeId: result.rootCascadeId,
+    scope: result.scope,
+    turns: result.turns,
+    ...(result.orchestratorSplit ? { orchestratorSplit: result.orchestratorSplit } : {}),
+  };
+  const etag = computeDeterministicEtag(semanticPayload);
+  if (isEtagMatch(clientEtag, etag)) {
+    return makeUnchangedResponse(etag);
+  }
+  return {
+    etag,
+    generatedAt: telemetry.generatedAt,
+    ...semanticPayload,
+  };
+}
+
+function buildFleetSnapshotFromTelemetry(
+  telemetry: LoadedMcpTelemetry,
+  clientEtag?: string | null
+): FleetSnapshotResponse | UnchangedEtagResponse {
+  const quota =
+    telemetry.quota ??
+    createEmptyQuotaSummary(telemetry.generatedAt, telemetry.billingRegime);
+  let fleet: FleetSnapshotResponse;
+  if (!telemetry.liveRefreshSucceeded && telemetry.snapshot?.fleet) {
+    const rawFleet = telemetry.snapshot.fleet;
+    const fleetQuota =
+      telemetry.billingRegime &&
+      rawFleet.quota?.billingRegime?.regime !== telemetry.billingRegime.regime
+        ? { ...rawFleet.quota, billingRegime: telemetry.billingRegime }
+        : rawFleet.quota;
+    const semanticFleet: Omit<FleetSnapshotResponse, 'etag' | 'generatedAt' | 'unchanged'> = {
+      hostConnected: telemetry.hostConnected,
+      activeHeadline: rawFleet.activeHeadline,
+      projects: rawFleet.projects,
+      topQuotaBurners: rawFleet.topQuotaBurners,
+      ...(rawFleet.topCostBurners !== undefined ? { topCostBurners: rawFleet.topCostBurners } : {}),
+      ...(rawFleet.finOpsSummary !== undefined ? { finOpsSummary: rawFleet.finOpsSummary } : {}),
+      quota: fleetQuota,
+    };
+    const etag = computeDeterministicEtag(stripVolatileFleetFields(semanticFleet));
+    fleet = {
+      etag,
+      generatedAt: telemetry.generatedAt,
+      ...semanticFleet,
+    };
+  } else {
+    const built = buildFleetSnapshot({
+      nowMs: telemetry.nowMs,
+      hostConnected: telemetry.hostConnected,
+      trajectories: telemetry.trajectories ?? {},
+      nodesByCascadeId: getNodesMap(telemetry),
+      quota,
+      cascadeBaselines: telemetry.quotaCache?.cascadeBaselines ?? {},
+      generatorMetadataByCascade: telemetry.generatorMetadataByCascade ?? {},
+      modelCatalog: telemetry.modelCatalog ?? buildModelCatalog(null),
+      preview2027CachePricing: telemetry.config.preview2027CachePricing,
+      pricingOverrides: telemetry.config.pricingOverrides,
+      cachePolicy: telemetry.config.preview2027CachePricing ? '2027-01-12' : 'auto',
+    });
+    const { generatedAt: _ignoredGen, unchanged: _ignoredUnch, ...semantic } = built;
+    const etag = computeDeterministicEtag(stripVolatileFleetFields(semantic));
+    fleet = {
+      etag,
+      generatedAt: telemetry.generatedAt,
+      ...semantic,
+    };
+  }
+
+  if (isEtagMatch(clientEtag, fleet.etag)) {
+    return makeUnchangedResponse(fleet.etag);
+  }
+  return fleet;
+}
+
+function getTreeOldestTimestampMs(nodes: CascadeNodeView[]): number {
+  let maxMs = 0;
+  for (const node of nodes) {
+    const ms = Date.parse(node.lastModifiedTime);
+    if (Number.isFinite(ms) && ms > maxMs) {
+      maxMs = ms;
+    }
+  }
+  return maxMs;
+}
+
+function serializedBytes(payload: unknown): number {
+  return Buffer.byteLength(JSON.stringify(payload), 'utf8');
+}
+
+function truncateCardPayload(
+  payload: McpAppCardPayload,
+  maxBytes: number
+): McpAppCardPayload {
+  if (serializedBytes(payload) <= maxBytes) {
+    return payload;
+  }
+  const activeId = payload.activeNode?.cascadeId ?? null;
+  const remaining = [...payload.treeNodes];
+  let candidate: McpAppCardPayload = { ...payload, treeNodes: remaining };
+  while (remaining.length > 0 && serializedBytes(candidate) > maxBytes) {
+    let dropIdx = remaining.length - 1;
+    while (dropIdx >= 0 && remaining[dropIdx].cascadeId === activeId) {
+      dropIdx -= 1;
+    }
+    if (dropIdx < 0) {
+      break;
+    }
+    remaining.splice(dropIdx, 1);
+    candidate = { ...payload, treeNodes: remaining };
+  }
+  if (serializedBytes(candidate) > maxBytes && candidate.treeNodes.length > 0) {
+    candidate = { ...candidate, treeNodes: [] };
+  }
+  return candidate;
+}
+
+function truncateCockpitPayload(
+  payload: McpAppCockpitPayload,
+  maxBytes: number
+): McpAppCockpitPayload {
+  if (serializedBytes(payload) <= maxBytes) {
+    return payload;
+  }
+
+  let truncated = false;
+  const nextHud = payload.hud
+    ? { ...payload.hud, treeNodes: [...payload.hud.treeNodes] }
+    : null;
+  const nextFleet = payload.fleet
+    ? {
+        ...payload.fleet,
+        projects: payload.fleet.projects.map((p) => ({
+          ...p,
+          trees: [...p.trees],
+        })),
+        topQuotaBurners: [...payload.fleet.topQuotaBurners],
+        ...(payload.fleet.topCostBurners
+          ? { topCostBurners: [...payload.fleet.topCostBurners] }
+          : {}),
+      }
+    : null;
+
+  let candidate: McpAppCockpitPayload = {
+    ...payload,
+    hud: nextHud,
+    fleet: nextFleet,
+  };
+
+  const markTruncated = () => {
+    if (!truncated) {
+      truncated = true;
+      candidate = { ...candidate, truncated: true };
+    }
+  };
+
+  // Phase 1: Drop oldest idle trees from fleet.projects first
+  if (nextFleet) {
+    const idleRefs: Array<{ projectKey: string; rootCascadeId: string; lastModMs: number; elapsedMs: number }> = [];
+    for (const project of nextFleet.projects) {
+      for (const tree of project.trees) {
+        if (tree.rootPhase === 'IDLE') {
+          idleRefs.push({
+            projectKey: project.projectKey,
+            rootCascadeId: tree.rootCascadeId,
+            lastModMs: getTreeOldestTimestampMs(tree.nodes),
+            elapsedMs: tree.elapsedMs,
+          });
+        }
+      }
+    }
+    idleRefs.sort((a, b) => {
+      if (a.lastModMs !== b.lastModMs) return a.lastModMs - b.lastModMs;
+      if (b.elapsedMs !== a.elapsedMs) return b.elapsedMs - a.elapsedMs;
+      return a.rootCascadeId < b.rootCascadeId ? -1 : a.rootCascadeId > b.rootCascadeId ? 1 : 0;
+    });
+
+    for (const ref of idleRefs) {
+      if (serializedBytes(candidate) <= maxBytes) break;
+      const projIdx = nextFleet.projects.findIndex((p) => p.projectKey === ref.projectKey);
+      if (projIdx === -1) continue;
+      const proj = nextFleet.projects[projIdx];
+      const treeIdx = proj.trees.findIndex((t) => t.rootCascadeId === ref.rootCascadeId);
+      if (treeIdx === -1) continue;
+      proj.trees.splice(treeIdx, 1);
+      if (proj.trees.length === 0) {
+        nextFleet.projects.splice(projIdx, 1);
+      }
+      markTruncated();
+    }
+  }
+
+  // Phase 2: If still oversized, trim non-active hud.treeNodes and fleet nodes/trees
+  if (nextHud && serializedBytes(candidate) > maxBytes) {
+    const activeId = nextHud.activeNode?.cascadeId ?? nextHud.activeConversationId;
+    while (nextHud.treeNodes.length > 0 && serializedBytes(candidate) > maxBytes) {
+      let dropIdx = nextHud.treeNodes.length - 1;
+      while (dropIdx >= 0 && nextHud.treeNodes[dropIdx].cascadeId === activeId) {
+        dropIdx -= 1;
+      }
+      if (dropIdx < 0) break;
+      nextHud.treeNodes.splice(dropIdx, 1);
+      markTruncated();
+    }
+  }
+
+  if (nextFleet && serializedBytes(candidate) > maxBytes) {
+    while (nextFleet.projects.length > 0 && serializedBytes(candidate) > maxBytes) {
+      const lastProj = nextFleet.projects[nextFleet.projects.length - 1];
+      if (lastProj.trees.length > 0) {
+        lastProj.trees.pop();
+        markTruncated();
+      }
+      if (lastProj.trees.length === 0) {
+        nextFleet.projects.pop();
+      }
+    }
+  }
+
+  if (nextFleet && serializedBytes(candidate) > maxBytes) {
+    nextFleet.topQuotaBurners = [];
+    if (nextFleet.topCostBurners) {
+      nextFleet.topCostBurners = [];
+    }
+    markTruncated();
+  }
+
+  return candidate;
+}
+
 async function handlePulseStatusCard(
   args: Record<string, unknown>,
   meta: Record<string, unknown> | undefined,
@@ -1164,6 +1744,50 @@ async function handlePulseStatusCard(
     cardWarnings.push('Telemetry snapshot is stale (> 30s).');
   }
 
+  const summary = buildStatusCardSummary(telemetry);
+
+  if (resolveClientSupportsUi(context)) {
+    const rawCardPayload: McpAppCardPayload = {
+      kind: 'pulse_status_card',
+      generatedAt: telemetry.generatedAt,
+      hostConnected: telemetry.hostConnected,
+      stale: telemetry.stale,
+      staleAgeMs: telemetry.staleAgeMs,
+      conversationId: telemetry.conversationId,
+      theme,
+      includeTree,
+      activeNode: telemetry.activeNode,
+      treeNodes: includeTree ? telemetry.treeNodes : [],
+      quota: telemetry.quota,
+      smartGovernanceBanner: telemetry.smartGovernanceBanner,
+      summary,
+      sidecarPill: SIDECAR_PILL_MARKDOWN,
+      warnings: cardWarnings,
+    };
+    const cardPayload = truncateCardPayload(rawCardPayload, INIT_PAYLOAD_SAFE_MAX_BYTES);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(
+            {
+              ok: true,
+              conversationId: telemetry.conversationId,
+              sidecarPill: SIDECAR_PILL_MARKDOWN,
+              summary,
+              hostConnected: telemetry.hostConnected,
+              stale: telemetry.stale,
+              nodeCount: cardPayload.treeNodes.length,
+            },
+            null,
+            2
+          ),
+        },
+      ],
+      structuredContent: cardPayload,
+    };
+  }
+
   const persisted = writeStatusCardFile(
     {
       conversationId: telemetry.conversationId,
@@ -1192,11 +1816,181 @@ async function handlePulseStatusCard(
     fileUri: persisted.fileUri,
     embedTag: `<agent-embed src="${persisted.fileUri}"></agent-embed>`,
     sidecarPill: SIDECAR_PILL_MARKDOWN,
-    summary: buildStatusCardSummary(telemetry),
+    summary,
     hostConnected: telemetry.hostConnected,
     stale: telemetry.stale,
     nodeCount: telemetry.treeNodes.length,
   });
+}
+
+async function handlePulseOpenCockpit(
+  args: Record<string, unknown>,
+  meta: Record<string, unknown> | undefined,
+  context: McpServerContext
+): Promise<McpToolCallResult> {
+  const { uuid: explicitCid } = parseExplicitUuidArg(args);
+
+  let initialView: 'hud' | 'fleet' = 'hud';
+  if (Object.hasOwn(args, 'view') && args.view !== undefined) {
+    if (args.view !== 'hud' && args.view !== 'fleet') {
+      return makeToolError('Invalid view: expected hud | fleet');
+    }
+    initialView = args.view;
+  }
+
+  let theme: CardThemeMode = 'auto';
+  if (Object.hasOwn(args, 'theme') && args.theme !== undefined) {
+    if (args.theme !== 'auto' && args.theme !== 'light' && args.theme !== 'dark') {
+      return makeToolError('Invalid theme: expected auto | light | dark');
+    }
+    theme = args.theme;
+  }
+
+  const telemetry = await loadMcpTelemetry({
+    explicitConversationId: explicitCid,
+    metaConversationId: meta?.['antigravity.google/conversation_id'],
+    context,
+  });
+
+  const hud = buildHudSnapshotFromTelemetry(telemetry) as HudSnapshotResponse;
+  const fleet = buildFleetSnapshotFromTelemetry(telemetry) as FleetSnapshotResponse;
+  const rawPayload: McpAppCockpitPayload = {
+    kind: 'pulse_open_cockpit',
+    initialView,
+    theme,
+    hud,
+    fleet,
+    sidecarPill: SIDECAR_PILL_MARKDOWN,
+  };
+  const payload = truncateCockpitPayload(rawPayload, INIT_PAYLOAD_SAFE_MAX_BYTES);
+
+  return {
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify(
+          {
+            ok: true,
+            initialView,
+            sidecarPill: SIDECAR_PILL_MARKDOWN,
+            truncated: Boolean(payload.truncated),
+            summary: buildStatusCardSummary(telemetry),
+          },
+          null,
+          2
+        ),
+      },
+    ],
+    structuredContent: payload,
+  };
+}
+
+async function handlePulseAppPollSnapshot(
+  args: Record<string, unknown>,
+  meta: Record<string, unknown> | undefined,
+  context: McpServerContext
+): Promise<McpToolCallResult> {
+  for (const key of Object.getOwnPropertyNames(args)) {
+    if (!ALLOWED_POLL_KEYS.has(key)) {
+      return makeToolError(`Unknown poll parameter: ${key}`);
+    }
+  }
+
+  const view = args.view;
+  if (view !== 'hud' && view !== 'timeline' && view !== 'fleet') {
+    return makeToolError('Invalid view: expected hud | timeline | fleet');
+  }
+
+  const { uuid: explicitCid } = parseExplicitUuidArg(args);
+
+  let scope: 'conversation' | 'tree' | undefined;
+  if (Object.hasOwn(args, 'scope') && args.scope !== undefined) {
+    if (args.scope !== 'conversation' && args.scope !== 'tree') {
+      return makeToolError('Invalid scope: expected conversation | tree');
+    }
+    scope = args.scope;
+  }
+
+  let clientEtag: string | null | undefined;
+  if (Object.hasOwn(args, 'etag') && args.etag !== undefined) {
+    if (args.etag !== null && typeof args.etag !== 'string') {
+      return makeToolError('Invalid etag: expected string or null');
+    }
+    clientEtag = args.etag;
+  }
+
+  const telemetry = await loadMcpTelemetry({
+    explicitConversationId: explicitCid,
+    metaConversationId: meta?.['antigravity.google/conversation_id'],
+    context,
+  });
+
+  let result:
+    | HudSnapshotResponse
+    | TimelineSnapshotResponse
+    | FleetSnapshotResponse
+    | UnchangedEtagResponse;
+  if (view === 'hud') {
+    result = buildHudSnapshotFromTelemetry(telemetry, clientEtag);
+  } else if (view === 'timeline') {
+    result = buildTimelineSnapshotFromTelemetry(telemetry, scope, clientEtag);
+  } else {
+    result = buildFleetSnapshotFromTelemetry(telemetry, clientEtag);
+  }
+
+  return {
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify(result),
+      },
+    ],
+    structuredContent: result,
+  };
+}
+
+function handlePulseAppSetConfig(
+  args: Record<string, unknown>,
+  context: McpServerContext
+): McpToolCallResult {
+  const keys = Object.getOwnPropertyNames(args);
+  if (keys.length === 0) {
+    return makeToolError('At least one config setting must be provided');
+  }
+  for (const key of keys) {
+    if (!ALLOWED_APP_CONFIG_KEYS.has(key)) {
+      return makeToolError(`Unknown or disallowed app config field: ${key}`);
+    }
+  }
+
+  const validated = validateConfigPatch(args);
+  const hasEffectiveSetting =
+    validated.inlineStampMode !== undefined ||
+    validated.hudSortMode !== undefined ||
+    validated.timelineScope !== undefined ||
+    validated.stampOnOrchestratorHandoff !== undefined ||
+    validated.preview2027CachePricing !== undefined ||
+    (validated.smartThresholds !== undefined && Object.keys(validated.smartThresholds).length > 0);
+
+  if (!hasEffectiveSetting) {
+    return makeToolError('At least one recognized config setting must be provided');
+  }
+
+  const config = updateConfigPartial(validated, context.stateDir);
+  const payload = {
+    ok: true,
+    config,
+    sidecarPill: SIDECAR_PILL_MARKDOWN,
+  };
+  return {
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify(payload, null, 2),
+      },
+    ],
+    structuredContent: payload,
+  };
 }
 
 async function handlePulseGetComputeBudget(
@@ -1294,10 +2088,16 @@ export async function dispatchToolCall(
     switch (name) {
       case 'pulse_status_card':
         return await handlePulseStatusCard(args, meta, context);
+      case 'pulse_open_cockpit':
+        return await handlePulseOpenCockpit(args, meta, context);
       case 'pulse_get_compute_budget':
         return await handlePulseGetComputeBudget(args, meta, context);
       case 'pulse_set_preference':
         return handlePulseSetPreference(args, context);
+      case 'pulse_app_poll_snapshot':
+        return await handlePulseAppPollSnapshot(args, meta, context);
+      case 'pulse_app_set_config':
+        return handlePulseAppSetConfig(args, context);
       default:
         return makeToolError(`Unknown tool: ${name}`);
     }
@@ -1359,6 +2159,12 @@ export async function handleJsonRpcMessage(
         typeof params.protocolVersion === 'string' && params.protocolVersion.trim()
           ? params.protocolVersion.trim()
           : DEFAULT_PROTOCOL_VERSION;
+      const uiExt =
+        isPlainRecord(params.capabilities) &&
+        isPlainRecord(params.capabilities.extensions)
+          ? params.capabilities.extensions[MCP_APP_EXTENSION_KEY]
+          : undefined;
+      sessionUiSupportMap.set(context, Boolean(uiExt));
       return {
         jsonrpc: '2.0',
         id: rawId as string | number,
@@ -1367,6 +2173,14 @@ export async function handleJsonRpcMessage(
           capabilities: {
             tools: {
               listChanged: false,
+            },
+            resources: {
+              listChanged: false,
+            },
+            extensions: {
+              [MCP_APP_EXTENSION_KEY]: {
+                mimeTypes: [MCP_APP_MIME_TYPE],
+              },
             },
           },
           serverInfo: {
@@ -1383,6 +2197,57 @@ export async function handleJsonRpcMessage(
         id: rawId as string | number,
         result: {},
       };
+    }
+
+    case 'resources/list': {
+      return {
+        jsonrpc: '2.0',
+        id: rawId as string | number,
+        result: {
+          resources: listMcpAppResources(),
+        },
+      };
+    }
+
+    case 'resources/read': {
+      const uri = typeof params.uri === 'string' ? params.uri.trim() : '';
+      if (!uri) {
+        return {
+          jsonrpc: '2.0',
+          id: rawId as string | number,
+          error: {
+            code: -32602,
+            message: 'Invalid params: missing resource uri',
+          },
+        };
+      }
+      try {
+        const readResult = readMcpAppResource(uri, { distDir: context.distDir });
+        return {
+          jsonrpc: '2.0',
+          id: rawId as string | number,
+          result: readResult,
+        };
+      } catch (err) {
+        if (err instanceof McpResourceNotFoundError) {
+          return {
+            jsonrpc: '2.0',
+            id: rawId as string | number,
+            error: {
+              code: err.code,
+              message: err.message,
+            },
+          };
+        }
+        return {
+          jsonrpc: '2.0',
+          id: rawId as string | number,
+          error: {
+            code: -32603,
+            message: err instanceof Error ? err.message : String(err),
+          },
+        };
+      }
     }
 
     case 'tools/list': {
@@ -1427,6 +2292,7 @@ export async function handleJsonRpcMessage(
 }
 
 export function startMcpServer(context: McpServerContext = {}): void {
+  const sessionContext: McpServerContext = { ...context };
   const decoder = new McpFrameDecoder();
   let queue: Promise<void> = Promise.resolve();
 
@@ -1456,7 +2322,7 @@ export function startMcpServer(context: McpServerContext = {}): void {
           return;
         }
 
-        const response = await handleJsonRpcMessage(parsed, context);
+        const response = await handleJsonRpcMessage(parsed, sessionContext);
         if (response !== null) {
           process.stdout.write(serializeJsonRpcMessage(response, frame.framing));
         }

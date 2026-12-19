@@ -17,7 +17,7 @@ import { runStatusCommand } from './status-formatter';
 import { runStatuslineCommand } from './statusline';
 import { runTopCommand } from './top-tui';
 
-export const CLI_VERSION = '0.3.0';
+export const CLI_VERSION = '1.0.0';
 
 export type DoctorCheckId =
   | 'runtime'
@@ -64,6 +64,8 @@ const REQUIRED_PLUGIN_FILES = [
   'dist/hook-probe.cjs',
   'dist/mcp.cjs',
   'dist/cli.cjs',
+  'dist/mcp-app-cockpit.html',
+  'dist/mcp-app-card.html',
   'sidecars/pulse_cockpit/dist/server.mjs',
   'sidecars/pulse_cockpit/dist/ui.js',
 ] as const;

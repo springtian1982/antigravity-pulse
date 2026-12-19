@@ -39,8 +39,14 @@ function resolveStateDir(overrideDir) {
   const envStateDir = process.env.ANTIGRAVITY_PULSE_STATE_DIR?.trim();
   const pluginData = process.env.PLUGIN_DATA?.trim();
   const appDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR?.trim() || process.env.ANTIGRAVITY_DATA_DIR?.trim() || path.join(os.homedir(), ".gemini", "antigravity");
-  const chosen = trimmedOverride || envStateDir || pluginData || path.join(appDataDir, "plugin_data", "antigravity-pulse");
-  return path.resolve(chosen);
+  if (trimmedOverride) return path.resolve(trimmedOverride);
+  if (envStateDir) return path.resolve(envStateDir);
+  if (pluginData) return path.resolve(pluginData);
+  const legacyDir = path.join(appDataDir, "plugin_data", "antigravity-pulse");
+  if (existsSync(legacyDir)) {
+    return path.resolve(legacyDir);
+  }
+  return path.resolve(path.join(appDataDir, "plugin_data", "model-pulse"));
 }
 function getStatePaths(overrideDir) {
   const stateDir = resolveStateDir(overrideDir);
@@ -5826,7 +5832,7 @@ async function createPulseSidecarServer(options = {}) {
       const health = engine.getHealthInfo();
       return {
         ok: true,
-        version: "0.3.0",
+        version: "1.0.0",
         lsConnected: health.lsConnected,
         stateDir: health.stateDir,
         activeConversationId: health.activeConversationId,

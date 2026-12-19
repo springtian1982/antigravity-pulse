@@ -473,3 +473,59 @@
   1. Default shared flex children to `flex: 0 0 auto; align-content: flex-start;` (`styles.css` line 2225).
   2. Scope `flex: 1 1 200px;` strictly to row-oriented parents (`.pulse-billing-overview-banner .pulse-billing-clause-list`, line 2237).
 - **Verified By**: [`sidecars/pulse_cockpit/styles.css`](../../sidecars/pulse_cockpit/styles.css) lines 2198–2240; [`V2_WAVE_3_AUDIT.md`](./V2_WAVE_3_AUDIT.md) §7.1–§7.2 (`w3-vis-v3` `ulRect.h = 40.7`, `overflowOk: true`).
+
+---
+
+## `L-041`: `@modelcontextprotocol/ext-apps@2.2.0` Bundle Bloat, `new Function` & Dual Apache-2.0/MIT License
+
+- **Symptom**: Bundling `@modelcontextprotocol/ext-apps@2.2.0` directly produces `225,403 B` minified (`zod/v4` `~90 KB` + `client` `74.7 KB`), leaving insufficient headroom under `< 256,000 B` cockpit / `< 122,880 B` card budgets; `./app-with-deps` (`257.8 KB`) contains `new Function`; and `node_modules/@modelcontextprotocol/ext-apps/LICENSE` is dual Apache-2.0/MIT even though `package.json` line 9 declares `"license": "MIT"`.
+- **Root Cause**: The SDK ships full runtime Zod v4 schemas and dynamic helpers intended for general web hosts rather than size-constrained `default-src 'none'` inline iframes, and the MCP project is undergoing a MIT → Apache-2.0 relicensing transition.
+- **Actionable Prevention Rule**:
+  1. Adopt Option A (`D-015`): keep `@modelcontextprotocol/ext-apps@2.2.0` strictly in `devDependencies` for `import type` and Zod wire-conformance unit tests (`tests/unit/mcp-app-transport.test.ts`), and ship a tiny zero-dep SEP-1865 `2026-01-26` `window.parent.postMessage` client in `src/ui/transport-mcp-app.ts` (`cockpit 147,898 B`, `card 28,072 B`, `0` `fetch(` / `eval(` / `new Function`).
+  2. Attribute both MIT and Apache-2.0 notices cleanly in `THIRD_PARTY_NOTICES.md` during `V2-DOC-1` and re-run `npm run pack:marketplace` before publish.
+- **Verified By**: [`DECISION_LOG.md`](./DECISION_LOG.md) `D-015` Option A Addendum; `node_modules/@modelcontextprotocol/ext-apps/LICENSE`; [`V2_WAVE_4_AUDIT.md`](./V2_WAVE_4_AUDIT.md) §2.2.
+
+---
+
+## `L-042`: Headless Chromium `deviceScaleFactor: 2` Halving Opaque-Origin `<iframe sandbox>` Viewport
+
+- **Symptom**: Running Playwright visual QA against opaque-origin `<iframe sandbox="allow-scripts">` hosting `dist/mcp-app-cockpit.html` / `card.html` at `deviceScaleFactor: 2` reports a halved CSS viewport (`180×410` instead of `360×820`), triggering false narrow-layout clipping and truncation failures.
+- **Root Cause**: Headless Chromium (build `1255`) mis-scales opaque-origin sandboxed iframe CSS viewports by `1 / deviceScaleFactor`.
+- **Actionable Prevention Rule**:
+  1. Execute sandboxed Track B MCP App visual QA at `deviceScaleFactor: 1`.
+  2. Assert `window.innerWidth` and `window.innerHeight` explicitly inside the iframe before capturing overflow, contrast, or screenshot metrics.
+- **Verified By**: Wave 4 `w4-vis` / `w4-vis-v2` QA captures; [`V2_WAVE_4_AUDIT.md`](./V2_WAVE_4_AUDIT.md) §5.
+
+---
+
+## `L-043`: `agy 1.6.1` `.antigravity-plugin/plugin.json` Precedence Over Root `plugin.json` (`W4-F01`)
+
+- **Symptom**: Once Wave 4 adds `.antigravity-plugin/plugin.json` (Track B) alongside root `plugin.json` (Track A), repo-root `agy plugin validate . --json` selects `.antigravity-plugin/plugin.json` (`name: "model-pulse"`) and emits `2` warnings instead of `1`: `AGENTS.md` (`L-008`) plus `"file": "plugin.json", "message": "ignored: .antigravity-plugin/plugin.json takes precedence"`.
+- **Root Cause**: `agy 1.6.1` prioritizes `.antigravity-plugin/plugin.json` over root `plugin.json` when both coexist in a directory.
+- **Actionable Prevention Rule**:
+  1. Treat the 2 repo-root warnings as expected under dual-manifest coexistence (`0` errors, `components.rules === 0`).
+  2. Validate BOTH distributed outputs separately with `--strict --json`: installed Track A (`~/.gemini/config/plugins/antigravity-pulse`, no `.antigravity-plugin/`) and staged Track B (`.marketplace-dist/`, no root `plugin.json` or `sidecars/`), requiring `"findings": []` on both.
+- **Verified By**: [`V2_WAVE_4_AUDIT.md`](./V2_WAVE_4_AUDIT.md) §4.1–§4.3 (`W4-F01`); [`DECISION_LOG.md`](./DECISION_LOG.md) `D-015` Addendum.
+
+---
+
+## `L-044`: `Bus-First <= 2500ms` Freshness Backdating, Optional `LoadedMcpTelemetry` Fields & `buildFleetSnapshot()`
+
+- **Symptom**: (1) E2E test `4B` (`tests/e2e/full-system.test.ts`) silently skips On-Demand LS fallback when `live-snapshot.json` was written `< 2500ms` earlier; (2) adding required fields to `LoadedMcpTelemetry` breaks existing test literals (e.g. `tests/contracts/readonly-guard.test.ts:717`); (3) callers reading `buildFleetSnapshot().etag` receive `undefined`.
+- **Root Cause**: Wave 4's `Bus-First <= 2500ms` short-circuit (`D-015`) returns fresh bus snapshots with `0` RPC calls; `readonly-guard.test.ts` constructs minimal `LoadedMcpTelemetry` objects; and `buildFleetSnapshot()` in `src/core/fleet-builder.ts` (line 471) omits `etag` (which `TelemetryEngine` computes separately).
+- **Actionable Prevention Rule**:
+  1. Backdate `live-snapshot.json` `updatedAt` by `> 2500ms` in E2E tests specifically verifying On-Demand LS `1500ms` fallback.
+  2. Keep any new `LoadedMcpTelemetry` fields optional so minimal test fixtures stay compatible.
+  3. Compute or guard `etag` outside `buildFleetSnapshot()` when surfacing `FleetSnapshotResponse` directly from `dist/mcp.cjs`.
+- **Verified By**: `src/mcp/server.ts`, `src/core/fleet-builder.ts:471`, `tests/e2e/full-system.test.ts`, `tests/contracts/readonly-guard.test.ts:710–724`.
+
+---
+
+## `L-045`: Raw-Text Security Scanners Matching JSDoc Comments & `.gitignore` Trailing Slash
+
+- **Symptom**: (1) Raw-text static checks banning `fetch(`, `eval(`, `new Function(`, or `node:crypto` inside source/bundle files trigger false positives on JSDoc comments mentioning those tokens; (2) `git check-ignore .marketplace-dist` returns non-zero before the directory exists even when `.gitignore` contains `.marketplace-dist/`.
+- **Root Cause**: Unstripped regex scans inspect comments alongside code, and Git matches trailing-slash directory patterns (`dir/`) only against existing directories or paths queried with a trailing slash (`dir/`).
+- **Actionable Prevention Rule**:
+  1. Avoid embedding literal forbidden tokens (`fetch(`, `eval(`, `new Function(`, `node:crypto`) inside JSDoc comments of zero-dep/MCP-app files, and strip comments when authoring AST/regex guards.
+  2. Pass a trailing slash (`git check-ignore .marketplace-dist/`) when verifying directory ignore rules prior to creation.
+- **Verified By**: [`V2_WAVE_4_AUDIT.md`](./V2_WAVE_4_AUDIT.md) §2.1–§2.2; `.gitignore:18`.

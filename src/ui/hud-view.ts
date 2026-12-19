@@ -46,6 +46,86 @@ export interface HudRenderBindings {
   onSetTimelineScope(scope: 'conversation' | 'tree'): void;
   onToggleHandoffStamp(): void;
   onToggle2027Pricing(): void;
+  onAttachDiagnostics?: (payload: { label: string; summaryText: string }) => void;
+  onSwitchView?: (view: 'hud' | 'fleet') => void;
+  activeView?: 'hud' | 'fleet';
+}
+
+const MAX_DIAGNOSTIC_TEXT_CHARS = 580;
+
+export function isAbnormalNode(node: CascadeNodeView): boolean {
+  return (
+    node.phase === 'ERROR_OR_QUOTA' ||
+    node.routingStatus === 'mismatch_or_fallback' ||
+    node.retryCount > 0 ||
+    node.contextWindow.level === 'critical_85'
+  );
+}
+
+function formatQuotaDiagnosticClause(snapshot: HudSnapshotResponse): string {
+  const regime = snapshot.quota.billingRegime;
+  if (regime && !regime.showConsumerCountdowns) {
+    return `计费=${regime.label || regime.regime}`;
+  }
+  if (snapshot.quota.gemini5h && Number.isFinite(snapshot.quota.gemini5h.remainingPct)) {
+    return `5h余量=${snapshot.quota.gemini5h.remainingPct.toFixed(1)}%`;
+  }
+  return '5h余量=—';
+}
+
+function clipDiagnosticText(text: string): string {
+  return text.length > MAX_DIAGNOSTIC_TEXT_CHARS
+    ? text.slice(0, MAX_DIAGNOSTIC_TEXT_CHARS)
+    : text;
+}
+
+export function formatNodeDiagnosticText(
+  node: CascadeNodeView,
+  snapshot: HudSnapshotResponse
+): string {
+  const label = node.role || node.title || node.cascadeId.slice(0, 8);
+  const cidShort = node.cascadeId.slice(0, 8);
+  const req = node.requestedModel.displayName || node.requestedModel.raw || 'unknown';
+  const served = node.servedModel.displayName || node.servedModel.responseModel || 'unknown';
+  const ctxPct =
+    node.contextWindow.maxContextTokens > 0 ? Math.round(node.contextWindow.pct) : 0;
+  const cachePct = Math.round(node.cacheHitPct);
+  const quotaClause = formatQuotaDiagnosticClause(snapshot);
+  return clipDiagnosticText(
+    `Model Pulse 诊断 · ${label} (${cidShort}) · 阶段=${node.phase} · 请求=${req} -> 实返=${served} (${node.routingStatus}) · 重试=${node.retryCount} · CTX=${ctxPct}% · Cache=${cachePct}% · ${quotaClause}`
+  );
+}
+
+export function formatTurnDiagnosticText(
+  turn: TimelineTurnItem,
+  snapshot: HudSnapshotResponse
+): string {
+  const label = turn.role || turn.cascadeTitle || `Turn #${turn.turnIndex}`;
+  const cidShort = (turn.cascadeId || '').slice(0, 8) || 'turn';
+  const phase = turn.turnFinOps?.isStrictApexOverthinking
+    ? 'OVERTHINKING_80'
+    : 'OVERTHINKING';
+  const req = turn.requestedLabel || 'unknown';
+  const served = turn.servedModelDisplayName || turn.responseModel || 'unknown';
+  const routing =
+    turn.transitionKind && turn.transitionKind !== 'none'
+      ? turn.transitionKind
+      : turn.routingChangedFromPrevTurn
+        ? 'routed'
+        : 'matched';
+  const ctxPct = turn.contextMaxTokens > 0 ? Math.round(turn.contextPct) : 0;
+  const cachePct = Math.round(turn.cacheHitPct);
+  const quotaClause = formatQuotaDiagnosticClause(snapshot);
+  return clipDiagnosticText(
+    `Model Pulse 诊断 · ${label} (${cidShort}) · 阶段=${phase} · 请求=${req} -> 实返=${served} (${routing}) · 重试=${turn.retryCount} · CTX=${ctxPct}% · Cache=${cachePct}% · ${quotaClause}`
+  );
+}
+
+function renderViewSwitcherHtml(activeView: 'hud' | 'fleet'): string {
+  return `<div class="pulse-view-switcher" role="group" aria-label="View switch" data-testid="view-switcher">` +
+    `<button type="button" class="pulse-view-switcher-btn" data-action="switch-view" data-view-target="hud" aria-pressed="${activeView === 'hud' ? 'true' : 'false'}">HUD</button>` +
+    `<button type="button" class="pulse-view-switcher-btn" data-action="switch-view" data-view-target="fleet" aria-pressed="${activeView === 'fleet' ? 'true' : 'false'}">Fleet</button>` +
+    `</div>`;
 }
 
 export interface HudViewController {
@@ -776,7 +856,8 @@ function renderNodeCardHtml(
   openPopoverNodeId: string | null,
   nowMs: number,
   snapshotReceivedAtMs: number,
-  showConsumerCountdowns: boolean
+  showConsumerCountdowns: boolean,
+  canAttachDiag: boolean
 ): string {
   const boundedDepth = sortMode === 'topology-tree' ? Math.min(Math.max(0, node.depth), 3) : 0;
   const isSelectedPopover = openPopoverNodeId === node.cascadeId;
@@ -797,6 +878,10 @@ function renderNodeCardHtml(
 
   const totalIn = node.tokens.inputTokens + node.tokens.cacheReadTokens;
   const canJump = UUID_RE.test(node.cascadeId);
+  const diagBtnHtml =
+    canAttachDiag && isAbnormalNode(node)
+      ? `<div class="pulse-node-diag-row"><button type="button" class="pulse-btn-compact pulse-attach-diag-btn" data-action="attach-diagnostics" data-diag-kind="node" data-node-id="${escapeHtml(node.cascadeId)}" data-severity="${node.phase === 'ERROR_OR_QUOTA' || node.routingStatus === 'mismatch_or_fallback' ? 'alert' : 'warn'}" title="附加节点诊断到下一条消息"><span class="pulse-btn-label">+ 附加诊断</span></button></div>`
+      : '';
 
   return `
     <article class="pulse-node-card pulse-tier-${nodeTier}" data-tier="${nodeTier}" data-node-id="${escapeHtml(node.cascadeId)}" style="--pulse-depth: ${boundedDepth}">
@@ -833,6 +918,7 @@ function renderNodeCardHtml(
         <span>Out ${escapeHtml(formatTokensCompact(node.tokens.outputTokens))} (Think ${escapeHtml(formatTokensCompact(node.tokens.thinkingOutputTokens))})</span>
         ${showConsumerCountdowns ? `<span>ΔQuota ${escapeHtml(formatDeltaQuotaPct(node.deltaQuota5hPct))}</span>` : ''}
       </div>
+      ${diagBtnHtml}
     </article>
   `;
 }
@@ -841,7 +927,8 @@ function renderOverviewPanelHtml(
   snapshot: HudSnapshotResponse,
   uiState: HudUiLocalState,
   nowMs: number,
-  snapshotReceivedAtMs: number
+  snapshotReceivedAtMs: number,
+  canAttachDiag: boolean
 ): string {
   const showConsumerCountdowns = shouldShowConsumerCountdowns(snapshot);
   const billingRegime = snapshot.quota.billingRegime;
@@ -889,7 +976,8 @@ function renderOverviewPanelHtml(
               uiState.openPopoverNodeId,
               nowMs,
               snapshotReceivedAtMs,
-              showConsumerCountdowns
+              showConsumerCountdowns,
+              canAttachDiag
             )
           )
           .join('')}</div>`
@@ -918,7 +1006,8 @@ function renderOverviewPanelHtml(
                       uiState.openPopoverNodeId,
                       nowMs,
                       snapshotReceivedAtMs,
-                      showConsumerCountdowns
+                      showConsumerCountdowns,
+                      canAttachDiag
                     )
                   )
                   .join('')}</div>`
@@ -984,7 +1073,8 @@ function renderTimelineTurnCardHtml(
   maxTurnMs: number,
   effectiveScope: 'conversation' | 'tree',
   activeConversationId: string | null,
-  showConsumerCountdowns: boolean
+  showConsumerCountdowns: boolean,
+  canAttachDiag: boolean
 ): string {
   const turnTier = sanitizeTier(turn.tier);
   const stepLabel = formatStepRangeLabel(turn.stepIndices);
@@ -1085,6 +1175,11 @@ function renderTimelineTurnCardHtml(
     ? `<span class="pulse-turn-finops" data-slot="finops-turn-summary">Shadow ${escapeHtml(formatUsdPlain(finOps.shadowCostUsd))}${finOps.pricingEstimated ? ' est.' : ''}${bustPillHtml}</span>`
     : '';
 
+  const turnDiagBtnHtml =
+    canAttachDiag && (Boolean(finOps?.isStrictApexOverthinking) || isOverthinkingTurn(turn))
+      ? `<div class="pulse-node-diag-row"><button type="button" class="pulse-btn-compact pulse-attach-diag-btn" data-action="attach-diagnostics" data-diag-kind="turn" data-turn-index="${turn.turnIndex}" data-cascade-id="${escapeHtml(turn.cascadeId)}" data-severity="orchestrator" title="附加轮次诊断到下一条消息"><span class="pulse-btn-label">+ 附加诊断</span></button></div>`
+      : '';
+
   return `
     <li class="pulse-timeline-item">
       <article class="pulse-timeline-card pulse-tier-${turnTier}" data-tier="${turnTier}" data-testid="timeline-turn-card" data-turn-index="${turn.turnIndex}">
@@ -1130,6 +1225,7 @@ function renderTimelineTurnCardHtml(
           ${showConsumerCountdowns ? `<span>Δ5h ${escapeHtml(deltaText)}</span>` : ''}
           ${finOpsChipHtml}
         </div>
+        ${turnDiagBtnHtml}
       </article>
     </li>
   `;
@@ -1137,7 +1233,8 @@ function renderTimelineTurnCardHtml(
 
 function renderTimelinePanelHtml(
   snapshot: HudSnapshotResponse,
-  uiState: HudUiLocalState
+  uiState: HudUiLocalState,
+  canAttachDiag: boolean
 ): string {
   const showConsumerCountdowns = shouldShowConsumerCountdowns(snapshot);
   const effectiveScope: 'conversation' | 'tree' =
@@ -1199,7 +1296,8 @@ function renderTimelinePanelHtml(
                 maxTurnMs,
                 effectiveScope,
                 snapshot.activeConversationId,
-                showConsumerCountdowns
+                showConsumerCountdowns,
+                canAttachDiag
               )
             )
             .join('')}</ol>`;
@@ -1560,15 +1658,25 @@ export function createHudView(
   root: HTMLElement,
   bindings: HudRenderBindings
 ): HudViewController {
+  const hasViewSwitcher = Boolean(bindings.onSwitchView);
+  const canAttachDiag = Boolean(bindings.onAttachDiagnostics);
+  const overviewTabText = hasViewSwitcher ? 'Overview' : 'Overview 实时态';
+  const timelineTabText = hasViewSwitcher ? 'Timeline' : 'Timeline 调用轴';
+  const quotaTabText = hasViewSwitcher ? 'Quota' : 'Quota 配额精算';
+  const viewSwitcherHtml = hasViewSwitcher
+    ? renderViewSwitcherHtml(bindings.activeView ?? 'hud')
+    : '';
+
   root.innerHTML = `
     <div class="pulse-hud-shell">
       <header class="pulse-hud-header">
         <div class="pulse-topbar">
           <div role="tablist" aria-label="Model Pulse HUD views" class="pulse-tabs">
-            <button role="tab" type="button" id="pulse-tab-overview" class="pulse-tab" data-tab="overview" aria-selected="true" tabindex="0">Overview 实时态</button>
-            <button role="tab" type="button" id="pulse-tab-timeline" class="pulse-tab" data-tab="timeline" aria-selected="false" tabindex="-1">Timeline 调用轴</button>
-            <button role="tab" type="button" id="pulse-tab-quota" class="pulse-tab" data-tab="quota" aria-selected="false" tabindex="-1">Quota 配额精算</button>
+            <button role="tab" type="button" id="pulse-tab-overview" class="pulse-tab" data-tab="overview" aria-selected="true" tabindex="0">${overviewTabText}</button>
+            <button role="tab" type="button" id="pulse-tab-timeline" class="pulse-tab" data-tab="timeline" aria-selected="false" tabindex="-1">${timelineTabText}</button>
+            <button role="tab" type="button" id="pulse-tab-quota" class="pulse-tab" data-tab="quota" aria-selected="false" tabindex="-1">${quotaTabText}</button>
           </div>
+          ${viewSwitcherHtml}
           <div class="pulse-topbar-status tabular-nums" data-testid="connection-status">…</div>
         </div>
         <div data-slot="hero"></div>
@@ -1599,6 +1707,7 @@ export function createHudView(
 
   const scrollEl = root.querySelector<HTMLElement>('.pulse-hud-scroll');
   let lastSnapshot: HudSnapshotResponse | null = null;
+  let lastTimelineSnapshot: TimelineSnapshotResponse | null = null;
   let lastActiveNodeId: string | null = null;
   let lastRenderedTab: HudTabId = 'overview';
   let closeTimer: number | null = null;
@@ -1815,6 +1924,44 @@ export function createHudView(
       case 'toggle-2027-pricing':
         bindings.onToggle2027Pricing();
         break;
+      case 'switch-view': {
+        const targetView = actionEl.getAttribute('data-view-target');
+        if (targetView === 'hud' || targetView === 'fleet') {
+          bindings.onSwitchView?.(targetView);
+        }
+        break;
+      }
+      case 'attach-diagnostics': {
+        if (!bindings.onAttachDiagnostics || !lastSnapshot) {
+          break;
+        }
+        const diagKind = actionEl.getAttribute('data-diag-kind');
+        if (diagKind === 'node') {
+          const nodeId = actionEl.getAttribute('data-node-id');
+          const node = nodeId
+            ? lastSnapshot.treeNodes.find((n) => n.cascadeId === nodeId)
+            : undefined;
+          if (node) {
+            bindings.onAttachDiagnostics({
+              label: node.role || node.title || node.cascadeId.slice(0, 8),
+              summaryText: formatNodeDiagnosticText(node, lastSnapshot),
+            });
+          }
+        } else if (diagKind === 'turn') {
+          const turnIndex = Number(actionEl.getAttribute('data-turn-index'));
+          const cid = actionEl.getAttribute('data-cascade-id') ?? '';
+          const turn = lastTimelineSnapshot?.turns.find(
+            (t) => t.turnIndex === turnIndex && (!cid || t.cascadeId === cid)
+          );
+          if (turn) {
+            bindings.onAttachDiagnostics({
+              label: `Turn #${turn.turnIndex}`,
+              summaryText: formatTurnDiagnosticText(turn, lastSnapshot),
+            });
+          }
+        }
+        break;
+      }
       default:
         break;
     }
@@ -1907,6 +2054,7 @@ export function createHudView(
   return {
     render(snapshot, uiState, snapshotReceivedAtMs) {
       lastSnapshot = snapshot;
+      lastTimelineSnapshot = uiState.timelineSnapshot;
       lastActiveNodeId = uiState.openPopoverNodeId;
       const tabChanged = lastRenderedTab !== uiState.activeTab;
       lastRenderedTab = uiState.activeTab;
@@ -1916,8 +2064,8 @@ export function createHudView(
       if (!snapshot) {
         statusEl.textContent = 'Connecting';
         heroSlot.innerHTML = '';
-        overviewPanel.innerHTML = '<p class="pulse-empty-note">正在连接 Model Pulse Sidecar…</p>';
-        timelinePanel.innerHTML = '<p class="pulse-empty-note">正在连接 Model Pulse Sidecar…</p>';
+        overviewPanel.innerHTML = '<p class="pulse-empty-note">正在连接 Model Pulse…</p>';
+        timelinePanel.innerHTML = '<p class="pulse-empty-note">正在连接 Model Pulse…</p>';
         fuelSlot.innerHTML = '';
         return;
       }
@@ -1929,9 +2077,10 @@ export function createHudView(
         snapshot,
         uiState,
         nowMs,
-        snapshotReceivedAtMs
+        snapshotReceivedAtMs,
+        canAttachDiag
       );
-      timelinePanel.innerHTML = renderTimelinePanelHtml(snapshot, uiState);
+      timelinePanel.innerHTML = renderTimelinePanelHtml(snapshot, uiState, canAttachDiag);
       quotaPanel.innerHTML = renderQuotaPanelHtml(snapshot, uiState);
       fuelSlot.innerHTML = renderFuelBarHtml(snapshot, uiState);
       if (scrollEl) {

@@ -2,3 +2,4 @@
 
 export * from './telemetry';
 export * from './rpc';
+export * from './mcp-app';

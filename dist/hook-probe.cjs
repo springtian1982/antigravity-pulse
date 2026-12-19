@@ -148,8 +148,14 @@ function resolveStateDir(overrideDir) {
   const envStateDir = process.env.ANTIGRAVITY_PULSE_STATE_DIR?.trim();
   const pluginData = process.env.PLUGIN_DATA?.trim();
   const appDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR?.trim() || process.env.ANTIGRAVITY_DATA_DIR?.trim() || import_node_path.default.join(import_node_os.default.homedir(), ".gemini", "antigravity");
-  const chosen = trimmedOverride || envStateDir || pluginData || import_node_path.default.join(appDataDir, "plugin_data", "antigravity-pulse");
-  return import_node_path.default.resolve(chosen);
+  if (trimmedOverride) return import_node_path.default.resolve(trimmedOverride);
+  if (envStateDir) return import_node_path.default.resolve(envStateDir);
+  if (pluginData) return import_node_path.default.resolve(pluginData);
+  const legacyDir = import_node_path.default.join(appDataDir, "plugin_data", "antigravity-pulse");
+  if ((0, import_node_fs.existsSync)(legacyDir)) {
+    return import_node_path.default.resolve(legacyDir);
+  }
+  return import_node_path.default.resolve(import_node_path.default.join(appDataDir, "plugin_data", "model-pulse"));
 }
 function getStatePaths(overrideDir) {
   const stateDir = resolveStateDir(overrideDir);
