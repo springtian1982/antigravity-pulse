@@ -17,8 +17,11 @@
 | :--- | :--- |
 | [PRODUCT_DESIGN.md](docs/PRODUCT_DESIGN.md) & [DESIGN.md](DESIGN.md) | Canonical PRD v1.0, JTBD, UX specs, Flexoki Light/Dark tokens (`D-008`), host boundaries |
 | [00_MASTER_IMPLEMENTATION_BLUEPRINT.md](docs/plans/00_MASTER_IMPLEMENTATION_BLUEPRINT.md) | Stage 0–3 DAG, frozen directory tree (§2), `src/types/telemetry.ts` & bus schemas (§3), lock table (§4), RTM (§5), commit ledger (§6) |
-| [DECISION_LOG.md](docs/plans/DECISION_LOG.md) | Append-only architectural decisions (`D-001`–`D-011`); log `[CONTRACT_CHANGE_REQUEST]` trade-offs here |
-| [LESSONS_LEARNED.md](docs/plans/LESSONS_LEARNED.md) | Mandatory pre-read empirical pitfall ledger (`L-001`–`L-022`) |
+| [DECISION_LOG.md](docs/plans/DECISION_LOG.md) | Append-only architectural decisions (`D-001`–`D-011` active; `D-012`–`D-015` planned in v2 blueprint); log `[CONTRACT_CHANGE_REQUEST]` trade-offs here |
+| [LESSONS_LEARNED.md](docs/plans/LESSONS_LEARNED.md) | Mandatory pre-read empirical pitfall ledger (`L-001`–`L-024`) |
+| [01_V2_MASTER_UPGRADE_BLUEPRINT.md](docs/plans/01_V2_MASTER_UPGRADE_BLUEPRINT.md) | Planned v2 (`v0.1.1`–`v1.0.0`) 4-wave DAG, dual-track matrix, reserved `D-012`–`D-015` contracts, `RTM-29`–`RTM-56` & lock table |
+| [WAVE_1_MODEL_QUOTA_PLAN.md](docs/plans/WAVE_1_MODEL_QUOTA_PLAN.md), [WAVE_2_CLI_ORCHESTRATOR_PLAN.md](docs/plans/WAVE_2_CLI_ORCHESTRATOR_PLAN.md), [WAVE_3_BILLING_FINOPS_PLAN.md](docs/plans/WAVE_3_BILLING_FINOPS_PLAN.md), [WAVE_4_MCP_APPS_MARKETPLACE_PLAN.md](docs/plans/WAVE_4_MCP_APPS_MARKETPLACE_PLAN.md) | Planned Wave 1–4 execution specs: Model/Quota & `L-023` (W1), CLI/Orchestrator (W2), Billing/FinOps (W3), MCP Apps/Marketplace (W4) |
+| [ecosystem-analysis-and-proposals.md](docs/roadmap/ecosystem-analysis-and-proposals.md) & [architecture-v2-upgrade-design.md](docs/roadmap/architecture-v2-upgrade-design.md) | Upstream `docs/roadmap/` RFCs: 2026-12 ecosystem drift, `P0.1`–`P2.7` proposals & v2 architecture design |
 | [STAGE_0_AUDIT.md](docs/plans/STAGE_0_AUDIT.md) – [FINAL_ACCEPTANCE_AUDIT_REPORT.md](docs/plans/FINAL_ACCEPTANCE_AUDIT_REPORT.md) | Independent stage & final acceptance audit records (`5ca47d4`, `bbf1a68`, `71a621f`, `4064b48`, `99fbaa3`) |
 | [architecture.md](docs/developer-guide/architecture.md) & [contributing.md](docs/developer-guide/contributing.md) | Shipped `src/` module architecture, dual-channel pipeline, build/test/Mermaid/PR gates |
 
@@ -26,13 +29,14 @@
 
 - **Workspace-Only Governance (NEVER shipped in plugin)**:
   - `AGENTS.md` — L1 repo router (this file, `< 9,000 B`, no YAML frontmatter).
-  - [architecture-and-guardrails.md](.agents/rules/architecture-and-guardrails.md) — L2 `always_on` guardrails, canonical primitives map, `D-001`–`D-011` & `L-001`–`L-022` rules (`< 9,000 B`).
+  - [architecture-and-guardrails.md](.agents/rules/architecture-and-guardrails.md) — L2 `always_on` guardrails, canonical primitives map, `D-001`–`D-011` (planned `D-012`–`D-015`) & `L-001`–`L-024` rules (`< 9,000 B`).
   - [SKILL.md](.agents/skills/pulse-dev-workflow/SKILL.md) — L3 contributor build/test/release SOP (`pulse-dev-workflow`, `< 18,000 B`).
   - [verify-context.mjs](scripts/verify-context.mjs) — Zero-dep ESM context budget, frontmatter, `.gitignore` & strict path/link verifier.
-- **Distributed Plugin Surface** (packaged via [package.json](package.json) `"files"` & `scripts/install.mjs`):
+- **Distributed Plugin Surface** (Track A full Git Sidecar edition via [package.json](package.json) `"files"` & `scripts/install.mjs`):
   - Manifests & launchers: [plugin.json](plugin.json), `hooks.json`, `mcp_config.json`, `sidecars/pulse_cockpit/sidecar.json`, `assets/logo.svg`, `bin/agy-pulse`, `bin/agy-pulse.cmd`, `bin/agy-pulse.ps1`.
   - Prebuilt git-tracked bundles (`D-005`): `dist/hook-probe.cjs`, `dist/mcp.cjs`, `dist/cli.cjs`, `sidecars/pulse_cockpit/dist/server.mjs`, `sidecars/pulse_cockpit/dist/ui.js`.
   - On-demand user skill ONLY (`D-007`): `skills/model-pulse/SKILL.md`.
+  - Planned **Track B** (Wave 4 `D-015` Marketplace MCP Apps edition): omits `sidecars/`, `AGENTS.md`, `.agents/`, and `rules/`.
 - **Source & Test Truth**:
   - `src/` (frozen TypeScript layout in Blueprint §2) and `tests/` (`unit/`, `contracts/`, `benchmarks/`, `e2e/` using `node:test`).
   - Never create legacy `.agent/` directories, `CLAUDE.md`, or a plugin-root `rules/` directory.
@@ -60,7 +64,7 @@ agy-pele check . --strict-mermaid
 # Validate workspace plugin components (0 errors, components.rules === 0; root AGENTS.md emits 1 expected dev-only warning, L-008)
 agy plugin validate . --json
 
-# Inode-preserving global install (D-006), strict validate installed bundle (0 errors, 0 warnings), and live doctor check
+# Inode-preserving global install (D-006), strict validate installed bundle (0 errors; L-023 MCP prefix warning until Wave 1 D-012), and live doctor check
 npm run install:global
 agy plugin validate ~/.gemini/config/plugins/antigravity-pulse --strict --json
 agy-pulse doctor

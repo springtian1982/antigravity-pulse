@@ -12,9 +12,9 @@ Follow this 6-step workflow for every implementation, refactoring, or documentat
 
 ## Step 1: Mandatory Pre-Read & Contract Check
 
-1. Read [00_MASTER_IMPLEMENTATION_BLUEPRINT.md](../../../docs/plans/00_MASTER_IMPLEMENTATION_BLUEPRINT.md), [DECISION_LOG.md](../../../docs/plans/DECISION_LOG.md) (`D-001`–`D-011`), and [LESSONS_LEARNED.md](../../../docs/plans/LESSONS_LEARNED.md) (`L-001`–`L-022`).
-2. Read the relevant stage plan (`docs/plans/STAGE_0_FOUNDATION_PLAN.md`–`docs/plans/STAGE_3_CLI_MCP_GOVERNANCE_PLAN.md`) and audit record (`docs/plans/STAGE_0_AUDIT.md`–`docs/plans/FINAL_ACCEPTANCE_AUDIT_REPORT.md`), verifying your `OWNED_WRITE_PATHS` in Blueprint §4.1.
-3. Review [architecture-and-guardrails.md](../../rules/architecture-and-guardrails.md) (`D-001`–`D-011`, `L-001`–`L-022`, and the 4 Engineering Guardrails).
+1. Read [00_MASTER_IMPLEMENTATION_BLUEPRINT.md](../../../docs/plans/00_MASTER_IMPLEMENTATION_BLUEPRINT.md), [DECISION_LOG.md](../../../docs/plans/DECISION_LOG.md) (`D-001`–`D-011` active; `D-012`–`D-015` planned), and [LESSONS_LEARNED.md](../../../docs/plans/LESSONS_LEARNED.md) (`L-001`–`L-024`).
+2. Read the relevant stage plan (`docs/plans/STAGE_0_FOUNDATION_PLAN.md`–`docs/plans/STAGE_3_CLI_MCP_GOVERNANCE_PLAN.md`) and audit record (`docs/plans/STAGE_0_AUDIT.md`–`docs/plans/FINAL_ACCEPTANCE_AUDIT_REPORT.md`), verifying your `OWNED_WRITE_PATHS` in Blueprint §4.1. For v2 work, also read [01_V2_MASTER_UPGRADE_BLUEPRINT.md](../../../docs/plans/01_V2_MASTER_UPGRADE_BLUEPRINT.md) and the matching wave plan ([WAVE_1_MODEL_QUOTA_PLAN.md](../../../docs/plans/WAVE_1_MODEL_QUOTA_PLAN.md), [WAVE_2_CLI_ORCHESTRATOR_PLAN.md](../../../docs/plans/WAVE_2_CLI_ORCHESTRATOR_PLAN.md), [WAVE_3_BILLING_FINOPS_PLAN.md](../../../docs/plans/WAVE_3_BILLING_FINOPS_PLAN.md), or [WAVE_4_MCP_APPS_MARKETPLACE_PLAN.md](../../../docs/plans/WAVE_4_MCP_APPS_MARKETPLACE_PLAN.md)).
+3. Review [architecture-and-guardrails.md](../../rules/architecture-and-guardrails.md) (`D-001`–`D-011`, planned `D-012`–`D-015`, `L-001`–`L-024`, and all Engineering Guardrails).
 4. **Contract Freeze Rule**: Never modify `src/types/telemetry.ts`, `src/types/rpc.ts`, or `$PULSE_STATE_DIR` JSON schemas unilaterally. Send `[CONTRACT_CHANGE_REQUEST]` and log a `D-NNN` entry in [DECISION_LOG.md](../../../docs/plans/DECISION_LOG.md) first.
 
 ## Step 2: Implement With Canonical Primitives & Pitfall Guards
@@ -25,6 +25,8 @@ Follow this 6-step workflow for every implementation, refactoring, or documentat
   - Keep `src/state/state-dir.ts` and `dist/hook-probe.cjs` free of `node:crypto` (`D-010` / `L-020`).
   - Gate CLI/hook/MCP entrypoints (`src/hook/hook-probe.ts`, `src/cli/main.ts`, `src/mcp/server.ts`) on both `require.main === module` and `require.main?.filename` regex (`L-013`).
   - Scrub ambient `ANTIGRAVITY_APP_DATA_DIR` / `ANTIGRAVITY_*` / `PLUGIN_DATA` / `PULSE_*` / `CLAUDE_PLUGIN_DATA` env vars in isolated child-process tests (`L-017` / `L-022`), use `codePointDisplayWidth` for CJK terminal alignment (`L-018`), and keep `skills/model-pulse/SKILL.md` locked to `ComputeBudgetAdvice` / `pulse_status_card` keys (`L-021`).
+  - Keep every `mcp_<plugin>_<server>_<tool>` name `<= 64` chars (`L-023`, shortening `mcp_config.json` server key to `"pulse"` in Wave 1 `D-012`), and NEVER put semicolon HTML entities (`&amp;`, `&lt;`, `&gt;`) inside Mermaid 12.1 `sequenceDiagram` messages — use plain text or Unicode (`L-024`).
+  - Enforce v2 security/billing boundaries in Waves 3–4: never `readFileSync` `~/.config/antigravity/byok-secrets.json` (`existsSync`/`statSync` only), and never render consumer `5h/Weekly` countdowns or `one.google.com/ai/credits` links for Workspace/PAYG regimes.
 - Keep `AGENTS.md` and `.agents/` workspace-only (`D-007`); never create a plugin-root `rules/` folder.
 
 ## Step 3: Typecheck, Compile Prebuilt Bundles & Run Sequential Benchmark Gate
@@ -72,7 +74,9 @@ agy plugin validate ~/.gemini/config/plugins/antigravity-pulse --strict --json
 agy-pulse doctor
 ```
 
-Confirm `~/.gemini/config/plugins/antigravity-pulse/` contains only distributed plugin artifacts (never `.agents/`, `AGENTS.md`, or `rules/`), `findings` is `[]`, and `agy-pulse doctor` passes on `PATH`.
+Confirm `~/.gemini/config/plugins/antigravity-pulse/` contains only distributed plugin artifacts (never `.agents/`, `AGENTS.md`, or `rules/`), `findings` is `[]` (note: until Wave 1 `D-012` shortens the `mcp_config.json` server key to `"pulse"`, `agy 1.5.15`/`1.6.1` reports 1 `L-023` prefix warning), and `agy-pulse doctor` passes on `PATH`.
+
+For planned **Wave 4 Track B** (Marketplace `model-pulse` MCP Apps edition, `D-015`), additionally run `agy plugin validate --strict --json` on the staged Marketplace directory once created and confirm `findings` is `[]`, `components.sidecars === 0`, and `components.rules === 0` (omitting `sidecars/`, `AGENTS.md`, `.agents/`, and `rules/`).
 
 ## Step 6: Ledger Closeout & Atomic Commit
 

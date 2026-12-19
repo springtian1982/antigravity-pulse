@@ -266,3 +266,30 @@
   1. Match standalone CLI fallback in [`src/state/state-dir.ts`](../../src/state/state-dir.ts) to `<ANTIGRAVITY_APP_DATA_DIR || ANTIGRAVITY_DATA_DIR || ~/.gemini/antigravity>/plugin_data/antigravity-pulse`, check `ANTIGRAVITY_APP_DATA_DIR` before `ANTIGRAVITY_DATA_DIR` in [`src/sidecar/telemetry-engine.ts`](../../src/sidecar/telemetry-engine.ts), and scrub `ANTIGRAVITY_APP_DATA_DIR` alongside `ANTIGRAVITY_DATA_DIR` / `PLUGIN_DATA` in isolated child-process E2E spawns.
   2. Detect bundle inode/mtime/size changes via `watchBundleForRestart()` (`3000ms` `.unref()` `statSync` check + `400ms` deferred `shutdown()`) in [`src/sidecar/server.ts`](../../src/sidecar/server.ts) so `"restart_policy": "always"` respawns updated Sidecar bundles automatically, and run `agy plugin disable antigravity-pulse && agy plugin enable antigravity-pulse` once when replacing an older pre-watcher daemon.
 - **Verified By**: [`src/state/state-dir.ts`](../../src/state/state-dir.ts) lines 102–116; [`src/sidecar/telemetry-engine.ts`](../../src/sidecar/telemetry-engine.ts) lines 228–232; [`src/sidecar/server.ts`](../../src/sidecar/server.ts) lines 262–353; [`tests/unit/state-dir.test.ts`](../../tests/unit/state-dir.test.ts) lines 49–96; [`tests/e2e/hud-loop.test.ts`](../../tests/e2e/hud-loop.test.ts) lines 377–380, 669–723.
+
+---
+
+## `L-023`: `agy plugin validate --strict` 64-Char MCP Tool Prefix Limit (`mcp_<plugin>_<server>_`)
+
+- **Symptom**: Running `agy plugin validate ~/.gemini/config/plugins/antigravity-pulse --strict --json` fails (exit `1`) with 1 warning on `mcp_config.json`:
+  `server "antigravity-pulse": tools with names longer than 24 characters won't load: their names start with "mcp_antigravity-pulse_antigravity-pulse_" (40 characters), and a tool name can have at most 64. Shorten the plugin or server name`.
+  First observed on `agy 1.5.15` baseline and reproduced identically on live `agy 1.6.1`.
+- **Root Cause**: Antigravity namespaces every MCP tool as `mcp_<pluginName>_<serverKey>_<toolName>` under a hard 64-character ceiling. Repeating `"antigravity-pulse"` (17 chars) in both `plugin.json` `name` and `mcp_config.json` `mcpServers` consumes 40 prefix characters (`mcp_antigravity-pulse_antigravity-pulse_`), leaving only 24 characters of headroom — leaving `pulse_get_compute_budget` (24 chars) at the exact ceiling and Wave 4's `pulse_app_poll_snapshot` (23 chars) one character shy of silent drop.
+- **Actionable Prevention Rule**:
+  1. In Wave 1 (`D-012`), shorten the `mcp_config.json` server key from `"antigravity-pulse"` to `"pulse"` (Track A prefix `mcp_antigravity-pulse_pulse_` = 28 chars, **36 chars headroom**; Track B `name: "model-pulse"` + `"pulse"` prefix `mcp_model-pulse_pulse_` = 22 chars, **42 chars headroom** -> `0` warnings under `--strict`).
+  2. Update `scripts/install.mjs` lines 192–194 (`mcpData.mcpServers['pulse']`) and `tests/contracts/manifest-contracts.test.ts` lines 114–115 & 393–394 atomically in the same wave.
+  3. Add a permanent contract assertion checking `("mcp_" + pluginName + "_" + serverKey + "_" + toolName).length <= 64` for every registered MCP tool across both Track A and Track B, alongside `agy plugin validate <staged-or-installed-dir> --strict --json` asserting `"findings": []`.
+- **Verified By**: Live `agy plugin validate ~/.gemini/config/plugins/antigravity-pulse --strict --json` (`agy 1.6.1`, exit `1`, 1 warning; originally observed on `agy 1.5.15`); [`mcp_config.json`](../../mcp_config.json) lines 1–8; [`scripts/install.mjs`](../../scripts/install.mjs) lines 189–196.
+
+---
+
+## `L-024`: Mermaid 12.1 `sequenceDiagram` Semicolon Pitfall with HTML Entities (`&amp;`, `&lt;`, `&gt;`)
+
+- **Symptom**: Running `agy-pele check . --strict-mermaid` fails on Mermaid `sequenceDiagram` blocks whose message text contains HTML entities (`&amp;`, `&lt;`, `&gt;`), reporting parser syntax errors such as `Expecting ... ARROW, got 'NEWLINE'`.
+- **Root Cause**: In Mermaid 12.1's `sequenceDiagram` lexer/grammar, the semicolon character `;` is treated as a statement terminator inside message bodies. Embedding HTML entities that end in `;` splits the message line prematurely before the trailing newline, breaking arrow/message parsing.
+- **Actionable Prevention Rule**:
+  1. **NEVER** write HTML entities containing `;` (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#...;`) inside Mermaid `sequenceDiagram` message bodies.
+  2. Use plain text or Unicode symbols instead: `与` (or `and`/`+`), `≤`, `≥`, `→`, `⇄`, `<=`, `>=`.
+  3. In `flowchart` / `graph` diagrams, wrap every node label containing `()`, `[]`, `/`, `:`, `$`, `%`, or `<br/>` in double quotes `"..."`.
+  4. Gate every Markdown doc change containing diagrams with `agy-pele check <paths> --strict-mermaid` (`0` errors, `0` warnings).
+- **Verified By**: Mermaid 12.1 strict validation gate (`agy-pele check`) on [`docs/plans/01_V2_MASTER_UPGRADE_BLUEPRINT.md`](./01_V2_MASTER_UPGRADE_BLUEPRINT.md) and [`docs/roadmap/architecture-v2-upgrade-design.md`](../roadmap/architecture-v2-upgrade-design.md) line 281 (`≤1ms` Unicode convention).
