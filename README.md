@@ -1,53 +1,72 @@
-# Antigravity Pulse (`antigravity-pulse` / `agy-pulse`)
+# Model Pulse (`antigravity-pulse` / `agy-pulse`) `v1.0.0`
 
+[![Version: v1.0.0](https://img.shields.io/badge/Version-v1.0.0-5e409d.svg)](docs/plans/01_V2_MASTER_UPGRADE_BLUEPRINT.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-205ea6.svg)](LICENSE)
 [![Platform: Windows & Linux](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-24837b.svg)](docs/user-guide/getting-started.md)
-[![Target: Antigravity 2.0](https://img.shields.io/badge/Target-Antigravity%202.0-5e409d.svg)](docs/PRODUCT_DESIGN.md)
 [![Theme: Flexoki Light & Dark](https://img.shields.io/badge/Theme-Flexoki%20Light%20%26%20Dark-bc5215.svg)](DESIGN.md)
 [![Runtime: Node >=20 / agy-node](https://img.shields.io/badge/Runtime-Node%20%3E%3D20%20%7C%20agy--node-66800b.svg)](docs/developer-guide/contributing.md)
 
-面向 **Google Antigravity 2.0** 构建的跨平台（**Windows & Linux**）实时活跃模型指示器、多智能体并发拓扑态势感知与配额精算插件（展示名：**Model Pulse**，配套 CLI：**`agy-pulse`**），集 **右侧会话伴随舱 (`/hud` `AUX_PANE`)**、**零 Token 聊天内联微章 (`hooks.json`)**、**左侧全局舰队雷达 (`/fleet` `SIDEBAR`)** 与 **MCP / CLI 工具集** 于一体。
+面向 **Google Antigravity 2.0**（桌面 App `v2.42+`、CLI `v1.5.30+` 与 SEP-1865 **MCP Apps**）构建的跨平台（**Windows & Linux**）实时活跃模型指示器、多智能体并发拓扑 HUD、`Orchestrator` `PLAN ⇄ EXEC` 接力观测与 2027 FinOps 缓存精算平台。
 
-[项目背景与核心价值](#项目背景与核心价值) · [零依赖快速安装](#零依赖快速安装) · [系统架构总览](#系统架构总览) · [四大核心形态](#四大核心形态渐进式可观测体验) · [安全与零 Token 保证](#安全与零-token-保证) · [交付里程碑](#交付里程碑roadmap) · [文档中心](#文档中心-docs) · [致敬与灵感](#致敬与设计灵感) · [开源协议](#开源协议与署名说明) · [商标声明](#商标与非官方声明)
+> **品牌辨识度声明（Brand Disambiguation）**：本项目对外统一展示为 **Model Pulse**（仓库：[`springtian1982/antigravity-pulse`](https://github.com/springtian1982/antigravity-pulse)，Marketplace 机器名：`model-pulse`，CLI：`agy-pulse`），专注于本地只读多智能体拓扑、`Requested ➔ Served` 路由核验、2027 FinOps 缓存账本与 SEP-1865 `MCP Apps`；与 VS Code/OpenVSX 上同名的 `codavidgarcia/antigravity-pulse`（状态栏扩展）无任何隶属或关联关系。
+
+[双轨发行矩阵](#双轨发行矩阵track-a-vs-track-b) · [零依赖快速安装](#零依赖快速安装) · [系统架构总览](#系统架构总览) · [六大核心表面](#六大核心表面渐进式可观测体验) · [安全与零 Token 保证](#安全与零-token-保证) · [交付里程碑](#交付里程碑roadmap) · [文档中心](#文档中心-docs) · [致敬与开源协议](#致敬与设计灵感)
 
 ---
 
 ## 项目背景与核心价值
 
-在 Antigravity 2.0 的高强度工程实践中，任务往往由**主会话（Root Cascade）+ 多级子代理（`invoke_subagent`）+ 编排流水线（`run_workflow`）+ 原生蜂群（`swarm`）**并发驱动。然而原生界面仅提供静态模型选择下拉框，存在“动态路由不可见、子代理实际模型成谜、15s–65s 深度思考静默期难归因、并发配额消耗滞后感知”四大黑盒。
+在 Antigravity 2.0 的 `Root Cascade + invoke_subagent + run_workflow + Native Swarm + Orchestrator` 并发范式下，开发者长期面对四重黑盒：四层模型枚举间接映射、`15s–65s+` 长思考静默期假死焦虑、子代理独立会话缺乏身份铭牌、并发算力突烧与 2027 隐式缓存冷重写滞后感知。
 
-`antigravity-pulse` 在**零解包、零篡改 `app.asar` 宿主文件、100% 本地只读（`127.0.0.1`）**的前提下，基于官方原生插件与 Sidecar 协议实现毫秒级算力透明化：
+**Model Pulse** 在**零解包、零篡改 `app.asar`、100% 本地回环（`127.0.0.1`）只读、零运行时 `npm` 依赖**前提下，提供六大渐进式可观测表面：
 
-| 能力维度 | Antigravity 2.0 原生体验 | Antigravity Pulse (`Model Pulse` / `agy-pulse`) |
+| 能力维度 | Antigravity 2.0 原生体验 | Model Pulse `v1.0.0` (`antigravity-pulse` / `model-pulse` / `agy-pulse`) |
 | :--- | :--- | :--- |
-| **主会话活跃模型可见性** | 仅显示静态配置项（选 `Auto` 或 `Orchestrator` 时不知实际落地模型） | **`Requested ➔ Served` 双层核验铭牌**（反解 `MODEL_PLACEHOLDER_*`，透出真实响应 `responseModel` 与推理档位 `XHigh/High/Med/Low/Flash`） |
-| **多级 Subagents / Swarm 可见性** | 子代理继承或隐式切模（如 `flash` / `argon`）无集中实时指示 | **并发智能体实时拓扑矩阵**：三源融合并活跃置顶展示每个子代理的实际模型、角色与当前工具，点击 **`[↗]`** 一键切入子会话 |
-| **长耗时静默期状态归因** | 15s–65s+ Extended Thinking 期间易误判为卡死 | **7 态毫秒级生命周期状态机**：精确区分 `PRE_FLIGHT`、`THINKING 读秒`、`STREAMING tok/s`、`TOOL_RUNNING`、`BLOCKED_APPROVAL`、`ERROR_OR_QUOTA` 与 `IDLE` |
-| **聊天流内联提示开销** | 无原生模型变更内联回执 | 基于 `systemMessage: ""` + `metadata.user_markdown` 且不携带插件 `rules/`（`D-007`），实现 **0 Token 闲置与微章开销**，100% 保护 Prompt Cache |
-| **配额与上下文水位预警** | 往往等到弹出 `429 / RESOURCE_EXHAUSTED` 才被动察觉 | 实时追踪 **8 位精度 5h/Weekly 真实配额扣减 (`ΔQuota%`)**、**Prompt Cache 命中率**、**上下文饱和度 (`>70%`/`>85%`)** 与并发高算力预警横幅 |
-| **跨项目与系统状态栏外延** | 局限于单会话窗口内部 | **左侧边栏全局舰队监控 (`/fleet`)** + **双帧协议 MCP 配额自省 (`dist/mcp.cjs`)** + **`agy-pulse` CLI (`status` / `top` / `config` / `doctor`)** |
+| **路由确权与模型代际 (`D-012`)** | 仅静态下拉框（不知 `Auto` / `Orchestrator` 实际响应型号） | **`Requested ➔ Served` 双层核验铭牌**：归一化 `-4-` 代际中缀（消除 `gemini-helium-xhigh` vs `gemini-4-helium` 误报），准确分级 `Neon` / `Carbon` / `Helium` / `Hydrogen` / `minimal`，标记 `gemini-4-argon` 2026-12-15 废弃重定向 |
+| **`Orchestrator` 双模型接力 (`D-013`)** | 同会话内 `Planner ⇄ Executor` 交替无分账 | **`PLAN ⇄ EXEC` 双角色接力条与 Split Ledger**：自动分账规划/执行轮次、耗时与 Token，`smart` 内联微章默认屏蔽正常接力刷屏（仅在首次配对、组合变化或真实降级时提醒） |
+| **并发拓扑与长思考读秒** | 子代理与 Swarm 缺乏集中状态与工具摘要 | **三源融合实时矩阵 + 7 态状态机**：精确区分 `PRE_FLIGHT`/`THINKING`/`STREAMING tok/s`/`TOOL_RUNNING`/`BLOCKED_APPROVAL`/`ERROR_OR_QUOTA`/`IDLE`，点击 **`[↗]`** 秒级直达子会话 |
+| **多计费诚实与 2027 FinOps (`D-014`)** | 仅总配额百分比，无 2027 `1.25x` 缓存冷写成本视角 | **五态零密钥计费识别 + `1 MiB` 本地精算账本**：BYOK 仅 `existsSync`/`statSync`（零内容读取）；Workspace/PAYG 严禁消费者倒计时与 Credits 导流；量化 `ttl_cold_rewrite` vs `prefix_mutation_bust` 与 Overthinking 潜在节约 |
+| **跨终端与系统顶栏外延 (`D-013` / `D-014`)** | 仅限桌面窗口内 | **`agy-pulse statusline`**（Antigravity 版 `claude-hud`，`25ms` stdin + `≤1ms` 总线、CJK 对齐、无条件 `exit 0`）+ **`report`** + **`status` (`waybar`/`tmux`/`json`/`text`)** + **`top`** + **`config`** + **`doctor`** |
+| **Marketplace 免 Sidecar 面板 (`D-015`)** | 官方市场包不包含 `sidecars/` | **SEP-1865 `MCP Apps` (`ui://`) 双轨同源**：复用同一 Flexoki UI 内核，支持 `aux_pane`/`global`/`inline`、零 Token App-Only 轮询（`visibility: ["app"]`）与点击触发 `[+ 附加诊断]` |
+
+---
+
+## 双轨发行矩阵（Track A vs Track B）
+
+由于官方 Marketplace 分发包不包含 `sidecars/`，Model Pulse `v1.0.0` 采用**同源源码、同源 Flexoki 视图内核、双轨合规发行**：
+
+| 对比维度 | Track A：本地 Git 完整版（`antigravity-pulse`） | Track B：Marketplace 合规版（`model-pulse`） |
+| :--- | :--- | :--- |
+| **清单与安装方式** | 根 `plugin.json` · `node scripts/install.mjs`（保 inode 原子安装，`D-006`） | `.antigravity-plugin/plugin.json` · `npm run pack:marketplace` → `.marketplace-dist/`（`12` 文件，`529,544 B`） |
+| **包含组件** | `hooks.json` + `mcp_config.json` + `sidecars/pulse_cockpit/` + `skills/model-pulse/` + `bin/agy-pulse*` + `dist/*.cjs` + `dist/mcp-app-*.html` | `.antigravity-plugin/plugin.json` + `hooks.json` + `mcp_config.json` + `LICENSE` + `THIRD_PARTY_NOTICES.md` + `README.md` + `assets/` + `skills/model-pulse/` + `dist/{hook-probe,mcp}.cjs` + `dist/mcp-app-*.html`（**剔除 `sidecars/`、`bin/`、`dist/cli.cjs`**） |
+| **主交互 UI** | 常驻 `Sidecar`（`/hud` & `/fleet`，标准胶囊 `sidecar://antigravity-pulse/pulse_cockpit/hud`）**优先**；同时支持 `MCP Apps` | **SEP-1865 `MCP Apps`**：`ui://model-pulse/cockpit.html`（`aux_pane` + `global`，`147,898 B`）与 `ui://model-pulse/card.html`（`inline`，`scrollable: false`，`28,072 B`） |
+| **遥测链路** | Sidecar 常驻轮询写入 `$PULSE_STATE_DIR`；MCP/CLI 走 `Bus-First` | `dist/mcp.cjs` 优先读总线（`≤ 2500ms`），缺失/过期时按需直调只读 `ReadOnlyLsClient`（`1500ms` 超时） |
+| **MCP 工具前缀 (`L-023`)** | `mcp_antigravity-pulse_pulse_`（`28` ch → `36` ch 余量） | `mcp_model-pulse_pulse_`（`22` ch → `42` ch 余量） |
+| **`rules/` 与严格校验** | `rules: 0` · `agy plugin validate ~/.gemini/config/plugins/antigravity-pulse --strict --json` → **`findings: []`** | `rules: 0`, `sidecars: 0` · `agy plugin validate .marketplace-dist --strict --json` → **`findings: []`** |
 
 ---
 
 ## 零依赖快速安装
 
-仓库内置了全部 5 个零外部运行时依赖的预构建单文件产物（`dist/*` 与 `sidecars/pulse_cockpit/dist/*`，`D-005`），克隆仓库后**无需执行 `npm install` 或编译 TypeScript** 即可直接完成原子安装（保持运行中插件进程目录 inode 不变，`D-006`）：
+仓库内置全部 **7 个零外部运行时依赖、带 SPDX MIT 版权头的预构建产物**（`dist/*` 与 `sidecars/pulse_cockpit/dist/*`，`D-005`），克隆仓库后**无需 `npm install` 或编译 TypeScript** 即可安装 Track A：
 
 ```bash
 git clone https://github.com/springtian1982/antigravity-pulse.git
 cd antigravity-pulse
 
-# 一键原子安装至 ~/.gemini/config/plugins/antigravity-pulse 并创建 agy-pulse 启动器
+# Track A: 保 inode 原子安装至 ~/.gemini/config/plugins/antigravity-pulse 并链接 agy-pulse
 node scripts/install.mjs
-# （若已安装开发依赖，也可等价运行：npm run install:global）
+# 等价于（若已安装开发依赖）：npm run install:global
 
-# 验证本机运行时、状态总线目录、宿主 Language Server 连通性与插件健康度
+# 五维非破坏性健康诊断
 agy-pulse doctor
 ```
 
-- **Linux**：自动安装至 `~/.gemini/config/plugins/antigravity-pulse`，并在 `~/.local/bin/agy-pulse` 创建符号链接。
-- **Windows**：自动安装至 `%USERPROFILE%\.gemini\config\plugins\antigravity-pulse`，并在 `%LOCALAPPDATA%\Microsoft\WindowsApps\agy-pulse.cmd` 生成命令垫片（同时提供 `bin/agy-pulse.ps1`）。
-- **`agy-node` 自动回退**：当目标机器 `PATH` 中未安装全局 `node` 时，安装脚本与 `bin/agy-pulse*` 启动器会自动定位并回退至 Antigravity 内置的 `agy-node` / `agy-node.exe`。
+- **Linux**：安装至 `~/.gemini/config/plugins/antigravity-pulse`，软链至 `~/.local/bin/agy-pulse`。
+- **Windows**：安装至 `%USERPROFILE%\.gemini\config\plugins\antigravity-pulse`，垫片位于 `%LOCALAPPDATA%\Microsoft\WindowsApps\agy-pulse.cmd`（附 `bin/agy-pulse.ps1`）。
+- **`agy-node` 自动回退**：系统 `PATH` 无 `node` 时自动回退至 Antigravity 内置 `agy-node` / `agy-node.exe`。
+- **状态目录平滑兼容（`D-011` / `D-015`）**：`resolveStateDir()` 优先复用既有 `<appDataDir>/plugin_data/antigravity-pulse`，全新 Track B 安装回退至 `<appDataDir>/plugin_data/model-pulse`，杜绝双轨脑裂。
+- **Track B 市场包打包（贡献者/发布）**：`npm run pack:marketplace`（产出 gitignored `.marketplace-dist/` 并自动执行 `agy plugin validate .marketplace-dist --strict --json`）。
 
 ---
 
@@ -56,13 +75,14 @@ agy-pulse doctor
 ```mermaid
 flowchart LR
   subgraph Sources["Antigravity 2.0 本地只读信号源"]
-    Hook["hooks.json 零 OpenSSL 探针 (JS &lt;=8ms)<br/>PreInvocation / PostInvocation / PreToolUse / PostToolUse / Stop"]
-    RPC["5 方法只读 Connect-RPC 白名单<br/>ModelConfig + Quota + Trajectories + Metadata + Steps"]
-    Topo["只读三源拓扑融合 (.system_generated)<br/>subagents/*.json + swarm/members.json + parent_cascade_id"]
+    Hook["hooks.json 零 OpenSSL 探针<br/>(JS <=8ms, zero node:crypto)"]
+    RPC["5 方法只读 Connect-RPC 白名单<br/>(ModelConfig / Quota / Traj / Meta / Steps)"]
+    Topo["只读三源拓扑与元数据<br/>(subagents / swarm / .pbtxt / BYOK stat-only)"]
+    CliIn["agy CLI /statusline stdin JSON<br/>(300ms throttle, auto-compact ctx%)"]
   end
 
-  Bus["PULSE_STATE_DIR 原子状态总线 (0700/0600)<br/>events.ring.jsonl + live-snapshot + model-map + quota-cache + config"]
-  Core["pulse_cockpit 单进程双视图引擎<br/>(7 态对账状态机 + 34B ETag 增量缓存)"]
+  Bus["PULSE_STATE_DIR 原子总线 (0700/0600)<br/>events.ring / live-snapshot / model-map<br/>quota-cache / finops-ledger (1 MiB) / config"]
+  Core["零依赖共享领域引擎 (src/core/*)<br/>catalog v2 + orchestrator + billing + finops<br/>state-machine + topology + timeline + fleet + etag"]
 
   Hook -->|"O_APPEND"| Bus
   Bus --> Core
@@ -70,146 +90,119 @@ flowchart LR
   Topo --> Core
   Core -->|"tmp + renameSync"| Bus
 
-  Hook -.->|"0 Token user_markdown"| S1["1. 聊天内联微章<br/>(smart / every-turn / off)"]
-  Core --> S2["2. Pulse HUD 右侧伴随舱<br/>(/hud AUX_PANE + Timeline 火焰轴)"]
-  Core --> S3["3. Pulse Fleet 左侧全局雷达<br/>(/fleet SIDEBAR + Top 5 消耗榜)"]
-  Bus --> S4["4. 双帧 MCP &amp; agy-pulse CLI<br/>(status / top / config / doctor)"]
+  Hook -.->|"0-Token user_markdown"| S1["1. 聊天内联微章<br/>(接力降噪)"]
+  Core -->|"HTTP + 34B ETag"| S2["2. Track A Sidecar<br/>(/hud AUX_PANE & /fleet SIDEBAR)"]
+  Bus -->|"Bus-First <=2.5s / LS 1.5s"| S3["3. Track B MCP Apps (ui://)<br/>(cockpit.html & card.html)"]
+  CliIn --> S4["4. agy-pulse statusline<br/>(compact / two-line, exit 0)"]
+  Bus --> S4
+  Bus --> S5["5. waybar / tmux / top TUI"]
+  Bus --> S6["6. agy-pulse report<br/>(2027 FinOps 缓存审计)"]
 ```
 
 ---
 
-## 四大核心形态（渐进式可观测体验）
+## 六大核心表面（渐进式可观测体验）
 
-### 1. 右侧会话伴随舱：`Pulse HUD` (`/hud` · `SIDECAR_UI_ENTRYPOINT_AUX_PANE`)
+### 1. 右侧会话伴随舱：`Pulse HUD` (`/hud` · `AUX_PANE`)
 
-面向 `340px–480px` 窄侧栏深度调优的实时仪表盘（统一入口胶囊 URI：`[Model Pulse](sidecar://antigravity-pulse/pulse_cockpit/hud)`，`D-002`），自动跟随当前打开的主会话或子会话切换：
+统一深链胶囊 URI：`[Model Pulse](sidecar://antigravity-pulse/pulse_cockpit/hud)`（`D-002`）。包含：
+- **吸顶主会话脉冲栏**：面包屑返回父会话、7 态秒表与 `tok/s`、`Requested ➔ Served` 路由核验铭牌、`PLAN ⇄ EXEC` 双角色接力条（`Orchestrator` 会话）、`MINIMAL` 与 `Argon Sunset` 徽章、上下文水位条（`>70%`/`>85%`）与 Prompt Cache 命中率。
+- **并发智能体矩阵 & Smart Governance 横幅**：`Active-First` / `Topology-Tree` 切换、`[↗]` 跨会话直达；`@container pulse-node (max-width: 440px)` 自适应窄栏与 3 列宽屏卡片。
+- **`Timeline` 火焰轴**：`Current Session` / `Cascade Tree` 切换、紫色 `TTFT` vs 青色 `Streaming` 双段条、`PLAN`/`EXEC` 分账 Split Ledger、成本槽位与 `429` 重试标签。
+- **五态自适应 Fuel Bar & FinOps 折叠卡**：消费者显示 `5h/Weekly` 8 位精度余量与倒计时；BYOK 显示 API 按量与无计划回退提示；Workspace Team / PAYG 严格隐藏消费级倒计时与 Credits 链接；可折叠 2 行 FinOps 卡片展示 Shadow USD、2027 `1.25x` 开关与冷重写诊断。
 
-- **吸顶主会话脉冲栏（Sticky Hero Card）**：子会话面包屑导航 + 返回父级按钮、7 态阶段秒表与吐字率（`Thinking 18.4s` / `Streaming 46 tok/s` / `Tool: run_command`）、`Requested ➔ Served` 路由信任铭牌、`Retry ×N` 重试告警、上下文窗口水位条（`>70%` 琥珀预警、`>85%` 珊瑚红告警）与 Prompt Cache 命中率（`cacheReadTokens / (inputTokens + cacheReadTokens)`）。
-- **多智能体并发矩阵 & 智能治理横幅**：支持 **`Active-First`（活跃置顶）** 与 **`Topology-Tree`（层级缩进）** 一键切换；单卡展示 `Role + 实际模型档位胶囊 + 当前工具摘要 + CTX% + ΔQuota%`，点击右侧 **`[↗]`** 调用 `window.sidecar.ui.toggleConversation(cid)` 秒级切入目标子会话；当并发运行 `>= 3` 个高算力（`apex`）节点且 Gemini 5h 配额 `< 40%` 时自动亮起 **Smart Governance Banner**。
-- **轮次调用火焰轴（`Timeline` Tab）**：支持 `Current Session`（`conversation`）与 `Cascade Tree`（`tree`）双作用域切换，按逆序展示每轮调用的 **紫色 `TTFT`（首字思考等待）vs 青色 `Streaming`（流式输出）** 双色火焰条、Thinking Token 占比（%）、动态切模标记与 `429` 重试徽章。
-- **底部常驻配额油量表（Quota Fuel Bar）**：实时展示 Gemini 与 Claude/第三方模型组的 `5h` / `Weekly` 剩余百分比、重置倒计时与当前会话树净消耗 `ΔQuota%`。
+### 2. 聊天流零 Token 内联微章（`hooks.json` → `dist/hook-probe.cjs`）
 
-### 2. 聊天流零 Token 内联回执：`Inline Turn Stamp` (`hooks.json` -> `dist/hook-probe.cjs`)
+默认 **`smart` 模式**：仅在首轮、非正常接力模型切换（`stampOnOrchestratorHandoff` 默认 `false`）、组合变化、后端重试/降级、`CTX > 75%` 或 `5h < 20%` 时输出单行 `metadata.user_markdown`（`systemMessage: ""`，**0 Token**）。`dist/hook-probe.cjs`（`44,708 B`）严禁 `node:crypto`，`Metric 1` 实测中位数 `0.470ms`（`<= 8.0ms`）。
 
-即使关闭右侧面板，也能在主会话与子代理聊天气泡流中直接确认真实服务模型：
+### 3. 左侧全局舰队雷达：`Pulse Fleet` (`/fleet` · `SIDEBAR`)
 
-- 默认启用 **`smart` 智能防刷屏模式**：仅在**会话首轮响应**、**中途实际服务模型发生切换**、**出现后端重试（`retryInfos.length > 1`）/ 降级回退**、**上下文 `> 75%`** 或 **5h 配额 `< 20%`** 时输出单行内联铭牌，并附带 `[Model Pulse](sidecar://antigravity-pulse/pulse_cockpit/hud)` 一键呼出入口。
-- 支持通过 HUD、MCP 或 `agy-pulse config set inlineStampMode <smart|every-turn|off>` 实时切换。
-- **极速零阻塞（`D-004` / `D-010`）**：`dist/hook-probe.cjs`（`34K`，剔除 `node:crypto`/OpenSSL 冷启动开销）保持零网络请求与零目录递归扫描，进程内 JS 处理耗时中位数 `~0.2ms`（严守 `<= 8ms`），冷启动相对裸 Node V8 增量开销 `<= 20ms`。
+汇总全局活跃 Root/Subagent/Swarm 并发数、按项目分组的会话树抽屉、Top 5 **`ΔQuota%` / `Shadow USD` 双模排序切换**，以及自适应五态计费表头。
 
-### 3. 左侧全局舰队监控台：`Pulse Fleet` (`/fleet` · `SIDECAR_UI_ENTRYPOINT_SIDEBAR`)
+### 4. SEP-1865 `MCP Apps (ui://)`（`dist/mcp.cjs` + `dist/mcp-app-*.html`）
 
-服务多项目并行与 `/goal`、`/schedule` 后台长任务场景，一屏汇总本机全局算力态势：
+通过零外部依赖、默认 CSP `default-src 'none'` 的单文件内联 HTML 复用同一 Flexoki UI 内核（Option A，`D-015`）：
+- `ui://model-pulse/cockpit.html`（`147,898 B < 256,000 B`）：挂载 `aux_pane`（`hideFloatingComposer: true`）与 `global`（`HUD | Fleet` 视图切换）。
+- `ui://model-pulse/card.html`（`28,072 B < 122,880 B`，`scrollable: false`）：对话内联卡片（无 UI 能力客户端自动降级为 `<agent-embed>`）。
+- **`[+ 附加诊断]`**：仅在 `mcp-app-bridge` 模式下对异常/过度思考节点显示，严格响应用户点击调用 `updateModelContext`。
 
-- **全局活跃算力头条（Active Headline）**：汇总本机正在运行的 Root 会话数、Subagent/Swarm 节点数及模型档位并发直方图。
-- **跨项目活跃会话树抽屉**：按 Project 分组展示活跃会话树，展开抽屉可查看每个子节点的实时阶段、模型胶囊并通过 **`[↗]`** 跨会话直达。
-- **Top 5 配额消耗排行榜（Top 5 Quota Burners）**：按当前 5 小时窗口内的真实配额净扣减（`Δ5h%`）与 Token 总量排序定位高消耗任务。
+**6 工具 MCP 表面（`"pulse"` 服务键，`L-023`）**：
 
-### 4. 智能体配额自省与系统顶栏外延：`MCP Server` + `agy-pulse` CLI
-
-#### 4.1 零依赖双帧协议 MCP 服务（`dist/mcp.cjs` + 按需技能 `skills/model-pulse/SKILL.md`）
-
-同时支持 **`NDJSON`** 与多字节 UTF-8 安全的 **`Content-Length`** 标准输入输出帧协议，提供三大工具：
-
-| MCP 工具名 | 输入参数 | 核心返回字段与用途 |
+| 工具名 | 可见性 | 核心用途 |
 | :--- | :--- | :--- |
-| `pulse_status_card` | `{ conversationId?, theme?: "auto"\|"light"\|"dark", includeTree?: boolean }` | 在 `$PULSE_STATE_DIR/cards/` 生成无 `<script>`、抗 XSS 的自适应 Flexoki HTML 状态卡，返回 `embedTag`（`<agent-embed src="file:///..."></agent-embed>`）、`sidecarPill`（`[Model Pulse](sidecar://antigravity-pulse/pulse_cockpit/hud)`）、`summary`、`hostConnected`、`stale`、`nodeCount` |
-| `pulse_get_compute_budget` | `{ conversationId?, plannedSubagentCount?, taskKind?: "exploration"\|"coding"\|"review"\|"general" }` | 返回 `ComputeBudgetAdvice`：`activeModel`、`contextWindowPct`、`quota`、`recommendedSubagentModel`（`"inherit" \| "argon" \| "flash"`）、`reason` 与 `warnings`，指导主 Agent 在配额吃紧时自动为检索子代理降档至 `flash` |
-| `pulse_set_preference` | `{ inlineStampMode?, hudSortMode?, timelineScope?, smartThresholds? }` | 校验并原子更新 `$PULSE_STATE_DIR/config.json` 用户偏好 |
+| `pulse_status_card` | `["model", "app"]` | 返回内联 `ui://model-pulse/card.html`（或向 CLI/非 UI 客户端降级返回 `<agent-embed>`） |
+| `pulse_open_cockpit` | `["model", "app"]` | 打开 `ui://model-pulse/cockpit.html`（所有入参可选，初始载荷 `< 1 MiB`） |
+| `pulse_get_compute_budget` | `["model", "app"]` | 预算 v2（含必填 `billingRegime`）：4 桶 `bottleneckBucket`、`crossFamilyFallbackSuggested`、`recommendedSubagentModel: "inherit" \| "pro" \| "flash" \| "flash_lite"` 与 `recommendedDisplayModel` |
+| `pulse_set_preference` | `["model", "app"]` | 校验并原子更新 `$PULSE_STATE_DIR/config.json` |
+| `pulse_app_poll_snapshot` | `["app"]`（**0 LLM Token**） | 供 MCP App 前端轮询 `hud`/`timeline`/`fleet`（`34B` ETag 命中，并发 `<= 2`） |
+| `pulse_app_set_config` | `["app"]`（**0 LLM Token**） | 供 MCP App 前端即时持久化开关/偏好（不依赖销毁回调） |
 
-#### 4.2 跨平台命令行套件（`agy-pulse` CLI · `dist/cli.cjs`）
+### 5. `agy-pulse` CLI（`dist/cli.cjs`）
 
 ```bash
-# 1. 状态栏与流式输出（支持 waybar | tmux | json | text，--watch 基于 fs.watch 去重推流）
+# 1. agy CLI v1.5.30+ 原生提示符底部状态栏（Antigravity 版 claude-hud，默认 two-line，无条件 exit 0）
+agy-pulse statusline [--layout <compact|two-line>] [--no-color] [--show-cost] [--state-dir <path>]
+
+# 2. 2027 缓存新规 FinOps 影子成本与失效归因审计报告
+agy-pulse report [--window <5h|24h|7d|30d>] [--group-by <project|model|cascade|day>] [--format <text|json|markdown>] [--cache-policy <auto|legacy|2027-01-12>]
+
+# 3. 系统状态栏、交互式监视器、偏好配置与五维诊断
 agy-pulse status [--format <waybar|tmux|json|text>] [--watch] [--interval <ms>] [--conversation <uuid>] [--live]
-
-# 2. 终端交互式多智能体监控器（支持 CJK 宽字符对齐、q/r/s/j/k 快捷键与非 TTY --once 快照）
 agy-pulse top [--interval <ms>] [--once] [--conversation <uuid>] [--sort <active-first|topology-tree>] [--no-color] [--live]
-
-# 3. 偏好配置读取、原子修改、重置与路径查询
 agy-pulse config [get [key] | set <key> <value> | reset | path]
-
-# 4. 五维非破坏性环境诊断（runtime / state_dir / host_ls / plugin_install / launcher_link）
 agy-pulse doctor [--json]
-```
-
-**Waybar 状态栏集成示例（`~/.config/waybar/config.jsonc`）**：
-
-```json
-"custom/agy-pulse": {
-  "exec": "agy-pulse status --format waybar --watch",
-  "return-type": "json",
-  "restart-interval": 5
-}
-```
-
-**tmux 状态栏集成示例（`~/.tmux.conf`）**：
-
-```tmux
-set -g status-right '#(agy-pulse status --format tmux) | %H:%M'
 ```
 
 ---
 
 ## 安全与零 Token 保证
 
-1. **零闲置 Token 插件卫生（`D-007`）**：发行包严禁包含插件根目录 `rules/`（避免 `always_on` 系统提示词注入污染上下文与破坏 Prompt Cache），仅随包分发按需触发的 `skills/model-pulse/SKILL.md`；仓库根目录 `AGENTS.md` 与 `.agents/` 严格限定为贡献者研发治理资产，绝不打包进用户安装目录。
-2. **100% 本地只读边界（`RTM-26`）**：`ReadOnlyLsClient` 在运行时与静态契约双层锁定 5 个只读 Connect-RPC 方法白名单，硬性拦截 `DeleteCascadeTrajectory`、`UpdateConversationAnnotations`、`JetboxWriteState` 等一切写操作及高载荷 `GetCascadeTrajectory`；可选 SQLite 回退连接强制使用 `file:...?mode=ro`。
-3. **回环隔离与严格 CSP / XSS 防护（`RTM-27`）**：Sidecar HTTP 仅绑定 `127.0.0.1`，强制校验 36 位 `conversationId` UUID 与 `POST /api/config` 的 `x-sidecar-token`，下发严格 CSP 响应头，并对所有会话标题、角色名与工具摘要执行统一 HTML/Markdown 转义。
+1. **零闲置 Token 插件卫生（`D-007`）**：Track A / Track B 均严禁包含插件根目录 `rules/`、`AGENTS.md` 或 `.agents/`；`pulse_app_*` 声明 `visibility: ["app"]` 对 LLM 完全隐藏；仅分发按需触发的 `skills/model-pulse/SKILL.md`。
+2. **100% 本地只读与零密钥触碰（`D-014`）**：`ReadOnlyLsClient` 硬性锁定 5 个只读 Connect-RPC 白名单；SQLite 回退强制 `file:...?mode=ro`；`src/core/billing-regime.ts` 严禁读取 `~/.config/antigravity/byok-secrets.json` 正文（仅 `existsSync`/`statSync` 与环境变量布尔判空）。
+3. **回环隔离、严格 CSP 与零外网请求**：Sidecar 仅绑定 `127.0.0.1`（UUID 校验 + `x-sidecar-token`）；MCP App 单文件 HTML 运行于 `default-src 'none'`（零 `fetch(`、零 `eval(`、零 `new Function`、零外网 URL）。
+4. **账本隐私（`D-014`）**：`$PULSE_STATE_DIR/finops-ledger.jsonl`（`0600`，`1 MiB` 滚动）仅保存时间戳、项目/模型标识、Token 数与成本数值，严禁存储对话正文或代码片段。
 
 ---
 
 ## 交付里程碑（Roadmap）
 
-> 本仓库全部四个工程阶段（`Stage 0`–`Stage 3`，对应产品路线图 `Phase 0`–`Phase 3` 与 `RTM-01`–`RTM-28`）均已完成研发与独立审计验收（详见 [总控实现蓝图](docs/plans/00_MASTER_IMPLEMENTATION_BLUEPRINT.md)）：
+### v0.1.0 基础交付（`Stage 0`–`Stage 3`，`RTM-01`–`RTM-28`）
+- [x] **Stage 0 (`5ca47d4`)** — 工程骨架、`$PULSE_STATE_DIR`、`DESIGN.md` 与保 inode 安装器。
+- [x] **Stage 1 (`bbf1a68`)** — Connect-RPC、7 态状态机、三源拓扑、极速 Hook 与 `/hud`。
+- [x] **Stage 2 (`71a621f`)** — `Timeline` 火焰轴与 `/fleet` 跨项目雷达。
+- [x] **Stage 3 (`4064b48`)** — `agy-pulse` CLI、双帧 MCP 服务与 `SKILL.md`（终验 `99fbaa3` / Host-Sync `0196fe1`）。
 
-- [x] **Phase 0 / Stage 0：底层协议实证与工程设计地基（`5ca47d4`）** — 完成 Connect-RPC 与五层存储实证、TypeScript/`esbuild` 零依赖构建体系、`$PULSE_STATE_DIR` 原子状态总线、[DESIGN.md](DESIGN.md) Flexoki 双极性视觉规范与保 inode 原子安装器。
-- [x] **Phase 1 / Stage 1：MVP 窗口内核心遥测闭环（`bbf1a68`）** — 交付只读 Connect-RPC 客户端、7 态对账状态机、三源拓扑融合、零 OpenSSL 极速 Hook 探针（含 `smart` 零 Token 微章）与右侧 `/hud` `AUX_PANE` 实时伴随舱。
-- [x] **Phase 2 / Stage 2：深度时间轴与全局舰队视图（`71a621f`）** — 交付 `/hud` `Timeline` 轮次火焰轴（`TTFT` vs `Streaming` + 思考占比）与左侧 `/fleet` `SIDEBAR` 跨项目并发雷达及 Top 5 配额消耗榜。
-- [x] **Phase 3 / Stage 3：CLI 系统状态栏与 MCP 智能体算力治理（`4064b48`）** — 交付跨平台 `agy-pulse` CLI（`status` / `top` / `config` / `doctor`）、双帧协议零依赖 MCP 服务（`pulse_status_card` / `pulse_get_compute_budget` / `pulse_set_preference`）与按需技能 `skills/model-pulse/SKILL.md`。
+### v1.0.0 架构升级（`Wave 1`–`Wave 4`，`RTM-29`–`RTM-56`）
+- [x] **Wave 1 (`v0.1.1` · `e144b9a` · `D-012`)** — `Neon`/`Helium`/`minimal`/Argon sunset、`ComputeBudgetAdvice` v2、4 桶仲裁、`"pulse"` 键名（`L-023`）与 `e2e--full-system` 竞态修复（`112/112 + 2/2`）。
+- [x] **Wave 2 (`v0.2.0` · `0b34f9c` · `D-013`)** — `agy-pulse statusline`（Antigravity `claude-hud`）与 `Orchestrator` `PLAN ⇄ EXEC` 接力观测及降噪（`132/132 + 2/2`）。
+- [x] **Wave 3 (`v0.3.0` · `9c60b97` · `D-014`)** — 五态零密钥计费识别、Workspace 诚实红线、2027 `1.25x`/`0.05x` FinOps 账本与 `agy-pulse report`（`155/155 + 2/2`）。
+- [x] **Wave 4 (`v1.0.0` · `cb40370` · `D-015`)** — Option A 零依赖 SEP-1865 `MCP Apps (ui://)`、App-Only RPC、混合 `Bus-First + LS 1.5s` 与 Track B `.marketplace-dist/`（`170/170 + 2/2`，双轨 `--strict` `"findings": []`）。
 
 ---
 
 ## 文档中心 (`docs/`)
 
-面向**普通用户**和**开发者 / 贡献者**的完整文档索引位于 [`docs/README.md`](docs/README.md)：
-
-### 核心规范与用户指南
-- [快速上手与使用指南](docs/user-guide/getting-started.md) — 零依赖安装升级、四大形态实操、`agy-pulse` 全量参数、MCP 工具与 `config.json` 配置参考
-- [完整产品设计与技术实证文档](docs/PRODUCT_DESIGN.md) — 痛点拆解、五大深层意图（JTBD）、实测协议映射与交互详设
-- [视觉与交互设计系统规范](DESIGN.md) — Flexoki Light/Dark 五档模型语义色板、宿主主题映射与无障碍对比度规范
-
-### 面向开发者与贡献者
-- [系统架构与内部原理](docs/developer-guide/architecture.md) — `$PULSE_STATE_DIR` 原子总线、双通道遥测、7 态状态机、三源拓扑融合、`34B` ETag 缓存与双帧 MCP 架构
-- [本地开发、测试与贡献指南](docs/developer-guide/contributing.md) — 构建与顺序基准测试流水线（`D-009`/`D-010`）、上下文门禁（`--strict-paths`）、`agy-pele` 图表门禁与 PR 检查清单
-- [总控实现蓝图](docs/plans/00_MASTER_IMPLEMENTATION_BLUEPRINT.md) · [架构决策日志 (`D-001`–`D-010`)](docs/plans/DECISION_LOG.md) · [实证避坑台账 (`L-001`–`L-021`)](docs/plans/LESSONS_LEARNED.md)
+完整索引位于 [`docs/README.md`](docs/README.md)：
+- **用户指南与规范**：[快速上手与全形态指南](docs/user-guide/getting-started.md) · [完整产品设计与实证](docs/PRODUCT_DESIGN.md) · [视觉与交互设计系统 (`DESIGN.md`)](DESIGN.md)
+- **开发者与架构**：[系统架构与内部原理](docs/developer-guide/architecture.md) · [开发、测试与贡献指南](docs/developer-guide/contributing.md)
+- **蓝图与审计台账**：[v1 蓝图](docs/plans/00_MASTER_IMPLEMENTATION_BLUEPRINT.md) · [v2 总控蓝图](docs/plans/01_V2_MASTER_UPGRADE_BLUEPRINT.md) · [决策日志 (`D-001`–`D-015`)](docs/plans/DECISION_LOG.md) · [避坑台账 (`L-001`–`L-045`)](docs/plans/LESSONS_LEARNED.md)
+- **调研与演进 RFC**：[2026-12 生态调研与提议](docs/roadmap/ecosystem-analysis-and-proposals.md) · [v2 架构升级设计 RFC](docs/roadmap/architecture-v2-upgrade-design.md)
 
 ---
 
 ## 致敬与设计灵感
 
-- **[Steph Ango (`@kepano`) — Flexoki](https://stephango.com/flexoki)**：感谢 `@kepano` 设计并开源极其耐看的 **Flexoki** 暖墨色体系，使 Model Pulse 的模型梯队胶囊（紫/蓝/青/琥珀/珊瑚红）在浅色与暗黑模式下均具备高辨识度与低视觉疲劳感。
-- **姊妹项目 [`antigravity-pele`](https://github.com/springtian1982/antigravity-pele)**：本项目沿用了 `antigravity-pele`（`agy-pele`）验证成熟的 Windows & Linux 零外部依赖预构建体系、`agy-node` 自动回退垫片与文档工程规范。
+- **[Steph Ango (`@kepano`) — Flexoki](https://stephango.com/flexoki)**：暖纸与黑曜石五档墨色体系。
+- **姊妹项目 [`antigravity-pele`](https://github.com/springtian1982/antigravity-pele)**：零依赖预构建体系、`agy-node` 回退与严格 Mermaid 12.1 校验工具。
 
 ---
 
 ## 开源协议与署名说明
 
-本项目采用标准 **[MIT License](LICENSE)** 开源发布：
-
-```text
-Copyright (c) 2026 springtian <springtian@gmail.com>
-```
-
-- **自由使用、修改与商用**：个人、社区与商业机构均可免费使用、复制、修改、合并、发布、分发、再许可或销售本软件的副本。
-- **软件副本与衍生分发的署名要求**：在分发包含本软件全部或实质性部分的副本、安装包或修改后的衍生代码时，须保留原作者版权与署名声明（`Copyright (c) 2026 springtian <springtian@gmail.com>`）及 [LICENSE](LICENSE) 许可全文（具体授权条款与免责边界以英文 [LICENSE](LICENSE) 原文为准）。
-- **遥测快照输出物归属**：用户通过 `antigravity-pulse` / `agy-pulse` 查看或导出的会话遥测卡片与统计数据完全归用户本人所有，本插件仅在本地回环（`127.0.0.1`）运行，不向任何外部服务器上传数据。
-- **第三方开源组件声明**：零运行时依赖说明、配色规范与构建工具链的许可证声明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本项目采用 **[MIT License](LICENSE)** 开源发布（`Copyright (c) 2026 springtian <springtian@gmail.com>`）。第三方声明与开发期 `@modelcontextprotocol/ext-apps@2.2.0` 双协议（Apache-2.0 / MIT）说明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ---
 
 ## 商标与非官方声明
 
-`antigravity-pulse`（`Model Pulse` / `agy-pulse`）是由社区开发者独立发起并维护的第三方开源插件与命令行工具，与 **Google LLC**（Google Antigravity / Gemini）、**Anthropic PBC**（Claude）及 **OpenAI** 无任何官方隶属、合作、赞助或背书关系。
-
-文中提及的所有产品名称、模型名称、商标与品牌标识均归其各自合法权利人所有，在本仓库中仅用于客观指代兼容宿主环境与模型遥测对象。
+`Model Pulse`（`antigravity-pulse` / `model-pulse` / `agy-pulse`）为独立第三方开源项目，与 **Google LLC**、**Anthropic PBC** 及 **OpenAI** 无官方隶属或背书关系；文中产品与模型名称仅用于客观指代兼容宿主与遥测对象。

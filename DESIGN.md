@@ -1,6 +1,6 @@
 # Design System: Model Pulse (`antigravity-pulse`)
 
-> **Canonical Specification**: Visual & UX Design System for **Model Pulse** (`antigravity-pulse`), an embedded real-time active model telemetry HUD (`AUX_PANE` `/hud`) and multi-project agent fleet radar (`SIDEBAR` `/fleet`) for **Google Antigravity 2.0**.
+> **Canonical Specification (`v1.0.0`)**: Visual & UX Design System for **Model Pulse** (`antigravity-pulse` Track A Sidecar / `model-pulse` Track B SEP-1865 MCP Apps), covering `/hud` (`AUX_PANE`), `/fleet` (`SIDEBAR`), `ui://model-pulse/cockpit.html`, and `ui://model-pulse/card.html` for **Google Antigravity 2.0**.
 
 ---
 
@@ -13,7 +13,9 @@ Model Pulse adopts a **Warm-Paper / Carbon-Ink Telemetry Instrument** aesthetic 
 - **Dual Light/Dark Polarity**:
   - **Light Mode (Warm Archival Paper)**: `#fffcf0` canvas with `#f2f0e5` layered card surfaces and `#100f0f` carbon ink for sustained daylight readability with minimal glare.
   - **Dark Mode (Deep Obsidian Instrument)**: `#100f0f` deep canvas with `#1c1b1a` elevated surfaces and `#cecdc3` parchment ink that blends seamlessly into dark IDE workbenches.
-- **Host Native Integration**: Automatically adopts Antigravity `sidecar_sdk` `theme-change` CSS variables (`--background`, `--foreground`, `--border`, `--primary`, `--muted`, `--muted-foreground`, `--secondary`, `--destructive`, `--card`) while retaining Flexoki fallbacks for standalone browser previews.
+- **Host Native Integration (`D-008` / `D-015`)**:
+  - **Track A Sidecar**: Adopts Antigravity `sidecar_sdk` `theme-change` CSS variables (`--background`, `--foreground`, `--border`, `--primary`, `--muted`, `--muted-foreground`, `--secondary`, `--destructive`, `--card`) and overrides `preload.js` `#fafafa`/`#333` inline fallbacks via `body` `!important`.
+  - **Track B SEP-1865 MCP Apps (`ui://`)**: Maps standard SEP-1865 host tokens ahead of Sidecar and Flexoki fallbacks (`--pulse-bg: var(--color-background-primary, var(--background, var(--pulse-paper)))`, `--pulse-fg: var(--color-text-primary, var(--foreground, var(--pulse-ink)))`, plus `--color-background-secondary`, `--color-text-secondary`, `--color-border-primary`).
 
 ---
 
@@ -29,16 +31,17 @@ Model Pulse adopts a **Warm-Paper / Carbon-Ink Telemetry Instrument** aesthetic 
 | **Structural Hairline** | `--pulse-border` | `#cecdc3` | `#403e3c` | `1px` card borders, dividers, tab bar bottom edge (`--border` host override) |
 | **Primary Ink** | `--pulse-fg` | `#100f0f` | `#cecdc3` | Headlines, model names, active node titles, numeric telemetry (`--foreground` host override) |
 | **Muted Metadata Ink** | `--pulse-muted` | `#6f6e69` | `#878580` | Step counts, cache labels, timestamps, inactive tabs (`--muted-foreground` host override) |
+| **Subtle Accessible Ink** | `--pulse-subtle-ink` | `var(--pulse-ink-subtle)` | `var(--pulse-ink-subtle)` | Inactive relay slots & `.pulse-node-kind` badges (`5.75:1` Light / `5.70:1` Dark WCAG AA, `L-033`) |
 
-### Semantic 5-Tier Model & Alert Palette (Flexoki Accent Tokens)
+### Semantic 5-Tier Model & Alert Palette (Flexoki Accent Tokens · Wave 1 `D-012`)
 
 | Tier / State | Token | Light Mode Hex | Dark Mode Hex | Model & Status Mapping |
 | :--- | :--- | :--- | :--- | :--- |
-| **Apex / Heavy (Purple)** | `--pulse-tier-apex` | `#5e409d` | `#8b7ec8` | `Hydrogen (XHigh/High)`, `Carbon (High)`, `Opus 5.5 (High)`, `TTFT` flame bar segment |
-| **Workhorse / Pro (Blue)** | `--pulse-tier-workhorse` | `#205ea6` | `#4385be` | `Carbon (Med/Low)`, `Argon (High/Med)`, `Sonnet 5.5`, primary interactive accent (`--primary`) |
-| **Fast / Subagent (Cyan)** | `--pulse-tier-fast` | `#24837b` | `#3aa99f` | `Gemini Flash`, `Argon (Low)`, `flash_lite`, `Streaming` flame bar segment, healthy status |
-| **Orchestrator / Auto (Yellow)** | `--pulse-tier-orchestrator` | `#ad8301` | `#d0a215` | `Orchestrator (Carbon/Argon)`, `Auto` dynamic routing, `CTX > 70%` warning, Overthinking cue |
-| **Alert / Retry / Critical (Red)** | `--pulse-tier-alert` | `#af3029` | `#d14d41` | `429 Retry`, `Served != Expected`, `CTX > 85%`, `5h Quota < 15%`, error states (`--destructive`) |
+| **Apex / Heavy (Purple)** | `--pulse-tier-apex` | `#5e409d` | `#8b7ec8` | `Gemini Neon (High/XHigh)`, `Carbon (High)`, `Helium/Hydrogen (XHigh)`, `Opus 5.5 (High)`, `argon` sunset redirect, `TTFT` bar, `PLAN` role badge |
+| **Workhorse / Pro (Blue)** | `--pulse-tier-workhorse` | `#205ea6` | `#4385be` | `Helium/Hydrogen (High/Med)`, `Neon/Carbon (Med/Low)`, `Sonnet 5.5`, primary interactive accent (`--primary`) |
+| **Fast / Subagent (Cyan)** | `--pulse-tier-fast` | `#24837b` | `#3aa99f` | `Gemini Helium/Hydrogen (Low/Minimal)`, `Flash` / `flash_lite`, `Haiku`, `Streaming` bar, `EXEC` role badge, `Trial` badge |
+| **Orchestrator / Auto (Yellow)** | `--pulse-tier-orchestrator` | `#ad8301` | `#d0a215` | `Orchestrator (Neon/Carbon/Plan-Execute)`, `Auto` routing, `CTX > 70%`, `2027 1.25x` pill, `Argon Sunset` deprecation cue |
+| **Alert / Retry / Critical (Red)** | `--pulse-tier-alert` | `#af3029` | `#d14d41` | `429 Retry`, `Served != Expected`, `CTX > 85%`, `5h Quota < 15%`, negative cold-write premium, `[+ 附加诊断]` alert cue |
 
 ### Accessibility & Contrast Guardrails
 
@@ -86,12 +89,23 @@ Model Pulse adopts a **Warm-Paper / Carbon-Ink Telemetry Instrument** aesthetic 
   - Topology indentation caps at `depth * 10px` (max `30px`) with subtle left connector border so `360px` panes never overflow horizontally.
 - **Smart Governance Banner (`.pulse-banner`)**:
   - Single compact `1px`-bordered callout bar using Flexoki Yellow tint when `>= 3` concurrent `apex` subagents run while `5h` quota is `< 40%`.
-- **Dual-Segment Flame Bar (`.pulse-timeline-bar`)**:
-  - `8px–10px` horizontal track scaled relative to `maxTurnMs`; left segment in Flexoki Purple (`--pulse-tier-apex`, TTFT) and right segment in Flexoki Cyan (`--pulse-tier-fast`, Streaming), with numeric labels positioned cleanly beside/below the bar to prevent clipping at `340px`.
-- **Sticky Bottom Quota Fuel Bar (`.pulse-fuel-bar`, ~36px height)**:
-  - Docked bottom bar displaying `Gemini 5h`, `Weekly`, `Claude/3P 5h`, active tree `ΔQuota%`, and clickable Inline Stamp mode pill (`smart` / `every-turn` / `off`).
+- **Dual-Segment Flame Bar (`.pulse-timeline-bar`) & `PLAN ⇄ EXEC` Relay (Wave 2 `D-013`)**:
+  - `8px–10px` horizontal track scaled relative to `maxTurnMs`; left segment in Flexoki Purple (`--pulse-tier-apex`, TTFT) and right segment in Flexoki Cyan (`--pulse-tier-fast`, Streaming), with numeric labels positioned cleanly beside/below the bar.
+  - **Hero Dual-Role Relay Bar (`[data-testid="hero-relay-bar"]`)**: displays active `Plan` (Purple) ⇄ `Exec` (Cyan) slots; inactive slots use `--pulse-subtle-ink` (`5.75:1` L / `5.70:1` D).
+  - **Timeline Role Badges & Split Ledger**: `PLAN` / `EXEC` `.pulse-role-badge` (`flex: 0 0 auto; max-width: none; white-space: nowrap;`, `L-016`) + `data-slot="orchestrator-split"` summary row (`split-cost-planner` / `split-cost-executor` cost slots from Wave 3).
+- **Sticky Bottom Adaptive Fuel Bar (`.pulse-fuel-bar`, ~36px) & FinOps Fold (Wave 3 `D-014`)**:
+  - **5-State Billing Honesty**: `consumer_metered` displays `5h/Weekly` + countdown; `byok_gemini_api` shows direct API billing + no-fallback notice + Shadow USD; `workspace_shared_team` / `workspace_or_gcp_payg` strictly omit consumer countdowns and Credits links; `count_metered_or_trial` renders `<N> remaining` in calm teal (zero red `0.0%` depleted alarm).
+  - **Policy Clause Chips (`.pulse-billing-clause-list`)**: defaults to `flex: 0 0 auto; align-content: flex-start;` (`L-040`), scoping `flex: 1 1 200px` exclusively to row-oriented `.pulse-billing-overview-banner`.
+  - **Collapsible 2-Line FinOps Fold (`.pulse-finops-fold`)**: compact header (`Shadow USD`, `2027 1.25x` pill, `Cache ±$`) expanding to a `2×2` grid (`est. Shadow`, `Cache Saved / 冷写溢价`, `TTL 冷重写`, `前缀失效`) + strict apex overthinking savings & `2027 1.25x` toggle.
+  - **Fleet Sort Toggle**: switches Top 5 Burners between `ΔQuota%` and `Shadow USD` (scoped to `[data-testid="fleet-burner-list"]`, `L-039`).
+- **SEP-1865 MCP App Controls (Wave 4 `D-015`)**:
+  - **Header View Switcher (`.pulse-view-switcher`)**: compact `HUD | Fleet` switch rendered in `mcp-app-bridge` mode (`360px` safe).
+  - **`[+ 附加诊断]` Action Pill (`[data-action="attach-diagnostics"]`)**: visible strictly in `mcp-app-bridge` mode on abnormal/overthinking nodes (`6.37:1–9.39:1` WCAG AA); calls `updateModelContext` on explicit user click only.
+  - **Inline Card (`ui://model-pulse/card.html`, `28,072 B`, `scrollable: false`)**: self-contained flexoki CSS (`L-019` `inline-block` `.pill`, 2-tier flex rows, `2×2` fuel strip, Wave 3 billing strip; zero internal scrollbars, `387–429px` natural height).
+- **Container Query Cards (`@container pulse-node (max-width: 440px)`, `L-033`)**:
+  - `.pulse-node-card` sets `container-type: inline-size; container-name: pulse-node;` so narrow `328px` cards inside a `1024px` 3-column matrix wrap cleanly alongside `360px` Aux Pane cards.
 - **Detail Popovers (`.pulse-popover`)**:
-  - Native `[popover]` tooltip/toggletip displaying `modelEnum ➔ responseModel` and config source; uses `@supports (position-area: block-end)` for implicit anchor placement with a safe `@supports not (position-area: block-end)` viewport-bounded fallback so overlays never strand at `(0, 0)`.
+  - Native `[popover]` tooltip/toggletip displaying `modelEnum ➔ responseModel` and config source; uses `@supports (position-area: block-end)` with a viewport-bounded fallback.
 
 ---
 
@@ -109,6 +123,8 @@ Model Pulse adopts a **Warm-Paper / Carbon-Ink Telemetry Instrument** aesthetic 
 ## 6. Stitch Generation Notes
 
 - **Atmosphere Keywords**: Warm-paper Flexoki Light (`#fffcf0`, `#f2f0e5`, `#cecdc3`, `#100f0f`) & obsidian Flexoki Dark (`#100f0f`, `#1c1b1a`, `#403e3c`, `#cecdc3`), crisp `1px` borders, Linear/Raycast precision telemetry density, tabular numerals, 5-tier semantic pills (Purple `#5e409d`/`#8b7ec8`, Blue `#205ea6`/`#4385be`, Cyan `#24837b`/`#3aa99f`, Amber `#ad8301`/`#d0a215`, Red `#af3029`/`#d14d41`).
-- **Target Screen Archetypes**:
-  1. **`Pulse HUD` (`AUX_PANE`, 360px companion pane)**: `36px` single-row tab bar (`Overview 实时态`, `Timeline 调用轴`, `Quota 配额精算`) → `88px` sticky Hero Card with child breadcrumb, live phase stopwatch, `Auto ➔ Gemini 4 Argon` verification pill, and `CTX` / `Cache Hit` bars → scrollable 3-row Live Agent Tree & Swarm Matrix + Smart Governance Banner → pinned `36px` bottom Quota Fuel Bar.
-  2. **`Pulse Fleet` (`SIDEBAR`, fluid multi-project radar)**: `56px` sticky Active Compute Headline (`2 Roots + 5 Subagents`) with tier mix pills → Project-grouped Active Cascade Tree Cards with expandable subagent quick-jump rows → Ranked Top 5 Quota Burners leaderboard → pinned `36px` bottom Quota Fuel Bar.
+- **Target Screen Archetypes & Verified Stitch Project (`--project 9409889379743133909`, `D-008` / `L-011`)**:
+  1. **Baseline v1 (`Pulse HUD` `af32887f71e7494e9e38e4ae4ef39b52` & `Pulse Fleet` `630bde1beb414834bcefe327fcf73551`)**: `360px` companion pane & fluid multi-project sidebar radar.
+  2. **v2 Stitch Exports (Wave 4 `W4-STITCH`)**:
+     - **`Pulse HUD v2`** (`cbe9096ca8a94cdb9b3fdf510c5c9d47`, `Pulse_HUD_v2_cbe9096c`): `360px` Aux Pane with `PLAN ⇄ EXEC` relay bar, Split Ledger, 5-state Fuel Bar, collapsible `.pulse-finops-fold`, `HUD | Fleet` switcher & `[+ 附加诊断]`.
+     - **`MCP Inline Card 440px`** (`7f161a8446294c25be7c28fb697538c9`, `MCP_Inline_Card_440px_7f161a84`): non-scrolling inline `card.html` (`scrollable: false`) with 2-tier flex rows, `BYOK`/`Teams` billing strip, and `2×2` fuel grid.

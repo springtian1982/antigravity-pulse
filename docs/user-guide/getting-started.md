@@ -1,118 +1,130 @@
-# 快速上手与四大形态全指南
+# Model Pulse (`v1.0.0`) 快速上手与双轨全形态指南
 
-本文档详细介绍 `antigravity-pulse`（展示名：**Model Pulse**，命令行：**`agy-pulse`**）在 **Google Antigravity 2.0**（Linux & Windows）中的零依赖安装部署、四大观测形态实操、`agy-pulse` CLI 全量参数、MCP 工具契约以及 `$PULSE_STATE_DIR/config.json` 配置项。
+本文档详细介绍 **Model Pulse**（Track A：`antigravity-pulse` · Track B Marketplace：`model-pulse` · CLI：**`agy-pulse`**）在 **Google Antigravity 2.0**（Linux & Windows）中的双轨安装、六大观测表面、`agy-pulse` CLI 全量参数、6 工具 MCP 契约以及 `$PULSE_STATE_DIR/config.json` 配置参考。
 
 ---
 
-## 1. 运行环境与零依赖安装
+## 1. 环境要求与双轨零依赖安装
 
-### 1.1 运行环境要求
+### 1.1 运行环境
 
-- **宿主应用**：Google Antigravity 2.0 Desktop App（Linux 或 Windows）。
-- **JavaScript 运行时**：
-  - 优先使用系统 `PATH` 中的 `node`（推荐 Node.js `>= 20`）；
-  - 若目标机器未全局安装 Node.js，安装器与 `bin/agy-pulse*` 启动垫片会自动探测并回退至 Antigravity 内置的 `agy-node`（Linux：`~/.config/Antigravity/bin/agy-node`）或 `agy-node.exe`（Windows：`%APPDATA%\Antigravity\bin\agy-node.exe` / `%LOCALAPPDATA%\Programs\Antigravity\bin\agy-node.exe`）。
+- **宿主应用**：Google Antigravity 2.0 Desktop App（`v2.42+`）与 CLI（`v1.5.30+` 支持原生 `/statusline`）。
+- **JavaScript 运行时**：优先使用 `PATH` 上的 `node`（推荐 `>= 20`）；缺失时安装器与 `bin/agy-pulse*` 自动回退至 Antigravity 内置 `agy-node` / `agy-node.exe`。
 
-### 1.2 一键原子安装与无感升级
+### 1.2 Track A（本地完整版）vs Track B（Marketplace 合规版）
 
-仓库已预构建并提交全部 5 个零外部依赖运行时单文件产物（`D-005`），克隆后**无需运行 `npm install`** 即可直接安装：
+| 维度 | Track A：`antigravity-pulse`（本地 Git 安装） | Track B：`model-pulse`（Marketplace 分发包） |
+| :--- | :--- | :--- |
+| **清单与构建** | 根 `plugin.json` · 预构建 **7 个**单文件产物随 Git 追踪（`D-005`） | `.antigravity-plugin/plugin.json` · `npm run pack:marketplace` → `.marketplace-dist/`（`12` 文件，`529,544 B`） |
+| **交互 UI 宿主** | `Sidecar`（`/hud` + `/fleet`，`sidecar://antigravity-pulse/pulse_cockpit/hud`）**优先**，同时包含 `MCP Apps` | SEP-1865 **`MCP Apps` (`ui://`)**：`cockpit.html`（`aux_pane` + `global`）与 `card.html`（内联，`scrollable: false`），**不含 `sidecars/`** |
+| **CLI 与启动器** | 包含 `dist/cli.cjs` 与 `bin/agy-pulse{,.cmd,.ps1}` | 不包含 `bin/` 与 `dist/cli.cjs` |
+| **遥测链路** | Sidecar 常驻写入 `$PULSE_STATE_DIR`；MCP/CLI 走 `Bus-First` | `dist/mcp.cjs` `Bus-First <= 2500ms`，过期/缺失时按需只读 RPC（`1500ms` 超时） |
+| **`rules/` 与严格校验** | `0` `rules/` · `--strict --json` → **`findings: []`** | `0` `rules/`, `0` `sidecars/` · `--strict --json` → **`findings: []`** |
+
+### 1.3 Track A 一键原子安装与热升级（零 `npm install`）
 
 ```bash
 git clone https://github.com/springtian1982/antigravity-pulse.git
 cd antigravity-pulse
 
-# 执行保 inode 原子安装（升级时不会中断已运行的 Sidecar / MCP 进程，D-006）
+# 保 inode 原子安装（升级不中断运行中 Sidecar / MCP，D-006）
 node scripts/install.mjs
-# 等价 npm 脚本：npm run install:global
-```
+# 等价于：npm run install:global
 
-安装完成后会就位以下组件（遵循 `D-007` 零 Token 插件卫生原则，绝不向插件目录写入 `rules/`）：
-
-| 平台 | 插件安装目录 | 全局 CLI 启动入口 |
-| :--- | :--- | :--- |
-| **Linux** | `~/.gemini/config/plugins/antigravity-pulse` | `~/.local/bin/agy-pulse`（指向插件 `bin/agy-pulse` 的符号链接，请确保 `~/.local/bin` 在 `PATH` 中） |
-| **Windows** | `%USERPROFILE%\.gemini\config\plugins\antigravity-pulse` | `%LOCALAPPDATA%\Microsoft\WindowsApps\agy-pulse.cmd`（调用 `bin\agy-pulse.cmd`，同时提供 PowerShell 辅助脚本 `bin\agy-pulse.ps1`） |
-
-安装脚本还支持可选参数：`node scripts/install.mjs [--target-dir <dir>] [--bin-dir <dir>] [--node-path <exe>] [--force-patch]`。
-
-> **升级热重载说明（`D-011` / `L-022`）**：当前版本 `pulse_cockpit` Sidecar 内置 `3s` 产物签名自检（`watchBundleForRestart`），后续执行 `npm run install:global` 覆盖更新后会在约 `3.4s` 内自动优雅退出并由宿主拉起新版本。若你是从早期未内置自检的旧版驻留进程首次升级，可执行一次插件重开命令完成切换：
-> ```bash
-> agy plugin disable antigravity-pulse && agy plugin enable antigravity-pulse
-> ```
-
-安装后可立即执行五维环境自检：
-
-```bash
+# 五维非破坏性自检（runtime / state_dir / host_ls / plugin_install / launcher_link）
 agy-pulse doctor
 ```
 
-确认 `runtime`、`state_dir`、`host_ls`、`plugin_install`、`launcher_link` 五项检查状态正常。
+- **Linux**：`~/.gemini/config/plugins/antigravity-pulse` + 符号链接 `~/.local/bin/agy-pulse`。
+- **Windows**：`%USERPROFILE%\.gemini\config\plugins\antigravity-pulse` + 垫片 `%LOCALAPPDATA%\Microsoft\WindowsApps\agy-pulse.cmd`（附 `bin\agy-pulse.ps1`）。
+- **可选安装参数**：`node scripts/install.mjs [--target-dir <dir>] [--bin-dir <dir>] [--node-path <exe>] [--force-patch]`。
+- **热重载（`D-011` / `L-022`）**：`server.mjs` 内置 `watchBundleForRestart` 每 `3s` 自检产物签名，原子覆盖后约 `3.4s` 自动优雅重启。
+
+### 1.4 `$PULSE_STATE_DIR` 状态目录回退链（`D-011` / `D-015`）
+
+状态目录按以下顺序解析（目录权限 `0700`，JSON/JSONL 文件权限 `0600`）：
+1. 显式 `--state-dir <path>` 参数；
+2. `ANTIGRAVITY_PULSE_STATE_DIR` 环境变量；
+3. 宿主注入的 `PLUGIN_DATA`；
+4. 若 `<appDataDir>/plugin_data/antigravity-pulse` 已存在，优先复用（防双轨脑裂）；
+5. 否则回退至 `<appDataDir>/plugin_data/model-pulse`（`<appDataDir>` = `ANTIGRAVITY_APP_DATA_DIR || ANTIGRAVITY_DATA_DIR || ~/.gemini/antigravity`）。
 
 ---
 
-## 2. 四大核心观测形态使用指南
+## 2. 六大核心观测表面使用指南
 
-### 2.1 右侧会话伴随舱：`Pulse HUD` (`/hud` · `AUX_PANE`) 与调用火焰轴 (`Timeline`)
+### 2.1 `Pulse HUD` (`/hud` · `AUX_PANE`) 与 `Timeline` 火焰轴
 
-在 Antigravity 聊天面板右上角视图菜单（或 `Extensions ➔ Model Pulse`）中打开 **Model Pulse** 右侧辅助舱，或直接点击聊天内联微章 / MCP 回复中的 `[Model Pulse](sidecar://antigravity-pulse/pulse_cockpit/hud)` 胶囊（`D-002` 标准 URI）：
+通过 `Extensions ➔ Model Pulse` 或胶囊 `[Model Pulse](sidecar://antigravity-pulse/pulse_cockpit/hud)`（`D-002`）打开：
+- **Sticky Hero Card**：子会话面包屑与返回父级、7 态阶段秒表与 `tok/s`、`Requested ➔ Served` 双层核验铭牌（归一化 `-4-` 代际中缀，`Neon`/`Carbon`/`Helium`/`Hydrogen`/`minimal` 分级与 `Argon Sunset` 废弃提示，`D-012`）、`Orchestrator` **`PLAN ⇄ EXEC` 双角色接力条**（`D-013`）、`CTX`（`>70%` / `>85%`）与 `Cache Hit %` 健康条。
+- **并发矩阵与 Governance 横幅**：支持 `Active-First` / `Topology-Tree` 切换、`[↗]` 跳转子会话、宽屏 3 列 `@container pulse-node (max-width: 440px)` 自适应卡片（`L-033`）；并发 `>= 3` 个 `apex` 节点且 `5h < 40%` 时弹出治理横幅。
+- **`Timeline` 火焰轴**：`conversation` / `tree` 作用域切换、紫色 `TTFT` vs 青色 `Streaming` 双段条、`PLAN`/`EXEC` 徽章与 **Split Ledger** 分账行（含成本槽位）、`429` 重试标签。
+- **五态自适应 Fuel Bar & FinOps 折叠卡（`D-014`）**：
+  - `consumer_metered`：`5h / Weekly` 8 位精度余量与重置倒计时；
+  - `byok_gemini_api`：提示 API 按量计费、无计划配额自动回退及第三方 Claude 不可用（零读取 `byok-secrets.json` 正文）；
+  - `workspace_shared_team` / `workspace_or_gcp_payg`：展示共享池或 PAYG 预估成本，**严格隐藏消费级重置倒计时与 Credits 链接**；
+  - `count_metered_or_trial`：青色显示 `<N> remaining`，不误报耗尽。
+  - 可折叠 `.pulse-finops-fold` 展示 Shadow USD、2027 `1.25x` 开关、`ttl_cold_rewrite` vs `prefix_mutation_bust` 与严格 apex 过度思考节约空间。
 
-1. **吸顶主会话脉冲栏（Sticky Hero Card）**：
-   - **子会话面包屑导航**：切入子代理会话时顶部显示 `Root ➔ Subagent` 路径及一键返回父会话按钮。
-   - **7 态实时阶段秒表与速率**：动态区分 `PRE_FLIGHT`、`THINKING`（读秒计时，告别 15s–65s 深度思考“假死焦虑”）、`STREAMING`（实时 `tok/s`）、`TOOL_RUNNING`（当前工具名与摘要）、`BLOCKED_APPROVAL`、`ERROR_OR_QUOTA` 与 `IDLE`。
-   - **`Requested ➔ Served` 双层路由核验铭牌**：自动反解 `MODEL_PLACEHOLDER_*`，直观对比请求配置与真实响应模型（如 `Auto ➔ Gemini 4 Carbon (High) [HIGH]`），并在发生 `429` 退避重试时亮起 `Retry ×N` 警示胶囊。
-   - **上下文水位与缓存健康条**：实时监控 `CTX` 窗口占用率（`> 70%` 琥珀色预警，`> 85%` 珊瑚红告警，提醒及时 `/compact`）与 **Prompt Cache 命中率**。
-2. **并发智能体矩阵（Live Agent Tree & Swarm Matrix）**：
-   - 支持在 **`Active-First`（活跃置顶）** 与 **`Topology-Tree`（父子缩进树）** 两种排序视图间切换。
-   - 自动融合当前会话派生的多级 `invoke_subagent`、`run_workflow` 与原生 `Swarm` 成员，展示各自真实模型、阶段、工具动作与单节点 `ΔQuota%`；点击右侧 **`[↗]`** 即可调用 `window.sidecar.ui.toggleConversation(cid)` 直达对应子会话。
-   - **Smart Governance Banner**：当同一会话树并发运行 `>= 3` 个高算力（`apex`）节点且 Gemini 5h 剩余配额 `< 40%` 时，自动弹出配额治理提示。
-3. **轮次调用火焰轴（`Timeline` 页签）**：
-   - 支持切换 **`Current Session`（`conversation` 单会话）** 与 **`Cascade Tree`（`tree` 整棵派生树）** 作用域。
-   - 按时间倒序渲染每一轮模型调用的 **紫色 `TTFT`（首字思考等待耗时）+ 青色 `Streaming`（流式生成耗时）** 双段比例条、Thinking Token 占比（%）、跨轮切模标记及重试徽章。
-4. **底部常驻配额油量表（Quota Fuel Bar）**：
-   - 常驻展示 Gemini `5h` / `Weekly` 与 Claude/第三方 `5h` 配额余量百分比、重置倒计时（如 `3h 42m`）以及当前会话树累计净消耗 `ΔQuota%`。
+### 2.2 零 Token 聊天内联微章（`hooks.json` → `dist/hook-probe.cjs`）
 
-### 2.2 聊天流零 Token 内联微章：`Inline Turn Stamp` (`hooks.json`)
+| 模式 | 触发条件 | LLM Token |
+| :--- | :--- | :--- |
+| **`smart`（默认）** | 首轮响应、非正常接力模型切换（`stampOnOrchestratorHandoff: false` 默认屏蔽正常 `PLAN ⇄ EXEC` 接力刷屏）、接力组合变化、重试/降级、`CTX > 75%` 或 `5h < 20%` | **0 Token** |
+| **`every-turn`** | 每轮结束均注入单行回执与 `sidecar://antigravity-pulse/pulse_cockpit/hud` 入口 | **0 Token** |
+| **`off`** | 关闭内联回执 | **0 Token** |
 
-无需常开右侧边栏，也能在主会话及子代理聊天气泡流中直接获知真实模型与异常状态：
+### 2.3 `Pulse Fleet` (`/fleet` · `SIDEBAR`)
 
-| 模式名称 | 触发条件 | LLM Token 开销 | 推荐场景 |
-| :--- | :--- | :--- | :--- |
-| **`smart`（默认）** | 仅在 **(1) 会话首轮响应**、**(2) 实际服务模型发生切换**、**(3) 发生重试（`retryInfos.length > 1`）或路由回退**、**(4) 上下文 `> 75%`**、或 **(5) 5h 配额 `< 20%`** 时输出单行微章（按轮次去重） | **0 Token**（`systemMessage: ""` + `metadata.user_markdown`，100% 保护 Prompt Cache） | 日常主力研发，兼顾清爽与关键变迁感知 |
-| **`every-turn`** | 每一轮模型调用完成后均输出包含真实模型、TTFT、Cache 命中率与配额余量的单行微章 | **0 Token** | 模型评测、路由核验与性能基准调优 |
-| **`off`** | 完全不在聊天流注入内联步骤，仅通过 `/hud`、`/fleet`、MCP 与 CLI 观测 | **0 Token** | 极致纯净聊天界面偏好者 |
+汇总全局活跃 Root/Subagent/Swarm 头条、五态计费表头、按项目分组的会话树抽屉（`[↗]` 直达），以及支持 **`ΔQuota%` / `Shadow USD` 双模排序**的 Top 5 排行榜。
 
-### 2.3 左侧全局舰队监控台：`Pulse Fleet` (`/fleet` · `SIDEBAR`)
+### 2.4 SEP-1865 `MCP Apps (ui://)`（Track A & Track B）
 
-在 Antigravity 左侧扩展/活动栏（`Extensions ➔ Model Pulse ➔ Pulse Fleet`）点击打开 **Pulse Fleet** 侧边栏，跨所有打开的工作区（Projects）全局掌控后台算力：
-
-- **全局活跃算力头条**：实时统计本机正在运行的 Root 会话数、活跃 Subagent/Swarm 总数以及各模型档位并发分布直方图（如 `Carbon(H) ×2 · Argon(M) ×3 · Flash ×2`）。
-- **按项目分组的活跃会话树**：展示所有后台运行任务（含 `/goal` 与 `/schedule`），点击展开抽屉即可检视子代理列表并点击 **`[↗]`** 一键跳转。
-- **Top 5 配额消耗榜（Top 5 Quota Burners）**：按当前 5 小时滚动窗口内的真实配额净扣减（`Δ5h%`）与累计 Token 消耗列出前 5 名会话树。
+- **`ui://model-pulse/cockpit.html`**（`147,898 B`）：挂载 `aux_pane`（`hideFloatingComposer: true`）与 `global`，顶部内置 `HUD | Fleet` 切换器。
+- **`ui://model-pulse/card.html`**（`28,072 B`，`scrollable: false`）：对话内联状态卡（无 UI 能力宿主自动降级为 `<agent-embed>`）。
+- **`[+ 附加诊断]`**：仅在 MCP App 桥接模式下对异常/过度思考节点显示，点击后调用 `updateModelContext` 挂入下一条输入框（绝不自动注入）。
 
 ---
 
-## 3. `agy-pulse` 命令行工具参考
+## 3. `agy-pulse` CLI 全量参考（Track A）
 
-`agy-pulse` 直接读取 `$PULSE_STATE_DIR` 原子快照总线（耗时 `< 2ms`），并支持在传入 `--live`（或快照过期且当前终端具备宿主 `ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_CSRF_TOKEN` 环境变量时）执行只读 Connect-RPC 即时刷新。
-
-### 3.1 `agy-pulse status` — 系统状态栏与流式遥测
+### 3.1 `agy-pulse statusline` — `agy` CLI 原生提示符底部状态栏（`D-013`）
 
 ```bash
-agy-pulse status [--format <waybar|tmux|json|text>] [--watch] [--interval <ms>] [--conversation <uuid>] [--live] [--state-dir <path>]
+# 在 agy CLI TUI（v1.5.30+）内挂载：
+/statusline agy-pulse statusline --layout two-line
+
+# 手动调试或管道回放（25ms stdin 超时、≤1ms 总线叠加、无条件 exit 0）：
+agy-pulse statusline [--layout <compact|two-line>] [--no-color] [--show-cost] [--state-dir <path>]
 ```
 
-- `--format <waybar|tmux|json|text>`（短选项 `-f`，默认 `text`）：
-  - `waybar`：输出符合 Waybar 自定义模块规范的单行 JSON（`{ text, tooltip, class, percentage }`）。
-  - `tmux`：输出带 Flexoki 模型梯队色彩标签并自动转义 `#`/`[`/`]` 的单行状态串。
-  - `json`：输出完整结构化 `CliStatusJsonPayload`（`schemaVersion: 1`）。
-  - `text`：输出适合终端阅读的单行紧凑摘要。
-- `--watch`（短选项 `-w`）：基于 `fs.watch`（50ms 防抖）+ 轮询兜底持续监听状态变化，**仅当输出签名实际变化时**推流新行。
-- `--interval <ms>`：兜底轮询间隔毫秒数（默认 `1000`，最小值 `200`）。
-- `--conversation <uuid>`：指定观测特定 36 位会话 UUID。
-- `--live`：若存在宿主 LS 环境变量，强制发起只读 RPC 实时拉取。
-- `--state-dir <path>`：覆盖默认 `$PULSE_STATE_DIR` 路径。
+默认输出 **`two-line`** 布局（优先采用 CLI `stdin` 对齐 `auto-compaction` 的 `context_window.used_percentage`，中文/Emoji 使用 `codePointDisplayWidth` 严格按列宽裁剪，`M669` 紧凑渲染 `[Helium·Orch ✓]` 保留进度条、`Cache` 与 `plan`）。
 
-**Linux Waybar 配置示例（`~/.config/waybar/config.jsonc`）**：
+### 3.2 `agy-pulse report` — 2027 缓存新规 FinOps 审计报告（`D-014`）
+
+```bash
+agy-pulse report [--window <5h|24h|7d|30d>] [--group-by <project|model|cascade|day>] [--format <text|json|markdown>] [--cache-policy <auto|legacy|2027-01-12>] [--state-dir <path>]
+```
+
+仅读取本地 `$PULSE_STATE_DIR/finops-ledger.prev.jsonl` 与 `finops-ledger.jsonl`（`0600`，`1 MiB` 滚动，无对话正文），输出总 Shadow USD、Cache 净节约（含 `1.25x` 冷写负节约溢价）、`ttl_cold_rewrite` (`> 5m`) vs `prefix_mutation_bust` (`<= 5m`) 次数、Top 5 Overthinking 会话及推荐切至 `Helium` 潜在节约，以及 `Planner vs Executor` 成本分账。
+
+### 3.3 `status`、`top`、`config` 与 `doctor`
+
+```bash
+# Waybar / tmux / JSON / text 流式状态（--watch 基于 fs.watch 去重推流）
+agy-pulse status [--format <waybar|tmux|json|text>] [--watch] [--interval <ms>] [--conversation <uuid>] [--live] [--state-dir <path>]
+
+# 交互式终端监视器（CJK 对齐；q/r/s/j/k 快捷键；非 TTY 自动单帧）
+agy-pulse top [--interval <ms>] [--once] [--conversation <uuid>] [--sort <active-first|topology-tree>] [--no-color] [--live] [--state-dir <path>]
+
+# 原子偏好管理（支持布尔与数值点分路径校验）
+agy-pulse config [get [key] | set <key> <value> | reset | path] [--state-dir <path>]
+
+# 五维环境诊断（runtime / state_dir / host_ls / plugin_install / launcher_link）
+agy-pulse doctor [--json] [--state-dir <path>]
+```
+
+**Waybar & tmux 示例**：
 
 ```json
 "custom/agy-pulse": {
@@ -122,100 +134,49 @@ agy-pulse status [--format <waybar|tmux|json|text>] [--watch] [--interval <ms>] 
 }
 ```
 
-**tmux 配置示例（`~/.tmux.conf`）**：
-
 ```tmux
 set -g status-interval 2
 set -g status-right '#(agy-pulse status --format tmux) | %H:%M'
 ```
 
-### 3.2 `agy-pulse top` — 终端实时多智能体监视器
-
-```bash
-agy-pulse top [--interval <ms>] [--once] [--conversation <uuid>] [--sort <active-first|topology-tree>] [--no-color] [--live] [--state-dir <path>]
-```
-
-- 默认在交互式 TTY 下进入备用屏幕（Alternate Screen），支持中日韩（CJK）与宽字符精确列宽对齐：
-  - 交互快捷键：`q` / `Ctrl+C` 退出 · `r` 立即刷新 · `s` 切换 `active-first` / `topology-tree` 排序 · `j`/`↓` 与 `k`/`↑` 上下滚动节点列表。
-- `--once`：渲染单帧完整面板后立即以退出码 `0` 结束（管道或非 TTY 输出时亦自动启用单帧模式，并支持通过 `COLUMNS` / `LINES` 环境变量指定终端尺寸）。
-- `--interval <ms>`：刷新周期毫秒数（默认 `1000`，最小值 `250`）。
-- `--sort <active-first|topology-tree>`：覆盖本次会话的节点排序策略。
-- `--no-color`：禁用 ANSI 颜色转义序列（同样遵循标准 `NO_COLOR` 环境变量）。
-- `--conversation <uuid>` / `--live` / `--state-dir <path>`：同 `status`。
-
-### 3.3 `agy-pulse config` — 偏好查询与原子更新
-
-```bash
-# 查看完整配置 JSON 或读取单个点分键（如 smartThresholds.contextWarnPct）
-agy-pulse config get [key] [--state-dir <path>]
-
-# 校验合法范围并原子写入单个配置项
-agy-pulse config set <key> <value> [--state-dir <path>]
-
-# 恢复内置默认配置
-agy-pulse config reset [--state-dir <path>]
-
-# 打印当前生效的 config.json 绝对路径
-agy-pulse config path [--state-dir <path>]
-```
-
-常用示例：
-
-```bash
-agy-pulse config set inlineStampMode every-turn
-agy-pulse config set hudSortMode topology-tree
-agy-pulse config set smartThresholds.quotaLowTriggerPct 25
-```
-
-### 3.4 `agy-pulse doctor` — 五维非破坏性健康诊断
-
-```bash
-agy-pulse doctor [--json] [--state-dir <path>]
-```
-
-逐项检查：`runtime`（Node 版本）、`state_dir`（目录权限与原子写探针并自动清理）、`host_ls`（只读 Connect-RPC 连通性或离线缓存状态）、`plugin_install`（9 个必需发行文件完整性与零 `rules/` 校验）、`launcher_link`（`PATH` 中的 `agy-pulse` 可执行状态）。
-
 ---
 
-## 4. MCP 工具集与智能体自适应算力治理
+## 4. 6 工具 MCP 表面（`"pulse"` 服务键，`L-023`）
 
-插件内置零外部依赖 MCP 服务 `antigravity-pulse`（`dist/mcp.cjs`）与按需加载技能 `skills/model-pulse/SKILL.md`。在对话中通过 `@` 引用或自然语言要求 Agent 展示遥测卡片、自检配额预算时，Agent 可直接调用以下工具：
-
-1. **`pulse_status_card`**（参数：`{ conversationId?, theme?: "auto" | "light" | "dark", includeTree?: boolean }`）：
-   - 在 `$PULSE_STATE_DIR/cards/` 下生成内联样式、无外部请求、抗 XSS 的自适应 Flexoki HTML 快照卡。
-   - 返回 `embedTag`（直接嵌入回复的 `<agent-embed src="file:///..."></agent-embed>` 标签）、`sidecarPill`（`[Model Pulse](sidecar://antigravity-pulse/pulse_cockpit/hud)`）、`summary`、`hostConnected`、`stale` 与 `nodeCount`。
-2. **`pulse_get_compute_budget`**（参数：`{ conversationId?, plannedSubagentCount?, taskKind?: "exploration" | "coding" | "review" | "general" }`）：
-   - 在派生并行子代理或 Swarm 前评估实时配额与上下文水位，返回 `ComputeBudgetAdvice`：
-     - `recommendedSubagentModel`：`"inherit" | "argon" | "flash"`（例如当 Gemini 5h 配额 `< 25%`、并发 `apex >= 3` 且配额 `< 40%`、或 `exploration` 任务配额 `< 45%` 时自动建议降档为 `"flash"`；`25%..45%` 常规任务建议 `"argon"`；`>= 45%` 建议 `"inherit"`）。
-     - 同时返回 `activeModel`、`contextWindowPct`、`quota`、`reason` 与 `warnings`（当 `contextWindowPct > 85%` 时提示先压缩上下文）。
-3. **`pulse_set_preference`**（参数：`{ inlineStampMode?, hudSortMode?, timelineScope?, smartThresholds? }`）：
-   - 通过自然语言指令直接原子持久化修改 Model Pulse 配置。
+| 工具名 | 可见性 (`_meta.ui.visibility`) | 参数与返回摘要 |
+| :--- | :--- | :--- |
+| `pulse_status_card` | `["model", "app"]` | `{ conversationId?, theme?, includeTree? }` → 支持 UI 时渲染 `ui://model-pulse/card.html`；否则降级为 `<agent-embed>` HTML 文件与 Markdown 摘要 |
+| `pulse_open_cockpit` | `["model", "app"]` | 所有参数可选（支持 `{}` 入口启动），挂载 `ui://model-pulse/cockpit.html`（`aux_pane` + `global`，初始载荷 `< 1 MiB`） |
+| `pulse_get_compute_budget` | `["model", "app"]` | `{ conversationId?, plannedSubagentCount?, taskKind? }` → 预算 v2（含必填 `billingRegime`、4 桶 `bottleneckBucket`、`crossFamilyFallbackSuggested`、`recommendedSubagentModel: "inherit" \| "pro" \| "flash" \| "flash_lite"`、`recommendedDisplayModel`） |
+| `pulse_set_preference` | `["model", "app"]` | 校验并原子更新 `$PULSE_STATE_DIR/config.json` |
+| `pulse_app_poll_snapshot` | `["app"]`（**对 LLM 隐藏**） | MCP App 前端轮询 `hud`/`timeline`/`fleet`（`34B` ETag 短路，并发 `<= 2`，0 Prompt Token） |
+| `pulse_app_set_config` | `["app"]`（**对 LLM 隐藏**） | MCP App 前端点击即刻原子落盘（不依赖销毁回调，0 Prompt Token） |
 
 ---
 
 ## 5. `$PULSE_STATE_DIR/config.json` 配置参考
 
-状态目录按以下优先级解析：`ANTIGRAVITY_PULSE_STATE_DIR` ➔ `PLUGIN_DATA` ➔ `<ANTIGRAVITY_APP_DATA_DIR || ANTIGRAVITY_DATA_DIR || ~/.gemini/antigravity>/plugin_data/antigravity-pulse`（默认 `~/.gemini/antigravity/plugin_data/antigravity-pulse`，与宿主 `PLUGIN_DATA` 完全对齐，`D-011`；目录权限 `0700`，JSON 文件权限 `0600`）。
-
 | 配置键路径 | 类型 / 可选值 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `inlineStampMode` | `"smart" \| "every-turn" \| "off"` | `"smart"` | 聊天流零 Token 内联微章触发策略 |
-| `hudSortMode` | `"active-first" \| "topology-tree"` | `"active-first"` | `Pulse HUD` 与 `agy-pulse top` 默认节点排序模式 |
-| `timelineScope` | `"conversation" \| "tree"` | `"tree"` | `Timeline` 火焰轴默认统计范围（单会话 vs 整棵会话树） |
-| `smartThresholds.contextWarnPct` | `number` (`1..100`) | `70` | 上下文进度条切换琥珀色预警阈值（%） |
-| `smartThresholds.contextCriticalPct` | `number` (`1..100`) | `85` | 上下文进度条切换珊瑚红危急阈值（%） |
-| `smartThresholds.stampContextTriggerPct` | `number` (`1..100`) | `75` | `smart` 模式下触发上下文高水位内联微章阈值（%） |
-| `smartThresholds.quotaLowTriggerPct` | `number` (`1..100`) | `20` | `smart` 模式下触发 5h 低配额内联微章阈值（%） |
-| `smartThresholds.heavyConcurrentAlertCount` | `integer` (`1..100`) | `3` | 激活 Smart Governance 横幅所需的并发 `apex` 节点数 |
-| `smartThresholds.heavyQuotaThresholdPct` | `number` (`1..100`) | `40` | 激活 Smart Governance 横幅的 5h 配额上限阈值（%） |
-| `pollIntervalsMs.active` | `number` (`50..3600000`) | `1000` | 存在运行中会话时 Sidecar 轮询周期（ms） |
-| `pollIntervalsMs.idle` | `number` (`50..3600000`) | `3000` | 全局空闲期 Sidecar 轮询周期（ms） |
-| `pollIntervalsMs.quota` | `number` (`50..3600000`) | `30000` | 配额桶周期性刷新间隔（ms，轮次完成时亦按需刷新） |
-| `pollIntervalsMs.modelConfig` | `number` (`50..3600000`) | `30000` | 模型目录（`GetCascadeModelConfigData`）刷新间隔（ms） |
+| `inlineStampMode` | `"smart" \| "every-turn" \| "off"` | `"smart"` | 内联微章触发策略 |
+| `stampOnOrchestratorHandoff` | `boolean` | `false` | 正常 `PLAN ⇄ EXEC` 接力时是否输出内联微章（`D-013`） |
+| `hudSortMode` | `"active-first" \| "topology-tree"` | `"active-first"` | 默认节点排序 |
+| `timelineScope` | `"conversation" \| "tree"` | `"tree"` | Timeline 统计作用域 |
+| `preview2027CachePricing` | `boolean` | `false` | 提前启用 `2027-01-12` `1.25x` 缓存写计价预览（`D-014`） |
+| `pricingOverrides` | `Record<string, Partial<ModelPricingEntry>>` | `{}` | 自定义模型单价覆盖（企业折扣等，`D-014`） |
+| `smartThresholds.contextWarnPct` | `number` (`1..100`) | `70` | 上下文琥珀预警阈值 |
+| `smartThresholds.contextCriticalPct` | `number` (`1..100`) | `85` | 上下文珊瑚红危急阈值 |
+| `smartThresholds.stampContextTriggerPct` | `number` (`1..100`) | `75` | `smart` 微章上下文触发阈值 |
+| `smartThresholds.quotaLowTriggerPct` | `number` (`1..100`) | `20` | `smart` 微章低配额触发阈值 |
+| `smartThresholds.heavyConcurrentAlertCount` | `integer` (`1..100`) | `3` | Smart Governance 并发 `apex` 阈值 |
+| `smartThresholds.heavyQuotaThresholdPct` | `number` (`1..100`) | `40` | Smart Governance 5h 配额上限 |
+| `pollIntervalsMs.{active,idle,quota,modelConfig}` | `number` (`50..3600000`) | `1000 / 3000 / 30000 / 30000` | Sidecar 轮询周期（ms） |
 
 ---
 
 ## 6. 数据隐私与只读安全承诺
 
-- **100% 本地回环运行**：Sidecar Web 服务严格绑定 `127.0.0.1`，绝不发起任何公网请求或上传用户 Prompt、会话标题与遥测数据。
-- **100% 只读会话观测**：底层硬性锁定 5 个只读 Connect-RPC 接口与 `file:...?mode=ro` 只读数据库访问，绝不修改、删除任何会话轨迹或篡改 `app.asar`（详见 [系统架构与内部原理](../developer-guide/architecture.md)）。
+- 100% 本地回环（`127.0.0.1`），绝不上传任何 Prompt、标题、账本或密钥。
+- `ReadOnlyLsClient` 硬性锁定 5 个只读 Connect-RPC 接口，SQLite 仅 `file:...?mode=ro`。
+- BYOK 探测绝不读取 `~/.config/antigravity/byok-secrets.json` 内容，仅检查存在性与文件元数据（`existsSync`/`statSync`）。
+- 详见 [系统架构与内部原理](../developer-guide/architecture.md)。
