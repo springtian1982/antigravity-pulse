@@ -19,10 +19,11 @@ flowchart TD
 
   Plans --> PL1["1. v1 & v2 总控蓝图<br/>(00_MASTER & 01_V2_MASTER)"]
   Plans --> PL2["2. Stage 0-3 与 Wave 1-4 计划及审计<br/>(STAGE_0..3 & WAVE_1..4 / V2_WAVE_1..4_AUDIT)"]
-  Plans --> PL3["3. 决策与避坑台账<br/>(D-001..D-015 & L-001..L-045)"]
+  Plans --> PL3["3. 决策与避坑台账<br/>(D-001..D-016 & L-001..L-046)"]
 
   Roadmap --> R1["1. 生态调研与七大演进提议<br/>(roadmap/ecosystem-analysis-and-proposals.md)"]
   Roadmap --> R2["2. 下一代架构升级设计 RFC<br/>(roadmap/architecture-v2-upgrade-design.md)"]
+  Roadmap --> R3["3. 跨机 Pulse Fleet 与 Remote Control 提案<br/>(roadmap/cross-machine-fleet-proposals.md)"]
 ```
 
 ---
@@ -42,7 +43,7 @@ flowchart TD
 | 文档 | 内容摘要 | 适合场景 |
 | :--- | :--- | :--- |
 | [系统架构与内部原理](developer-guide/architecture.md) | 7 预构建产物、Track A/B 混合 `Bus-First ≤2.5s + LS 1.5s`、`resolveStateDir()` 回退、`finops-ledger.jsonl`（`1 MiB`）、Option A 零依赖 SEP-1865 客户端与 6 工具 MCP 矩阵 | 深入理解全部 `src/*` 模块职责与数据流 |
-| [本地开发、测试与贡献指南](developer-guide/contributing.md) | 构建与 `170/170 + 2/2` 顺序基准流水线、`npm run pack:marketplace`、`agy 1.6.1` 双清单校验说明（`L-043`）、Mermaid 12.1 门禁（`L-024`）与 `D-001`–`D-015` / `L-001`–`L-045` | 本地开发、门禁验证与提交 PR |
+| [本地开发、测试与贡献指南](developer-guide/contributing.md) | 构建与 `171/171 + 2/2` 顺序基准流水线、`npm run pack:marketplace`、`agy 1.6.1` 双清单校验说明（`L-043`）、Mermaid 12.1 门禁（`L-024`）与 `D-001`–`D-016` / `L-001`–`L-046` | 本地开发、门禁验证与提交 PR |
 
 ---
 
@@ -60,8 +61,8 @@ flowchart TD
 | [Stage 1 计划](plans/STAGE_1_MVP_LOOP_PLAN.md) · [审计](plans/STAGE_1_AUDIT.md) | `bbf1a68` `APPROVED` | 只读 Connect-RPC、7 态状态机、三源拓扑、Hook 与 `/hud` |
 | [Stage 2 计划](plans/STAGE_2_TIMELINE_FLEET_PLAN.md) · [审计](plans/STAGE_2_AUDIT.md) | `71a621f` `APPROVED` | `Timeline` 火焰轴与 `/fleet` 跨项目雷达 |
 | [Stage 3 计划](plans/STAGE_3_CLI_MCP_GOVERNANCE_PLAN.md) · [审计](plans/STAGE_3_AUDIT.md) | `4064b48` `APPROVED` | `agy-pulse` CLI、双帧 MCP 服务与按需技能 `SKILL.md` |
-| [架构决策日志 (`DECISION_LOG.md`)](plans/DECISION_LOG.md) | `D-001`–`D-015` 全部生效 | 只追加不删改的契约变更与权衡台账 |
-| [实证避坑台账 (`LESSONS_LEARNED.md`)](plans/LESSONS_LEARNED.md) | `L-001`–`L-045` | 宿主 RPC、存储、窄栏 CSS、CJK、基准标定、SEP-1865 与 Chromium 实测陷阱 |
+| [架构决策日志 (`DECISION_LOG.md`)](plans/DECISION_LOG.md) | `D-001`–`D-016` 全部生效 | 只追加不删改的契约变更与权衡台账 |
+| [实证避坑台账 (`LESSONS_LEARNED.md`)](plans/LESSONS_LEARNED.md) | `L-001`–`L-046` | 宿主 RPC、存储、窄栏 CSS、CJK、基准标定、SEP-1865、Chromium 与双轨入口去重实测陷阱 |
 
 ---
 
@@ -71,6 +72,7 @@ flowchart TD
 | :--- | :--- |
 | [生态调研、平台演进分析与演进提议（2026-12）](roadmap/ecosystem-analysis-and-proposals.md) | `v0.1.0` 4 项代际漂移实证、Antigravity `v2.42` / `CLI v1.5.30` / `MCP Apps`、Gemini API `2027-01-12` 缓存新规、开源竞品矩阵与 `P0.1`–`P2.7` |
 | [下一代架构升级设计蓝图 RFC](roadmap/architecture-v2-upgrade-design.md) | 六大设计不变量、Track A/B 双轨设计、`ComputeBudgetAdvice` v2 与 Wave 1–4 实施设计 |
+| [跨机 Pulse Fleet 与 Remote Control 调研提案](roadmap/cross-machine-fleet-proposals.md) | Windows Remote Control 下跨机观测隔离根因实证、Connect over SSH / Streamable HTTP MCP App / 多机联邦 Peer Pull & 同步目录方案对比与 `D-017` 草案 |
 
 ---
 
