@@ -375,6 +375,8 @@ describe('runtime smoke tests: hook-probe, cli, mcp & inode-preserving installer
     const env = {
       ...process.env,
       ANTIGRAVITY_PULSE_STATE_DIR: stateDir,
+      ANTIGRAVITY_PULSE_MCP_ENTRYPOINTS: '',
+      PLUGIN_ROOT: '',
       ANTIGRAVITY_LS_ADDRESS: '',
       ANTIGRAVITY_CSRF_TOKEN: '',
       ANTIGRAVITY_CONVERSATION_ID: '',
@@ -464,14 +466,49 @@ describe('runtime smoke tests: hook-probe, cli, mcp & inode-preserving installer
       .sort();
     assert.deepEqual(appOnly, ['pulse_app_poll_snapshot', 'pulse_app_set_config']);
     const cockpitTool = tools.find((t) => t.name === 'pulse_open_cockpit');
-    const entrypoints = cockpitTool?._meta?.['com.google.antigravity/ui']?.entrypoints ?? [];
+    assert.equal(cockpitTool?._meta?.ui?.resourceUri, 'ui://model-pulse/cockpit.html');
+    assert.deepEqual(cockpitTool?._meta?.ui?.visibility, ['model', 'app']);
+    assert.equal(
+      cockpitTool?._meta?.['com.google.antigravity/ui'],
+      undefined,
+      'D-016: Track A dist/mcp.cjs (with sidecars/pulse_cockpit/sidecar.json) must omit duplicate entrypoints'
+    );
+
+    // Explicit env override ANTIGRAVITY_PULSE_MCP_ENTRYPOINTS=track-b forces entrypoints ON
+    const forcedMcpOut = execFileSync(process.execPath, [path.join(REPO_ROOT, 'dist/mcp.cjs')], {
+      input: [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+      ].join('\n') + '\n',
+      encoding: 'utf8',
+      env: { ...env, ANTIGRAVITY_PULSE_MCP_ENTRYPOINTS: 'track-b' },
+    });
+    const forcedTools =
+      (
+        forcedMcpOut
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line) as { id: number; result?: Record<string, unknown> })
+          .find((r) => r.id === 2)?.result as {
+          tools?: Array<{
+            name: string;
+            _meta?: {
+              'com.google.antigravity/ui'?: {
+                entrypoints?: Array<{ type: string; title: string; hideFloatingComposer?: boolean }>;
+              };
+            };
+          }>;
+        }
+      )?.tools ?? [];
+    const forcedCockpit = forcedTools.find((t) => t.name === 'pulse_open_cockpit');
+    const forcedEntrypoints = forcedCockpit?._meta?.['com.google.antigravity/ui']?.entrypoints ?? [];
     assert.ok(
-      entrypoints.some((ep) => ep.type === 'aux_pane' && ep.hideFloatingComposer === true),
-      'pulse_open_cockpit must define aux_pane entrypoint with hideFloatingComposer: true'
+      forcedEntrypoints.some((ep) => ep.type === 'aux_pane' && ep.title === 'Model Pulse' && ep.hideFloatingComposer === true),
+      'track-b override must expose aux_pane entrypoint with hideFloatingComposer: true'
     );
     assert.ok(
-      entrypoints.some((ep) => ep.type === 'global'),
-      'pulse_open_cockpit must define global entrypoint'
+      forcedEntrypoints.some((ep) => ep.type === 'global' && ep.title === 'Pulse Fleet'),
+      'track-b override must expose global entrypoint'
     );
   });
 
@@ -505,6 +542,42 @@ describe('runtime smoke tests: hook-probe, cli, mcp & inode-preserving installer
     assert.equal(existsSync(path.join(targetDir, 'rules')), false);
     assert.equal(existsSync(path.join(targetDir, 'dist/mcp-app-cockpit.html')), true);
     assert.equal(existsSync(path.join(targetDir, 'dist/mcp-app-card.html')), true);
+
+    // D-016: Installed Track A mcp.cjs omits duplicate com.google.antigravity/ui entrypoints
+    const installedStateDir = makeTempDir('pulse-installed-mcp-state-');
+    const installedMcpEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ANTIGRAVITY_PULSE_STATE_DIR: installedStateDir,
+    };
+    delete installedMcpEnv.PLUGIN_ROOT;
+    delete installedMcpEnv.ANTIGRAVITY_PULSE_MCP_ENTRYPOINTS;
+    const installedMcpOut = execFileSync(process.execPath, [path.join(targetDir, 'dist/mcp.cjs')], {
+      input: [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+      ].join('\n') + '\n',
+      encoding: 'utf8',
+      env: installedMcpEnv,
+    });
+    const installedTools =
+      (
+        installedMcpOut
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line) as { id: number; result?: Record<string, unknown> })
+          .find((r) => r.id === 2)?.result as {
+          tools?: Array<{
+            name: string;
+            _meta?: {
+              ui?: { resourceUri?: string; visibility?: string[] };
+              'com.google.antigravity/ui'?: unknown;
+            };
+          }>;
+        }
+      )?.tools ?? [];
+    const installedCockpit = installedTools.find((t) => t.name === 'pulse_open_cockpit');
+    assert.equal(installedCockpit?._meta?.ui?.resourceUri, 'ui://model-pulse/cockpit.html');
+    assert.equal(installedCockpit?._meta?.['com.google.antigravity/ui'], undefined);
 
     if (process.platform !== 'win32') {
       const symlinkPath = path.join(binDir, 'agy-pulse');

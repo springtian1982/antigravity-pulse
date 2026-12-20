@@ -32,21 +32,27 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 // src/mcp/server.ts
 var server_exports = {};
 __export(server_exports, {
+  COCKPIT_UI_ENTRYPOINTS: () => COCKPIT_UI_ENTRYPOINTS,
   DEFAULT_PROTOCOL_VERSION: () => DEFAULT_PROTOCOL_VERSION,
   MCP_SERVER_NAME: () => MCP_SERVER_NAME,
   MCP_SERVER_VERSION: () => MCP_SERVER_VERSION,
   MCP_TOOL_DEFINITIONS: () => MCP_TOOL_DEFINITIONS,
   McpFrameDecoder: () => McpFrameDecoder,
+  SIDECAR_MANIFEST_REL_PATH: () => SIDECAR_MANIFEST_REL_PATH,
   SIDECAR_PILL_MARKDOWN: () => SIDECAR_PILL_MARKDOWN,
   dispatchToolCall: () => dispatchToolCall,
   evaluateComputeBudget: () => evaluateComputeBudget,
   findBottleneckBucket: () => findBottleneckBucket,
+  getMcpToolDefinitions: () => getMcpToolDefinitions,
   handleJsonRpcMessage: () => handleJsonRpcMessage,
   loadMcpTelemetry: () => loadMcpTelemetry,
+  resolveMcpPluginRoot: () => resolveMcpPluginRoot,
   serializeJsonRpcMessage: () => serializeJsonRpcMessage,
+  shouldExposeMcpCockpitEntrypoints: () => shouldExposeMcpCockpitEntrypoints,
   startMcpServer: () => startMcpServer
 });
 module.exports = __toCommonJS(server_exports);
+var import_node_fs6 = require("node:fs");
 var import_node_os3 = __toESM(require("node:os"), 1);
 var import_node_path6 = __toESM(require("node:path"), 1);
 
@@ -5531,6 +5537,18 @@ var MCP_SERVER_NAME = "antigravity-pulse";
 var MCP_SERVER_VERSION = "1.0.0";
 var DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 var SIDECAR_PILL_MARKDOWN = `[Model Pulse](${CANONICAL_HUD_URI})`;
+var SIDECAR_MANIFEST_REL_PATH = import_node_path6.default.join("sidecars", "pulse_cockpit", "sidecar.json");
+var COCKPIT_UI_ENTRYPOINTS = [
+  {
+    type: "aux_pane",
+    title: "Model Pulse",
+    hideFloatingComposer: true
+  },
+  {
+    type: "global",
+    title: "Pulse Fleet"
+  }
+];
 var MAX_CONTENT_LENGTH_BYTES = 16 * 1024 * 1024;
 var BUS_FRESH_MS = 2500;
 var LS_RPC_TIMEOUT_MS = 1500;
@@ -5598,17 +5616,7 @@ var MCP_TOOL_DEFINITIONS = [
         visibility: ["model", "app"]
       },
       [MCP_APP_AGY_UI_META_KEY]: {
-        entrypoints: [
-          {
-            type: "aux_pane",
-            title: "Model Pulse",
-            hideFloatingComposer: true
-          },
-          {
-            type: "global",
-            title: "Pulse Fleet"
-          }
-        ]
+        entrypoints: COCKPIT_UI_ENTRYPOINTS.map((ep) => ({ ...ep }))
       }
     }
   },
@@ -5763,6 +5771,65 @@ var MCP_TOOL_DEFINITIONS = [
     }
   }
 ];
+function resolveMcpPluginRoot(context = {}) {
+  const explicitPluginRoot = context.pluginRoot?.trim();
+  if (explicitPluginRoot) {
+    return import_node_path6.default.resolve(explicitPluginRoot);
+  }
+  const explicitDistDir = context.distDir?.trim();
+  if (explicitDistDir) {
+    return import_node_path6.default.resolve(explicitDistDir, "..");
+  }
+  if (typeof __dirname === "string" && __dirname.length > 0) {
+    const resolvedDir = import_node_path6.default.resolve(__dirname);
+    const base = import_node_path6.default.basename(resolvedDir);
+    if (base === "dist" || base === ".test-dist") {
+      return import_node_path6.default.resolve(resolvedDir, "..");
+    }
+    if (import_node_path6.default.basename(import_node_path6.default.dirname(resolvedDir)) === "src" && base === "mcp") {
+      return import_node_path6.default.resolve(resolvedDir, "../..");
+    }
+  }
+  const envPluginRoot = (context.env ?? process.env).PLUGIN_ROOT?.trim();
+  if (envPluginRoot) {
+    return import_node_path6.default.resolve(envPluginRoot);
+  }
+  return process.cwd();
+}
+function shouldExposeMcpCockpitEntrypoints(context = {}) {
+  const env = context.env ?? process.env;
+  const rawOverride = env.ANTIGRAVITY_PULSE_MCP_ENTRYPOINTS?.trim().toLowerCase();
+  if (rawOverride === "1" || rawOverride === "true" || rawOverride === "on" || rawOverride === "force" || rawOverride === "track-b") {
+    return true;
+  }
+  if (rawOverride === "0" || rawOverride === "false" || rawOverride === "off" || rawOverride === "omit" || rawOverride === "track-a") {
+    return false;
+  }
+  const pluginRoot = resolveMcpPluginRoot(context);
+  return !(0, import_node_fs6.existsSync)(import_node_path6.default.join(pluginRoot, SIDECAR_MANIFEST_REL_PATH));
+}
+function getMcpToolDefinitions(context = {}) {
+  const exposeCockpitEntrypoints = shouldExposeMcpCockpitEntrypoints(context);
+  return MCP_TOOL_DEFINITIONS.map((tool) => {
+    const uiMeta = tool._meta.ui;
+    const clonedUiMeta = {
+      ..."resourceUri" in uiMeta && uiMeta.resourceUri ? { resourceUri: uiMeta.resourceUri } : {},
+      visibility: [...uiMeta.visibility]
+    };
+    const meta = { ui: clonedUiMeta };
+    if (tool.name === "pulse_open_cockpit" && exposeCockpitEntrypoints) {
+      meta[MCP_APP_AGY_UI_META_KEY] = {
+        entrypoints: COCKPIT_UI_ENTRYPOINTS.map((ep) => ({ ...ep }))
+      };
+    }
+    return {
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+      _meta: meta
+    };
+  });
+}
 function isPlainRecord2(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -7227,7 +7294,7 @@ async function handleJsonRpcMessage(parsed, context = {}) {
         jsonrpc: "2.0",
         id: rawId,
         result: {
-          tools: MCP_TOOL_DEFINITIONS
+          tools: getMcpToolDefinitions(context)
         }
       };
     }
@@ -7311,17 +7378,22 @@ if (isMcpEntrypoint) {
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  COCKPIT_UI_ENTRYPOINTS,
   DEFAULT_PROTOCOL_VERSION,
   MCP_SERVER_NAME,
   MCP_SERVER_VERSION,
   MCP_TOOL_DEFINITIONS,
   McpFrameDecoder,
+  SIDECAR_MANIFEST_REL_PATH,
   SIDECAR_PILL_MARKDOWN,
   dispatchToolCall,
   evaluateComputeBudget,
   findBottleneckBucket,
+  getMcpToolDefinitions,
   handleJsonRpcMessage,
   loadMcpTelemetry,
+  resolveMcpPluginRoot,
   serializeJsonRpcMessage,
+  shouldExposeMcpCockpitEntrypoints,
   startMcpServer
 });

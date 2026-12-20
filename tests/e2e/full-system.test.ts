@@ -800,7 +800,13 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
 
       const listTools = (
         ndjsonSession.responses[1].result as {
-          tools: Array<{ name: string; _meta?: { ui?: { visibility?: string[] } } }>;
+          tools: Array<{
+            name: string;
+            _meta?: {
+              ui?: { resourceUri?: string; visibility?: string[] };
+              'com.google.antigravity/ui'?: unknown;
+            };
+          }>;
         }
       ).tools;
       assert.deepEqual(
@@ -814,6 +820,9 @@ describe('Stage 3 full 4-surface E2E loop (Hooks -> Sidecar -> CLI & Launcher ->
           'pulse_app_set_config',
         ]
       );
+      const cockpitTool = listTools.find((t) => t.name === 'pulse_open_cockpit');
+      assert.equal(cockpitTool?._meta?.ui?.resourceUri, 'ui://model-pulse/cockpit.html');
+      assert.equal(cockpitTool?._meta?.['com.google.antigravity/ui'], undefined);
       const modelVisibleTools = listTools
         .filter((t) => {
           const vis = t._meta?.ui?.visibility;

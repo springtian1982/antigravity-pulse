@@ -529,3 +529,14 @@
   1. Avoid embedding literal forbidden tokens (`fetch(`, `eval(`, `new Function(`, `node:crypto`) inside JSDoc comments of zero-dep/MCP-app files, and strip comments when authoring AST/regex guards.
   2. Pass a trailing slash (`git check-ignore .marketplace-dist/`) when verifying directory ignore rules prior to creation.
 - **Verified By**: [`V2_WAVE_4_AUDIT.md`](./V2_WAVE_4_AUDIT.md) §2.1–§2.2; `.gitignore:18`.
+
+---
+
+## `L-046`: Duplicate Sidebar / Aux Pane Entrypoints on Track A & Scrubbing `PLUGIN_ROOT` in Track B Tests
+
+- **Symptom**: After Track A (`npm run install:global`) installation, Antigravity IDE renders **two** `"Pulse Fleet"` items in the left Plugins sidebar and duplicate `"Model Pulse"` entries in the right Aux Pane menu; in isolated Track B child-process tests, an ambient `PLUGIN_ROOT` environment variable could misidentify a Sidecar-less bundle as Track A if `PLUGIN_ROOT` outranks `__dirname`.
+- **Root Cause**: Both `sidecars/pulse_cockpit/sidecar.json` (`SIDECAR_UI_ENTRYPOINT_SIDEBAR` + `SIDECAR_UI_ENTRYPOINT_AUX_PANE`) and MCP `pulse_open_cockpit._meta['com.google.antigravity/ui'].entrypoints` (`global` + `aux_pane`) registered identical panel entrypoints concurrently in Track A installs.
+- **Actionable Prevention Rule**:
+  1. Resolve plugin root from `context.pluginRoot` / `context.distDir` / bundle `__dirname` parent (`dist`/`.test-dist` or `src/mcp`) **before** falling back to `env.PLUGIN_ROOT`, and omit `pulse_open_cockpit._meta['com.google.antigravity/ui']` whenever `sidecars/pulse_cockpit/sidecar.json` exists (`D-016`, overrideable via `ANTIGRAVITY_PULSE_MCP_ENTRYPOINTS`).
+  2. Always scrub `PLUGIN_ROOT` alongside `ANTIGRAVITY_*` / `PULSE_*` / `PLUGIN_DATA` / `CLAUDE_PLUGIN_DATA` when spawning isolated Track B child-process contract tests (`tests/contracts/marketplace-contracts.test.ts`).
+- **Verified By**: [`DECISION_LOG.md`](./DECISION_LOG.md) `D-016`; [`src/mcp/server.ts`](../../src/mcp/server.ts); `tests/unit/mcp-protocol.test.ts`, `tests/contracts/manifest-contracts.test.ts`, `tests/contracts/marketplace-contracts.test.ts`, `tests/e2e/full-system.test.ts`.

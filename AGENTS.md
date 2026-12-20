@@ -10,7 +10,7 @@
 2. **Pulse HUD (`/hud`)**: Track A `AUX_PANE` sidecar view with 7-state phase attribution, `Requested -> Served` trust, `PLAN⇄EXEC` relay, 5-state adaptive billing, FinOps summary, and `Timeline` flame axis.
 3. **Pulse Fleet (`/fleet`)**: Track A `SIDEBAR` view in the same single-process sidecar (`D-002`) for cross-project cascades and Top 5 burners (`ΔQuota%` / `Shadow USD`).
 4. **SEP-1865 MCP Apps (`ui://`)**: Single-file HTML bundles `dist/mcp-app-cockpit.html` (`< 256 KB`) and `dist/mcp-app-card.html` (`< 122.88 KB`, `scrollable: false`) shared across Track A & Track B (`D-015`).
-5. **MCP Server (`dist/mcp.cjs`)**: Dual-framing server exposing **6 tools** via `"pulse"` key (`L-023`/`D-012`) — 4 `["model","app"]` (`pulse_status_card`, `pulse_open_cockpit`, `pulse_get_compute_budget`, `pulse_set_preference`) + 2 app-only `["app"]` (`pulse_app_poll_snapshot`, `pulse_app_set_config`).
+5. **MCP Server (`dist/mcp.cjs`)**: Dual-framing server exposing **6 tools** via `"pulse"` key (`L-023`/`D-012`) — 4 `["model","app"]` (`pulse_status_card`, `pulse_open_cockpit` [omits dup entrypoints on Track A, `D-016`], `pulse_get_compute_budget`, `pulse_set_preference`) + 2 app-only `["app"]` (`pulse_app_poll_snapshot`, `pulse_app_set_config`).
 6. **CLI (`dist/cli.cjs`)**: `agy-pulse status | top | statusline | report | config | doctor` (`D-013`/`D-014`).
 
 ## 2. Canonical Single-Source Documents (Read Before Coding)
@@ -20,8 +20,8 @@
 | [PRODUCT_DESIGN.md](docs/PRODUCT_DESIGN.md) & [DESIGN.md](DESIGN.md) | Canonical PRD, JTBD, UX specs, Flexoki Light/Dark tokens (`D-008`), host boundaries |
 | [00_MASTER_IMPLEMENTATION_BLUEPRINT.md](docs/plans/00_MASTER_IMPLEMENTATION_BLUEPRINT.md) | Stage 0–3 DAG, directory tree (§2), `src/types/telemetry.ts` & bus schemas (§3), RTM-01–28 (§5), ledger (§6) |
 | [01_V2_MASTER_UPGRADE_BLUEPRINT.md](docs/plans/01_V2_MASTER_UPGRADE_BLUEPRINT.md) | `v0.1.1`–`v1.0.0` 4-wave DAG, dual-track matrix, `D-012`–`D-015`, `RTM-29`–`RTM-56` & lock table |
-| [DECISION_LOG.md](docs/plans/DECISION_LOG.md) | Append-only decisions (`D-001`–`D-015` active); log `[CONTRACT_CHANGE_REQUEST]` trade-offs here |
-| [LESSONS_LEARNED.md](docs/plans/LESSONS_LEARNED.md) | Mandatory pre-read empirical pitfall ledger (`L-001`–`L-045`) |
+| [DECISION_LOG.md](docs/plans/DECISION_LOG.md) | Append-only decisions (`D-001`–`D-016` active); log `[CONTRACT_CHANGE_REQUEST]` trade-offs here |
+| [LESSONS_LEARNED.md](docs/plans/LESSONS_LEARNED.md) | Mandatory pre-read empirical pitfall ledger (`L-001`–`L-046`) |
 | [WAVE_1_MODEL_QUOTA_PLAN.md](docs/plans/WAVE_1_MODEL_QUOTA_PLAN.md), [WAVE_2_CLI_ORCHESTRATOR_PLAN.md](docs/plans/WAVE_2_CLI_ORCHESTRATOR_PLAN.md), [WAVE_3_BILLING_FINOPS_PLAN.md](docs/plans/WAVE_3_BILLING_FINOPS_PLAN.md), [WAVE_4_MCP_APPS_MARKETPLACE_PLAN.md](docs/plans/WAVE_4_MCP_APPS_MARKETPLACE_PLAN.md) | Wave 1–4 specs: Model/Quota & `L-023` (W1), CLI/Orchestrator (W2), Billing/FinOps (W3), MCP Apps/Marketplace (W4) |
 | [ecosystem-analysis-and-proposals.md](docs/roadmap/ecosystem-analysis-and-proposals.md) & [architecture-v2-upgrade-design.md](docs/roadmap/architecture-v2-upgrade-design.md) | Upstream `docs/roadmap/` RFCs: 2026-12 ecosystem drift, `P0.1`–`P2.7` & v2 architecture design |
 | [STAGE_0_AUDIT.md](docs/plans/STAGE_0_AUDIT.md) – [FINAL_ACCEPTANCE_AUDIT_REPORT.md](docs/plans/FINAL_ACCEPTANCE_AUDIT_REPORT.md) | Stage 0–3 & v0.1.0 final audits (`5ca47d4`, `bbf1a68`, `71a621f`, `4064b48`, `99fbaa3`) |
@@ -32,7 +32,7 @@
 
 - **Workspace-Only Governance (NEVER shipped in Track A or B)**:
   - `AGENTS.md` — L1 repo router (this file, `< 9,000 B`, no YAML frontmatter).
-  - [architecture-and-guardrails.md](.agents/rules/architecture-and-guardrails.md) — L2 `always_on` guardrails, primitives map, `D-001`–`D-015` & `L-001`–`L-045` (`< 9,000 B`).
+  - [architecture-and-guardrails.md](.agents/rules/architecture-and-guardrails.md) — L2 `always_on` guardrails, primitives map, `D-001`–`D-016` & `L-001`–`L-046` (`< 9,000 B`).
   - [SKILL.md](.agents/skills/pulse-dev-workflow/SKILL.md) — L3 contributor build/test/release SOP (`pulse-dev-workflow`, `< 18,000 B`).
   - [verify-context.mjs](scripts/verify-context.mjs) — Zero-dep ESM budget, frontmatter, `.gitignore` & strict path/link verifier.
 - **Track A — Full Git Sidecar Edition (`antigravity-pulse`, [package.json](package.json) `"files"` & `scripts/install.mjs`)**:

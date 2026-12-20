@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -386,5 +386,134 @@ describe('mcp/server — dual-framing protocol parser, serializer & JSON-RPC 2.0
     } finally {
       process.stdout.write = origWrite;
     }
+  });
+
+  it('D-016: deduplicates pulse_open_cockpit UI entrypoints on Track A while preserving Track B entrypoints and env overrides', async () => {
+    const trackBRoot = makeTempDir();
+    const trackBState = path.join(trackBRoot, 'state');
+    const trackBDist = path.join(trackBRoot, 'dist');
+    mkdirSync(trackBDist, { recursive: true });
+    writeFileSync(
+      path.join(trackBDist, 'mcp-app-cockpit.html'),
+      '<!-- SPDX-License-Identifier: MIT -->\n<!doctype html><html><body>cockpit-b</body></html>',
+      'utf8'
+    );
+    writeFileSync(
+      path.join(trackBDist, 'mcp-app-card.html'),
+      '<!-- SPDX-License-Identifier: MIT -->\n<!doctype html><html><body>card-b</body></html>',
+      'utf8'
+    );
+
+    const trackARoot = makeTempDir();
+    const trackAState = path.join(trackARoot, 'state');
+    const trackADist = path.join(trackARoot, 'dist');
+    mkdirSync(trackADist, { recursive: true });
+    mkdirSync(path.join(trackARoot, 'sidecars', 'pulse_cockpit'), { recursive: true });
+    writeFileSync(
+      path.join(trackARoot, 'sidecars', 'pulse_cockpit', 'sidecar.json'),
+      JSON.stringify({ id: 'pulse_cockpit' }),
+      'utf8'
+    );
+
+    const expectedEntrypoints = [
+      { type: 'aux_pane', title: 'Model Pulse', hideFloatingComposer: true },
+      { type: 'global', title: 'Pulse Fleet' },
+    ];
+
+    const listCockpitTool = async (ctx: Parameters<typeof handleJsonRpcMessage>[1]) => {
+      const res = await handleJsonRpcMessage({ jsonrpc: '2.0', id: 'list', method: 'tools/list' }, ctx);
+      const tools = (
+        res?.result as {
+          tools: Array<{ name: string; _meta?: Record<string, unknown> }>;
+        }
+      ).tools;
+      return tools.find((t) => t.name === 'pulse_open_cockpit');
+    };
+
+    // Track B (no sidecars/pulse_cockpit/sidecar.json) retains entrypoints
+    const trackBCockpit = await listCockpitTool({
+      stateDir: trackBState,
+      pluginRoot: trackBRoot,
+      env: {},
+    });
+    assert.deepEqual(trackBCockpit?._meta?.ui, {
+      resourceUri: MCP_APP_COCKPIT_URI,
+      visibility: ['model', 'app'],
+    });
+    assert.deepEqual(trackBCockpit?._meta?.[MCP_APP_AGY_UI_META_KEY], {
+      entrypoints: expectedEntrypoints,
+    });
+
+    // Track A (sidecars/pulse_cockpit/sidecar.json present) omits com.google.antigravity/ui completely
+    const trackACtx = {
+      stateDir: trackAState,
+      pluginRoot: trackARoot,
+      clientSupportsUi: true,
+      env: {},
+    };
+    const trackACockpit = await listCockpitTool(trackACtx);
+    assert.deepEqual(trackACockpit?._meta?.ui, {
+      resourceUri: MCP_APP_COCKPIT_URI,
+      visibility: ['model', 'app'],
+    });
+    assert.equal(trackACockpit?._meta?.[MCP_APP_AGY_UI_META_KEY], undefined);
+    assert.equal(Object.hasOwn(trackACockpit?._meta ?? {}, MCP_APP_AGY_UI_META_KEY), false);
+
+    // In-chat tools/call for pulse_open_cockpit and pulse_status_card remain unaffected on Track A
+    const cockpitCall = await handleJsonRpcMessage(
+      { jsonrpc: '2.0', id: 'call-cockpit', method: 'tools/call', params: { name: 'pulse_open_cockpit', arguments: {} } },
+      trackACtx
+    );
+    const cockpitStructured = cockpitCall?.result as { structuredContent?: { kind?: string }; isError?: boolean };
+    assert.equal(cockpitStructured.isError, undefined);
+    assert.equal(cockpitStructured.structuredContent?.kind, 'pulse_open_cockpit');
+
+    const cardCall = await handleJsonRpcMessage(
+      { jsonrpc: '2.0', id: 'call-card', method: 'tools/call', params: { name: 'pulse_status_card', arguments: {} } },
+      trackACtx
+    );
+    const cardStructured = cardCall?.result as { structuredContent?: { kind?: string }; isError?: boolean };
+    assert.equal(cardStructured.isError, undefined);
+    assert.equal(cardStructured.structuredContent?.kind, 'pulse_status_card');
+
+    // Env overrides: force ON for Track A, force OFF for Track B, auto respects filesystem
+    const forcedOn = await listCockpitTool({
+      stateDir: trackAState,
+      pluginRoot: trackARoot,
+      env: { ANTIGRAVITY_PULSE_MCP_ENTRYPOINTS: '1' },
+    });
+    assert.deepEqual(forcedOn?._meta?.[MCP_APP_AGY_UI_META_KEY], {
+      entrypoints: expectedEntrypoints,
+    });
+
+    const forcedOnAlias = await listCockpitTool({
+      stateDir: trackAState,
+      pluginRoot: trackARoot,
+      env: { ANTIGRAVITY_PULSE_MCP_ENTRYPOINTS: 'track-b' },
+    });
+    assert.deepEqual(forcedOnAlias?._meta?.[MCP_APP_AGY_UI_META_KEY], {
+      entrypoints: expectedEntrypoints,
+    });
+
+    const forcedOff = await listCockpitTool({
+      stateDir: trackBState,
+      pluginRoot: trackBRoot,
+      env: { ANTIGRAVITY_PULSE_MCP_ENTRYPOINTS: '0' },
+    });
+    assert.equal(forcedOff?._meta?.[MCP_APP_AGY_UI_META_KEY], undefined);
+
+    const forcedOffAlias = await listCockpitTool({
+      stateDir: trackBState,
+      pluginRoot: trackBRoot,
+      env: { ANTIGRAVITY_PULSE_MCP_ENTRYPOINTS: 'track-a' },
+    });
+    assert.equal(forcedOffAlias?._meta?.[MCP_APP_AGY_UI_META_KEY], undefined);
+
+    const autoTrackA = await listCockpitTool({
+      stateDir: trackAState,
+      pluginRoot: trackARoot,
+      env: { ANTIGRAVITY_PULSE_MCP_ENTRYPOINTS: 'auto' },
+    });
+    assert.equal(autoTrackA?._meta?.[MCP_APP_AGY_UI_META_KEY], undefined);
   });
 });

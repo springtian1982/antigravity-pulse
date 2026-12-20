@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { detectBillingRegime } from '../core/billing-regime';
@@ -38,6 +39,7 @@ import {
   MCP_APP_MIME_TYPE,
   type McpAppCardPayload,
   type McpAppCockpitPayload,
+  type McpAppEntrypoint,
 } from '../types/mcp-app';
 import type {
   GeneratorMetadataEntryRaw,
@@ -69,6 +71,18 @@ export const MCP_SERVER_NAME = 'antigravity-pulse';
 export const MCP_SERVER_VERSION = '1.0.0';
 export const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 export const SIDECAR_PILL_MARKDOWN = `[Model Pulse](${CANONICAL_HUD_URI})`;
+export const SIDECAR_MANIFEST_REL_PATH = path.join('sidecars', 'pulse_cockpit', 'sidecar.json');
+export const COCKPIT_UI_ENTRYPOINTS: ReadonlyArray<McpAppEntrypoint> = [
+  {
+    type: 'aux_pane',
+    title: 'Model Pulse',
+    hideFloatingComposer: true,
+  },
+  {
+    type: 'global',
+    title: 'Pulse Fleet',
+  },
+];
 
 const MAX_CONTENT_LENGTH_BYTES = 16 * 1024 * 1024;
 const BUS_FRESH_MS = 2500;
@@ -119,6 +133,7 @@ export interface McpServerContext {
   nowMs?: () => number;
   clientSupportsUi?: boolean;
   distDir?: string;
+  pluginRoot?: string;
   forceLsRefresh?: boolean;
 }
 
@@ -210,17 +225,7 @@ export const MCP_TOOL_DEFINITIONS = [
         visibility: ['model', 'app'],
       },
       [MCP_APP_AGY_UI_META_KEY]: {
-        entrypoints: [
-          {
-            type: 'aux_pane',
-            title: 'Model Pulse',
-            hideFloatingComposer: true,
-          },
-          {
-            type: 'global',
-            title: 'Pulse Fleet',
-          },
-        ],
+        entrypoints: COCKPIT_UI_ENTRYPOINTS.map((ep) => ({ ...ep })),
       },
     },
   },
@@ -379,6 +384,85 @@ export const MCP_TOOL_DEFINITIONS = [
     },
   },
 ] as const;
+
+export function resolveMcpPluginRoot(context: McpServerContext = {}): string {
+  const explicitPluginRoot = context.pluginRoot?.trim();
+  if (explicitPluginRoot) {
+    return path.resolve(explicitPluginRoot);
+  }
+  const explicitDistDir = context.distDir?.trim();
+  if (explicitDistDir) {
+    return path.resolve(explicitDistDir, '..');
+  }
+  if (typeof __dirname === 'string' && __dirname.length > 0) {
+    const resolvedDir = path.resolve(__dirname);
+    const base = path.basename(resolvedDir);
+    if (base === 'dist' || base === '.test-dist') {
+      return path.resolve(resolvedDir, '..');
+    }
+    if (path.basename(path.dirname(resolvedDir)) === 'src' && base === 'mcp') {
+      return path.resolve(resolvedDir, '../..');
+    }
+  }
+  const envPluginRoot = (context.env ?? process.env).PLUGIN_ROOT?.trim();
+  if (envPluginRoot) {
+    return path.resolve(envPluginRoot);
+  }
+  return process.cwd();
+}
+
+export function shouldExposeMcpCockpitEntrypoints(context: McpServerContext = {}): boolean {
+  const env = context.env ?? process.env;
+  const rawOverride = env.ANTIGRAVITY_PULSE_MCP_ENTRYPOINTS?.trim().toLowerCase();
+  if (
+    rawOverride === '1' ||
+    rawOverride === 'true' ||
+    rawOverride === 'on' ||
+    rawOverride === 'force' ||
+    rawOverride === 'track-b'
+  ) {
+    return true;
+  }
+  if (
+    rawOverride === '0' ||
+    rawOverride === 'false' ||
+    rawOverride === 'off' ||
+    rawOverride === 'omit' ||
+    rawOverride === 'track-a'
+  ) {
+    return false;
+  }
+  const pluginRoot = resolveMcpPluginRoot(context);
+  return !existsSync(path.join(pluginRoot, SIDECAR_MANIFEST_REL_PATH));
+}
+
+export function getMcpToolDefinitions(context: McpServerContext = {}): Array<{
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  _meta: Record<string, unknown>;
+}> {
+  const exposeCockpitEntrypoints = shouldExposeMcpCockpitEntrypoints(context);
+  return MCP_TOOL_DEFINITIONS.map((tool) => {
+    const uiMeta = tool._meta.ui;
+    const clonedUiMeta: Record<string, unknown> = {
+      ...('resourceUri' in uiMeta && uiMeta.resourceUri ? { resourceUri: uiMeta.resourceUri } : {}),
+      visibility: [...uiMeta.visibility],
+    };
+    const meta: Record<string, unknown> = { ui: clonedUiMeta };
+    if (tool.name === 'pulse_open_cockpit' && exposeCockpitEntrypoints) {
+      meta[MCP_APP_AGY_UI_META_KEY] = {
+        entrypoints: COCKPIT_UI_ENTRYPOINTS.map((ep) => ({ ...ep })),
+      };
+    }
+    return {
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema as unknown as Record<string, unknown>,
+      _meta: meta,
+    };
+  });
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -2255,7 +2339,7 @@ export async function handleJsonRpcMessage(
         jsonrpc: '2.0',
         id: rawId as string | number,
         result: {
-          tools: MCP_TOOL_DEFINITIONS,
+          tools: getMcpToolDefinitions(context),
         },
       };
     }

@@ -123,7 +123,7 @@ sequenceDiagram
 
 ---
 
-## 4. 关键工程边界与 Option A 协议桥（`D-010`–`D-015`）
+## 4. 关键工程边界与 Option A 协议桥（`D-010`–`D-016`）
 
 1. **双指标与两态时钟校准 Hook 基准（`D-004`/`D-009`/`D-010`/`D-012`/`L-027`）**：
    - `Metric 1`（进程内 JS `n=100`）：`median/p95 <= 8.0ms`（`v1.0.0` 实测 `0.470ms`）。
@@ -133,5 +133,6 @@ sequenceDiagram
 3. **6 工具 MCP 表面与 64 字符前缀余量（`L-023`）**：
    - `mcp_config.json` 服务键统一为 `"pulse"`：Track A 前缀 `28` 字符（最长 `pulse_get_compute_budget` `24` 字符 → `52 <= 64`）；Track B 前缀 `22` 字符（最长 `46 <= 64`）。
    - `pulse_app_poll_snapshot` 与 `pulse_app_set_config` 声明 `_meta.ui.visibility: ["app"]`，对 LLM 完全隐藏（`0` Prompt Token）。
+   - **双轨入口去重（`D-016` / `L-046`）**：`getMcpToolDefinitions()` 检测插件根目录是否存在 `sidecars/pulse_cockpit/sidecar.json`（优先于 `env.PLUGIN_ROOT`，支持 `ANTIGRAVITY_PULSE_MCP_ENTRYPOINTS` 显式覆盖）——Track A 省略 `pulse_open_cockpit._meta['com.google.antigravity/ui']` 避免与 Sidecar 重复注册 `"Pulse Fleet"` / `"Model Pulse"`，保留 `_meta.ui` 与对话内调用；Track B 完整保留 `aux_pane` + `global` `entrypoints`。
 4. **BYOK 零密钥与 Workspace 诚实守卫（`D-014` / `L-034`）**：
    - `tests/contracts/readonly-guard.test.ts` 同时执行静态 AST 禁用扫描与 `mock.method(require('node:fs'), ...)` 运行时非空洞 spy（断言 `existsSync >= 1`, `statSync >= 1`, `readFileSync === 0` 及哨兵密钥未泄露）。

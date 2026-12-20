@@ -142,6 +142,7 @@ describe('Track B Marketplace packaging & strict validation contracts', () => {
       if (
         key.startsWith('ANTIGRAVITY_') ||
         key.startsWith('PULSE_') ||
+        key === 'PLUGIN_ROOT' ||
         key === 'PLUGIN_DATA' ||
         key === 'CLAUDE_PLUGIN_DATA'
       ) {
@@ -163,7 +164,23 @@ describe('Track B Marketplace packaging & strict validation contracts', () => {
     const listResp = mcpOut
       .trim()
       .split('\n')
-      .map((line) => JSON.parse(line) as { id?: number; result?: { tools?: Array<{ name: string }> } })
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            id?: number;
+            result?: {
+              tools?: Array<{
+                name: string;
+                _meta?: {
+                  ui?: { resourceUri?: string; visibility?: string[] };
+                  'com.google.antigravity/ui'?: {
+                    entrypoints?: Array<{ type: string; title: string; hideFloatingComposer?: boolean }>;
+                  };
+                };
+              }>;
+            };
+          }
+      )
       .find((msg) => msg.id === 2);
     const tools = listResp?.result?.tools ?? [];
     assert.equal(tools.length, 6);
@@ -171,6 +188,12 @@ describe('Track B Marketplace packaging & strict validation contracts', () => {
       const fullName = `mcp_model-pulse_pulse_${tool.name}`;
       assert.ok(fullName.length <= 64, `Tool name exceeds 64 chars: ${fullName}`);
     }
+    const cockpitTool = tools.find((t) => t.name === 'pulse_open_cockpit');
+    assert.equal(cockpitTool?._meta?.ui?.resourceUri, 'ui://model-pulse/cockpit.html');
+    assert.deepEqual(cockpitTool?._meta?.['com.google.antigravity/ui']?.entrypoints, [
+      { type: 'aux_pane', title: 'Model Pulse', hideFloatingComposer: true },
+      { type: 'global', title: 'Pulse Fleet' },
+    ]);
 
     // Strict agy validation on Track B bundle (when agy CLI is installed)
     if (hasAgy) {
